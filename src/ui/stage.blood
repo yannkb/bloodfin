@@ -1,34 +1,39 @@
 /// The player's picture and its controls.
 namespace bloodfin
 
-/// The window's texture slot that mpv's frames go to.
+/// The window's texture slot that mpv's frames go to when they have no layer of their own.
 pub const VIDEO_SLOT: u32 = 1
-const BACK: f64 = 10.0
-const FORWARD: f64 = 30.0
 const VOLUME_W: f32 = 84.0
 /// How much of the window's bottom the controls take, which subtitles stay out of.
 pub const CONTROLS_H: f32 = 96.0
+
+/// Whether the film shows through the window's content from a layer behind it.
+fn State.sees_through(s: State) -> bool { s.player.fills() && s.player.layered && s.player.started }
+
+/// A see-through colour over the film. One in a layer behind the window is mixed in by macOS, which does it
+/// the way the eye expects.
+fn over(s: State, c: u32, alpha: f32) -> ui.Color { if s.sees_through() { ui.Color.from_rgb(c, alpha) } else { veil(c, alpha) } }
 
 fn stage(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
     let p = s.player
     let all = ui.Size { w: s.w, h: s.h }
     stage_keys(mut v, s)
-    if p.started && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) {
-        v.image("video", all, ui.ImageId.external(slot))
+    if p.started {
+        if !p.layered && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { v.image("video", all, ui.ImageId.external(slot)) }
     } else if p.item.backdrop() is .Some(b) {
         // Something to look at while the file opens.
         want.push(b.clone())
-        if s.pictures.lookup(b.path) is .Some(image) {
+        if s.pictures.lookup(b.path) is .Some(t) {
             let dim = v.style(ui.Style { fade_enter: true, opacity: 0.35 })
             // Fills the window whatever its shape; what sticks out is cut off.
             let w = std.num.max<f32>(s.w, s.h * 16.0 / 9.0)
-            v.image_styled("still", ui.Size { w, h: w * 9.0 / 16.0 }, image, dim)
+            v.image_styled("still", ui.Size { w, h: w * 9.0 / 16.0 }, t.id, dim)
         }
     }
     v.rect("touch", ui.Box { w: .Fill, h: .Fill })
     v.on_input { move e =>
         match e.kind {
-            .Down { button, clicks } if button == .Left => .Send(.StagePress(clicks))
+            .Down { button, clicks } => if button == .Left { .Send(.StagePress(clicks)) } else { .Send(.Player(.Menu(.More))) }
             _ => .Pass
         }
     }
@@ -42,6 +47,7 @@ fn stage(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
         top_controls(mut v, s)
         if p.error.is_empty() { bottom_controls(mut v, s) }
     }
+    if p.stats && p.started { playback_info(mut v, s) }
     offers(mut v, s, mut want)
     if !p.error.is_empty() { failure(mut v, s) }
 }
@@ -50,65 +56,95 @@ fn stage_keys(mut v: ui.View<Msg>, s: State) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
     v.key(.Space, plain, .Player(.Toggle))
-    v.key(.Left, plain, .Player(.SeekBy(-BACK)))
-    v.key(.Right, plain, .Player(.SeekBy(FORWARD)))
+    v.key(.Left, plain, .Player(.Back))
+    v.key(.Right, plain, .Player(.Forward))
     v.key(.Left, shift, .Player(.SeekBy(-5.0)))
     v.key(.Right, shift, .Player(.SeekBy(5.0)))
     v.key(.Up, plain, .Player(.VolumeBy(5.0)))
     v.key(.Down, plain, .Player(.VolumeBy(-5.0)))
+    v.key(.PageUp, plain, .Player(.Chapter(1)))
+    v.key(.PageDown, plain, .Player(.Chapter(-1)))
+    v.key(.Home, plain, .Player(.SeekTo(0.0)))
+    v.key(.End, plain, .Player(.SeekTo(s.player.total())))
     // Letters arrive as typed: Caps Lock and Shift make capitals of them, and which key needs Shift for a
     // sign or a digit depends on the keyboard.
     for m in [plain, shift] {
         for lift in [0u32, 32] {
             v.key(.Char { ch: 'k' - lift }, m, .Player(.Toggle))
+            v.key(.Char { ch: 'j' - lift }, m, .Player(.Back))
+            v.key(.Char { ch: 'l' - lift }, m, .Player(.Forward))
             v.key(.Char { ch: 'm' - lift }, m, .Player(.Mute))
             v.key(.Char { ch: 'f' - lift }, m, .Fullscreen)
             v.key(.Char { ch: 's' - lift }, m, .Player(.Skip))
             v.key(.Char { ch: 'n' - lift }, m, .Player(.Next))
             v.key(.Char { ch: 'p' - lift }, m, .Player(.Previous))
+            v.key(.Char { ch: 'g' - lift }, m, .Player(.SubtitleToggle))
+            v.key(.Char { ch: 'i' - lift }, m, .Player(.Stats))
+            v.key(.Char { ch: 't' - lift }, m, .KeepOnTop)
         }
         v.key(.Char { ch: '<' }, m, .Player(.SpeedBy(-1)))
         v.key(.Char { ch: '>' }, m, .Player(.SpeedBy(1)))
+        v.key(.Char { ch: ',' }, m, .Player(.Frame(false)))
+        v.key(.Char { ch: '.' }, m, .Player(.Frame(true)))
         for d in 0..10 { v.key(.Char { ch: '0' + d.to_u32() }, m, .Player(.SeekTo(s.player.total() * d.to_f64() / 10.0))) }
     }
 }
 
 // ---------------------------------------------------------------- top
 
-fn shade(mut v: ui.View<Msg>, from: f32, to: f32) -> ui.Style {
-    ui.Style { gradient: .Some(ui.Gradient { from: veil(0x000000, from), to: veil(0x000000, to), vertical: true }), fade_enter: true, fade_exit: true }
+fn shade(s: State, from: f32, to: f32) -> ui.Style {
+    ui.Style { gradient: .Some(ui.Gradient { from: over(s, 0x000000, from), to: over(s, 0x000000, to), vertical: true }), fade_enter: true, fade_exit: true }
 }
 
 fn top_controls(mut v: ui.View<Msg>, s: State) {
     let i = s.player.item
-    let st = v.style(ui.Style { pad: ui.Insets { left: if s.fullscreen { 18.0 } else { 84.0 }, right: 18.0, top: 9.0, bottom: 40.0 }, ..shade(mut v, 0.7, 0.0) })
+    let st = v.style(ui.Style { pad: ui.Insets { left: if s.fullscreen { 18.0 } else { 84.0 }, right: 18.0, top: 9.0, bottom: 40.0 }, ..shade(s, 0.7, 0.0) })
     v.row("top", ui.Box { style: st, w: .Fill, gap: 12.0, align: .Center }) { mut v =>
         icon_button(mut v, "back", "chevron.left", "Close (Esc)", IconLook {}, .Player(.Stop))
         v.col("words", ui.Box { gap: 0.0 }) { mut v =>
             fill_line(mut v, "title", i.card_title(), 15.0, ui.FACE_SEMIBOLD, TEXT)
-            if i.is("Episode") { fill_line(mut v, "detail", i.card_detail(), 12.0, ui.FACE_REGULAR, MUTED) }
+            if i.is("Episode") || i.is("TvChannel") { fill_line(mut v, "detail", i.card_detail(), 12.0, ui.FACE_REGULAR, MUTED) }
         }
+        let loved = i.user_data.is_favorite
+        icon_button(mut v, "favorite", if loved { "heart.fill" } else { "heart" }, if loved { "Remove from favorites" } else { "Add to favorites" }, IconLook { on: loved, left: true }, .SetFavorite { id: i.id.clone(), on: !loved })
     }
 }
 
 // ---------------------------------------------------------------- bottom
 
+/// The symbol with the number of seconds in it, where there is one.
+fn jump_symbol(back: bool, seconds: f64) -> str {
+    let n = seconds.to_u64()
+    let name = if back { "gobackward" } else { "goforward" }
+    match n { 5 | 10 | 15 | 30 | 45 | 60 | 75 | 90 => "$name.$n", _ => name.clone() }
+}
+
 fn bottom_controls(mut v: ui.View<Msg>, s: State) {
     let p = s.player
     v.col("under", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
-        let st = v.style(ui.Style { pad: ui.Insets { left: PAD, right: PAD, top: 60.0, bottom: 14.0 }, ..shade(mut v, 0.0, 0.8) })
+        let st = v.style(ui.Style { pad: ui.Insets { left: PAD, right: PAD, top: 60.0, bottom: 14.0 }, ..shade(s, 0.0, 0.8) })
         v.col("controls", ui.Box { style: st, w: .Fill, gap: 4.0 }) { mut v =>
-            timeline(mut v, s, s.w - 2.0 * PAD)
+            if !p.is_live() { timeline(mut v, s, s.w - 2.0 * PAD) }
             v.row("buttons", ui.Box { h: .Fixed { pt: 44.0 }, gap: 4.0, align: .Center }) { mut v =>
                 let up = IconLook { side: 38.0, size: 17.0, up: true }
                 icon_button(mut v, "toggle", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Play (Space)" } else { "Pause (Space)" }, IconLook { side: 42.0, size: 23.0, up: true }, .Player(.Toggle))
-                if p.item.is("Episode") { icon_button(mut v, "previous", "backward.end.fill", "Previous (P)", up, .Player(.Previous)) }
-                icon_button(mut v, "rewind", "gobackward.10", "Back 10 s (←)", up, .Player(.SeekBy(-BACK)))
-                icon_button(mut v, "forward", "goforward.30", "Forward 30 s (→)", up, .Player(.SeekBy(FORWARD)))
-                if p.next.is_some() { icon_button(mut v, "next", "forward.end.fill", "Next Episode (N)", up, .Player(.Next)) }
+                if p.previous.is_some() || p.next.is_some() { icon_button(mut v, "previous", "backward.end.fill", "Previous (P)", up, .Player(.Previous)) }
+                if !p.is_live() {
+                    icon_button(mut v, "rewind", jump_symbol(true, s.prefs.back), "Back ${s.prefs.back.to_u64()} s (←)", up, .Player(.Back))
+                    icon_button(mut v, "forward", jump_symbol(false, s.prefs.forward), "Forward ${s.prefs.forward.to_u64()} s (→)", up, .Player(.Forward))
+                }
+                if p.next is .Some(n) { icon_button(mut v, "next", "forward.end.fill", if n.is("Episode") { "Next Episode (N)" } else { "Next (N)" }, up, .Player(.Next)) }
                 volume(mut v, s, up)
                 v.spacer("before-time", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
-                line(mut v, "time", "${clock_text(p.shown_at())} / ${clock_text(p.total())}", 13.0, ui.FACE_TABULAR_MONO, TEXT)
+                if p.is_live() {
+                    line(mut v, "time", "Live", 13.0, ui.FACE_SEMIBOLD, TEXT)
+                } else {
+                    line(mut v, "time", "${clock_text(p.shown_at())} / ${clock_text(p.total())}", 13.0, ui.FACE_TABULAR_MONO, TEXT)
+                    if s.w >= 1000.0 {
+                        v.spacer("before-ends", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+                        line(mut v, "ends", "Ends at ${s.ends_at((p.total() - p.shown_at()) / std.num.max<f64>(p.speed, 0.1))}", 13.0, ui.FACE_REGULAR, MUTED)
+                    }
+                }
                 gap_x(mut v, "gap")
                 track_buttons(mut v, s, IconLook { side: 38.0, size: 17.0, up: true, left: true })
             }
@@ -125,10 +161,20 @@ fn timeline(mut v: ui.View<Msg>, s: State, w: f32) {
     let active = p.point.is_some() || p.scrub.is_some()
     let thick: f32 = if active { 6.0 } else { 4.0 }
     v.stack("line", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 } }) { mut v =>
-        bar_part(mut v, "track", w, thick, veil(0xffffff, 0.22))
-        bar_part(mut v, "cached", share(p.cached, total, w), thick, veil(0xffffff, 0.3))
+        bar_part(mut v, "track", w, thick, over(s, 0xffffff, 0.22))
+        bar_part(mut v, "cached", share(p.cached, total, w), thick, over(s, 0xffffff, 0.3))
         let played = share(p.shown_at(), total, w)
         bar_part(mut v, "played", played, thick, ink(ACCENT))
+        if p.item.chapters.len() > 1 {
+            // Where chapters begin.
+            v.stack("chapters", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for c in p.item.chapters {
+                    let x = share(c.starts(), total, w)
+                    if x > 2.0 && x < w - 2.0 { let _ = v.paint_rect(.{ at: ui.Rect.new(x - 1.5, 11.0 - thick / 2.0, 3.0, thick), fill: ink(0x000000) }) }
+                }
+            }
+            v.decorative()
+        }
         if active { knob(mut v, played, 14.0) }
         v.rect("hit", ui.Box { w: .Fill, h: .Fill })
         v.on_input { move e =>
@@ -145,8 +191,7 @@ fn timeline(mut v: ui.View<Msg>, s: State, w: f32) {
                 .Cancel => .Some(.Player(.CancelScrub))
             }
         }
-        let at = if p.scrub.is_some() { p.scrub } else { p.point }
-        if at is .Some(at) { time_bubble(mut v, at * w, w, clock_text(at.to_f64() * total)) }
+        if p.pointed_at() is .Some(at) { time_bubble(mut v, s, share(at, total, w), w, at) }
     }
 }
 
@@ -165,14 +210,34 @@ fn knob(mut v: ui.View<Msg>, x: f32, side: f32) {
     v.decorative()
 }
 
-/// The time under the pointer, above the timeline.
-fn time_bubble(mut v: ui.View<Msg>, x: f32, w: f32, text: str) {
-    let side: f32 = text.str_width().to_f32() * 8.0 + 14.0
-    let at = std.num.clamp<f32>(x - side / 2.0, 0.0, w - side)
+/// Above the timeline, what is at the point under the pointer: the time, the chapter and a small picture.
+fn time_bubble(mut v: ui.View<Msg>, s: State, x: f32, w: f32, at: f64) {
+    let p = s.player
+    let text = clock_text(at)
+    let name = if p.item.chapter_at(at) is .Some(n) && p.item.chapters.len() > 1 { p.item.chapters[n].title(n) } else { "" }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     v.stack("bubble", ui.Box { style: layer, w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 } }) { mut v =>
-        let _ = v.paint_rect(.{ at: ui.Rect.new(at, -26.0, side, 24.0), fill: veil(0x000000, 0.8), radius: 6.0 })
-        let _ = v.paint_text(text, .{ at: ui.Rect.new(at, -22.0, side, 17.0), color: ink(TEXT), font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Center) })
+        let side: f32 = text.str_width().to_f32() * 8.0 + 14.0
+        let left = std.num.clamp<f32>(x - side / 2.0, 0.0, w - side)
+        let _ = v.paint_rect(.{ at: ui.Rect.new(left, -26.0, side, 24.0), fill: over(s, 0x000000, 0.8), radius: 6.0 })
+        let _ = v.paint_text(text, .{ at: ui.Rect.new(left, -22.0, side, 17.0), color: ink(TEXT), font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Center) })
+        let (pw, ph) = if p.preview is .Some(t) { fitted(t, 240.0, 240.0) } else { (0.0f32, 0.0f32) }
+        if !name.is_empty() {
+            let above: f32 = if ph > 0.0 { -36.0 - ph } else { -32.0 }
+            let wide = std.num.min<f32>(name.str_width().to_f32() * 6.6 + 18.0, 320.0)
+            let start = std.num.clamp<f32>(x - wide / 2.0, 0.0, w - wide)
+            let _ = v.paint_rect(.{ at: ui.Rect.new(start, above - 20.0, wide, 20.0), fill: over(s, 0x000000, 0.7), radius: 6.0 })
+            let _ = v.paint_text(name, .{ at: ui.Rect.new(start + 6.0, above - 17.5, wide - 12.0, 16.0), color: ink(TEXT), font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center) })
+        }
+        if p.preview is .Some(t) {
+            v.row("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, pad: ui.Insets { left: std.num.clamp<f32>(x - pw / 2.0, 0.0, w - pw) } }) { mut v =>
+                v.col("lift", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: 22.0 }, justify: .End }) { mut v =>
+                    let frame = v.style(ui.Style { radius: 8.0, clip_children: true, border_w: 1.0, border: .Some(over(s, 0xffffff, 0.25)), shadow_blur: 16.0, shadow_alpha: 0.4 })
+                    v.stack("frame", ui.Box { style: frame, w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v => v.image("image", ui.Size { w: pw, h: ph }, t.id) }
+                    v.spacer("under", .Fixed { pt: 1.0 }, .Fixed { pt: 52.0 })
+                }
+            }
+        }
     }
     v.decorative()
 }
@@ -182,7 +247,7 @@ fn volume(mut v: ui.View<Msg>, s: State, o: IconLook) {
     let symbol = if level <= 0.0 { "speaker.slash.fill" } else if level < 34.0 { "speaker.wave.1.fill" } else if level < 67.0 { "speaker.wave.2.fill" } else { "speaker.wave.3.fill" }
     icon_button(mut v, "mute", symbol, if s.prefs.muted { "Unmute (M)" } else { "Mute (M)" }, o, .Player(.Mute))
     v.stack("volume", ui.Box { w: .Fixed { pt: VOLUME_W }, h: .Fixed { pt: 22.0 } }) { mut v =>
-        bar_part(mut v, "track", VOLUME_W, 4.0, veil(0xffffff, 0.22))
+        bar_part(mut v, "track", VOLUME_W, 4.0, over(s, 0xffffff, 0.22))
         let at = share(level, 100.0, VOLUME_W)
         bar_part(mut v, "level", at, 4.0, ink(TEXT))
         knob(mut v, std.num.clamp<f32>(at, 5.0, VOLUME_W - 5.0), 10.0)
@@ -196,6 +261,8 @@ fn volume(mut v: ui.View<Msg>, s: State, o: IconLook) {
     }
 }
 
+// ---------------------------------------------------------------- menus
+
 fn limit_text(rate: i64) -> str {
     if rate == 0 { return "Original" }
     if rate < 1000000 { "${rate / 1000} kbps" } else if rate % 1000000 == 0 { "${rate / 1000000} Mbps" } else { "${one_decimal(rate.to_f64() / 1000000.0)} Mbps" }
@@ -207,58 +274,200 @@ fn speed_text(x: f64) -> str {
     if rest == 0 { "${n / 100}×" } else if rest % 10 == 0 { "${n / 100}.${rest / 10}×" } else { "${n / 100}.${two_digits(rest)}×" }
 }
 
-/// Audio, subtitles, speed, quality and full screen, each menu opening above its button.
-fn track_buttons(mut v: ui.View<Msg>, s: State, o: IconLook) {
-    let p = s.player
-    let sound = p.source.streams("Audio")
-    if sound.len() > 1 {
-        menu_button(mut v, s, "audio", "waveform", "Audio", o, .Audio, 320.0, [choice(t.name(), "", p.audio == .Some(t.index), .Player(.Audio(t.index))) for t in sound])
-    }
-    let sub = p.subtitle ?? -1
-    let words: Vec<Choice> = [choice("Off", "", sub < 0, .Player(.Subtitle(-1)))]
-    for t in p.source.streams("Subtitle") { words.push(choice(t.name(), "", t.index == sub, .Player(.Subtitle(t.index)))) }
-    if words.len() > 1 {
-        if sub >= 0 {
-            words.push(choice("Larger text", "${(s.prefs.subtitle_scale * 100.0 + 0.5).to_u64()} %", false, .Player(.SubtitleSize(0.1))))
-            words.push(choice("Smaller text", "", false, .Player(.SubtitleSize(-0.1))))
-            words.push(choice("Show later", "${seconds_text(p.subtitle_delay)}", false, .Player(.SubtitleDelay(0.1))))
-            words.push(choice("Show earlier", "", false, .Player(.SubtitleDelay(-0.1))))
-        }
-        menu_button(mut v, s, "subtitles", "captions.bubble", "Subtitles", o, .Subtitle, 320.0, move words)
-    }
-    menu_button(mut v, s, "speed", "gauge.with.dots.needle.67percent", "Speed (< >)", o, .Speed, 150.0, [choice(speed_text(x), "", (x - p.speed).abs() < 0.01, .Player(.Speed(x))) for x in SPEEDS])
-    menu_button(mut v, s, "quality", "dial.medium", "Quality", o, .Quality, 230.0, [
-        choice(limit_text(n), if n == s.prefs.bitrate && p.ready { if p.transcoding { "converted" } else { "direct" } } else { "" }, n == s.prefs.bitrate, .Player(.Limit(n))) for n in LIMITS
-    ])
-    icon_button(mut v, "fullscreen", if s.fullscreen { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, "Full Screen (F)", o, .Fullscreen)
-}
+pub fn Fit.label(f: Fit) -> str { match f { .Whole => "Whole picture", .Fill => "Fill the window", .Stretch => "Stretch" } }
+
+pub fn Repeat.label(r: Repeat) -> str { match r { .Off => "Off", .All => "All", .One => "This title" } }
 
 fn seconds_text(x: f64) -> str { if x.abs() < 0.05 { "" } else if x < 0.0 { "−${one_decimal(-x)} s" } else { "+${one_decimal(x)} s" } }
 
-fn menu_button(mut v: ui.View<Msg>, s: State, key: str, symbol: str, help: str, o: IconLook, m: Menu, w: f32, move choices: Vec<Choice>) {
+/// A choice that leads to another menu.
+fn leads(label: str, detail: str, to: Menu) -> Choice { choice(label, "$detail ›", false, .Player(.Menu(to))) }
+
+/// Back to the menu this one came from.
+fn leads_back(label: str, to: Menu) -> Choice { choice("‹  $label", "", false, .Player(.Menu(to))) }
+
+fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
+    let p = s.player
+    let sub = p.way.subtitle ?? -1
+    match m {
+        .Chapters => [choice(p.item.chapters[n].title(n), clock_text(p.item.chapters[n].starts()), p.item.chapter_at(p.position) == .Some(n), .Player(.SeekTo(p.item.chapters[n].starts()))) for n in 0..p.item.chapters.len()]
+        .Queue => {
+            // From the current title on, with a few before it; the list on the page has all of them.
+            let from = if s.queue.at > 3 { s.queue.at - 3 } else { 0 }
+            [choice(s.queue.items[n].card_title(), s.queue.items[n].card_detail(), n == s.queue.at, .Player(.Jump(n))) for n in from..std.num.min<u64>(from + 60, s.queue.items.len())]
+        }
+        .Audio => {
+            let out = [choice(t.name(), "", p.way.audio == .Some(t.index), .Player(.Audio(t.index))) for t in p.way.source.streams("Audio")]
+            out.push(leads("Sound output", s.device_name(), .Device))
+            out
+        }
+        .Device => {
+            let out = [leads_back("Sound output", .Audio)]
+            for n in 0..s.devices.len() { out.push(choice(s.devices[n].label(), "", s.devices[n].name == s.prefs.audio_device || (s.prefs.audio_device.is_empty() && s.devices[n].name == "auto"), .Player(.Device(n)))) }
+            out
+        }
+        .Subtitle => {
+            let all = p.way.source.streams("Subtitle")
+            let out = [choice("Off", "", sub < 0, .Player(.Subtitle(-1)))]
+            for t in all { out.push(choice(t.name(), "", t.index == sub, .Player(.Subtitle(t.index)))) }
+            if sub >= 0 {
+                out.push(choice("Larger text", "${(s.prefs.subtitle_scale * 100.0 + 0.5).to_u64()} %", false, .Player(.SubtitleSize(0.1))))
+                out.push(choice("Smaller text", "", false, .Player(.SubtitleSize(-0.1))))
+                out.push(choice("Show later", seconds_text(p.subtitle_delay), false, .Player(.SubtitleDelay(0.1))))
+                out.push(choice("Show earlier", "", false, .Player(.SubtitleDelay(-0.1))))
+                if all.len() > 1 { out.push(leads("Second subtitle", if p.second >= 0 { "On" } else { "Off" }, .Second)) }
+            }
+            out
+        }
+        .Second => {
+            let out = [leads_back("Second subtitle", .Subtitle), choice("Off", "", p.second < 0, .Player(.Second(-1)))]
+            for t in p.way.source.streams("Subtitle") { if t.index != sub { out.push(choice(t.name(), "", t.index == p.second, .Player(.Second(t.index)))) } }
+            out
+        }
+        .More => {
+            let out = [
+                leads("Speed", speed_text(p.speed), .Speed)
+                leads("Quality", limit_text(s.prefs.bitrate), .Quality)
+                leads("Picture", s.prefs.fit.label(), .Fit)
+                leads("Repeat", s.queue.repeat.label(), .Repeat)
+            ]
+            if s.queue.is_list() { out.push(choice("Shuffle", "", !s.queue.plain.is_empty(), .Player(.Shuffle(s.queue.plain.is_empty())))) }
+            out.push(choice("Keep the window on top", "T", s.on_top, .KeepOnTop))
+            out.push(choice("Playback info", "I", p.stats, .Player(.Stats)))
+            out
+        }
+        .Speed => {
+            let out = [leads_back("Speed", .More)]
+            for x in SPEEDS { out.push(choice(speed_text(x), "", (x - p.speed).abs() < 0.01, .Player(.Speed(x)))) }
+            out
+        }
+        .Quality => {
+            let out = [leads_back("Quality", .More)]
+            for n in LIMITS { out.push(choice(limit_text(n), if n == s.prefs.bitrate && p.ready { if p.way.transcoding { "converted" } else { "direct" } } else { "" }, n == s.prefs.bitrate, .Player(.Limit(n)))) }
+            out
+        }
+        .Fit => {
+            let out = [leads_back("Picture", .More)]
+            for f in [Fit.Whole, .Fill, .Stretch] { out.push(choice(f.label(), "", f == s.prefs.fit, .Player(.Fit(f)))) }
+            out
+        }
+        .Repeat => {
+            let out = [leads_back("Repeat", .More)]
+            for r in [Repeat.Off, .All, .One] { if r != .All || s.queue.is_list() { out.push(choice(r.label(), "", r == s.queue.repeat, .Player(.Repeat(r)))) } }
+            out
+        }
+        _ => []
+    }
+}
+
+pub fn Device.label(d: Device) -> str { if d.name == "auto" { "Follow the Mac" } else if d.description.is_empty() { d.name.clone() } else { d.description.clone() } }
+
+fn State.device_name(s: State) -> str {
+    for d in s.devices { if d.name == s.prefs.audio_device { return d.label() } }
+    ""
+}
+
+/// Chapters, sound, subtitles, settings and full screen, each menu opening above its button.
+fn track_buttons(mut v: ui.View<Msg>, s: State, o: IconLook) {
+    let p = s.player
+    if s.queue.is_list() { menu_button(mut v, s, "queue", "list.bullet", "Queue", o, [.Queue], 380.0) }
+    if p.item.chapters.len() > 1 { menu_button(mut v, s, "chapters", "book.pages", "Chapters (Page Up, Page Down)", o, [.Chapters], 300.0) }
+    if !p.way.source.streams("Audio").is_empty() { menu_button(mut v, s, "audio", "waveform", "Sound", o, [.Audio, .Device], 340.0) }
+    if !p.way.source.streams("Subtitle").is_empty() { menu_button(mut v, s, "subtitles", "captions.bubble", "Subtitles (G)", o, [.Subtitle, .Second], 340.0) }
+    menu_button(mut v, s, "more", "gearshape", "Settings", o, [.More, .Speed, .Quality, .Fit, .Repeat], 280.0)
+    icon_button(mut v, "fullscreen", if s.fullscreen { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, "Full Screen (F)", o, .Fullscreen)
+}
+
+/// A button for the first of `menus`, above which any of them opens.
+fn menu_button(mut v: ui.View<Msg>, s: State, key: str, symbol: str, help: str, o: IconLook, menus: Vec<Menu>, w: f32) {
+    let open = false
+    for m in menus { if m == s.player.menu { open = true } }
     v.stack("$key-menu", ui.Box { w: .Fixed { pt: o.side }, h: .Fixed { pt: o.side } }) { mut v =>
-        icon_button(mut v, key, symbol, help, IconLook { on: s.player.menu == m, ..o }, .Player(.Menu(m)))
-        if s.player.menu == m { menu(mut v, move choices, w, s.h - 180.0, Anchor { w: o.side, h: o.side, up: true, left: true }) }
+        icon_button(mut v, key, symbol, help, IconLook { on: open, ..o }, if open { .Player(.CloseMenu) } else { .Player(.Menu(menus[0])) })
+        if open { menu(mut v, s.menu_choices(s.player.menu), w, s.h - 180.0, Anchor { w: o.side, h: o.side, up: true, left: true }) }
     }
 }
 
 // ---------------------------------------------------------------- over the picture
 
+/// What mpv says about the picture, as much of it as shows.
+@derive(std.Json) @std.Json(rename_all: "kebab-case")
+struct VideoParams { w: i64 = 0, h: i64 = 0, hw_pixelformat: str = "", pixelformat: str = "", gamma: str = "", primaries: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "kebab-case")
+struct AudioParams { samplerate: i64 = 0, hr_channels: str = "", channel_count: i64 = 0 }
+
+fn rate_text(bits: str) -> str {
+    let n = (try std.num.parse_f64(bits)).ok() ?? 0.0
+    if n <= 0.0 { "" } else if n < 1000000.0 { "${(n / 1000.0 + 0.5).to_u64()} kbps" } else { "${one_decimal(n / 1000000.0)} Mbps" }
+}
+
+fn together(parts: Vec<str>) -> str { std.text.join([p.clone() for p in parts if !p.is_empty()], " · ") }
+
+fn Player.fact(p: Player, name: str) -> str { (p.facts.lookup(name) ?? "").clone() }
+
+/// What is known about the playback, as names and values.
+pub fn State.info_rows(s: State) -> Vec<(str, str)> {
+    let p = s.player
+    let out: Vec<(str, str)> = []
+    let m = p.way.source
+    out.push(("Playback", if p.way.transcoding { "Converted by the server" } else { "Direct, the file as it is" }))
+    if p.way.transcoding { out.push(("Reason", m.reasons())) }
+    out.push(("File", together([(m.container ?? "").upper(), size_text(m.size ?? 0), rate_text("${m.bitrate ?? 0}")])))
+    if decoded<VideoParams>(std.bytes.of_str(p.fact("video-params"))) is .Some(x) {
+        let hdr = match x.gamma { "pq" => "HDR10", "hlg" => "HLG", _ => "SDR" }
+        let fps = (try std.num.parse_f64(p.fact("container-fps"))).ok() ?? 0.0
+        out.push(("Picture", together(["${x.w}×${x.h}", if fps > 0.0 { "${three_digits(fps)} fps" } else { "" }, hdr, rate_text(p.fact("video-bitrate"))])))
+        out.push(("Video codec", p.fact("video-codec")))
+        out.push(("Decoder", if p.decoder.is_empty() || p.decoder == "no" { "Software" } else { "Hardware (${p.decoder})" }))
+        out.push(("Lost frames", "${p.fact("decoder-frame-drop-count")} decoding, ${p.fact("frame-drop-count")} showing"))
+    }
+    if decoded<AudioParams>(std.bytes.of_str(p.fact("audio-params"))) is .Some(x) {
+        out.push(("Sound", together([x.hr_channels.clone(), "${x.samplerate} Hz", rate_text(p.fact("audio-bitrate"))])))
+        out.push(("Audio codec", p.fact("audio-codec")))
+    }
+    let ahead = (try std.num.parse_f64(p.fact("demuxer-cache-duration"))).ok() ?? 0.0
+    out.push(("Read ahead", clock_text(ahead)))
+    [(n.clone(), x.clone()) for (n, x) in out if !x.is_empty()]
+}
+
+/// `23.976`, `25`.
+fn three_digits(x: f64) -> str {
+    let n = (x * 1000.0 + 0.5).to_u64()
+    if n % 1000 == 0 { "${n / 1000}" } else { decimal(x) }
+}
+
+fn playback_info(mut v: ui.View<Msg>, s: State) {
+    let st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(over(s, 0x000000, 0.7)), radius: 10.0, pad: ui.Insets.xy(16.0, 12.0) })
+    v.row("info", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: PAD, top: 64.0 } }) { mut v =>
+        v.col("panel", ui.Box { style: st, w: .Fixed { pt: 460.0 }, h: .Hug, gap: 3.0 }) { mut v =>
+            for (name, value) in s.info_rows() {
+                v.row("row-$name", ui.Box { gap: 10.0 }) { mut v =>
+                    let st = type_style(mut v, 12.0, ui.FACE_REGULAR, MUTED)
+                    v.text_box("name", name, .Fixed { pt: 92.0 }, .Fixed { pt: line_h(12.0) }, st)
+                    fill_line(mut v, "value", value, 12.0, ui.FACE_MEDIUM, TEXT)
+                }
+            }
+        }
+    }
+    v.decorative()
+}
+
 /// "Skip Intro", or the next episode while the credits run.
 fn offers(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
     let p = s.player
-    let label = p.skip_label()
-    let next: Option<Item> = if p.offers_next() { p.next.clone() } else { .None }
+    let label = s.skip_label()
+    let next: Option<Item> = if s.offers_next() { p.next.clone() } else { .None }
     if label.is_empty() && next.is_none() { return }
     let up: f32 = if p.shows_controls(s.now) { 118.0 } else { 40.0 }
     v.row("offers", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: PAD, bottom: up } }) { mut v =>
         if next is .Some(n) {
-            let st = v.style(ui.Style { bg: .Some(veil(PANEL, 0.96)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 12.0, pad: ui.Insets.all(12.0), fade_enter: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+            let st = v.style(ui.Style { bg: .Some(over(s, PANEL, 0.96)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 12.0, pad: ui.Insets.all(12.0), fade_enter: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
             v.row("next", ui.Box { style: st, w: .Fixed { pt: 420.0 }, gap: 14.0 }) { mut v =>
                 picture_box(mut v, s, mut want, "picture", n.still(), ui.Size { w: 160.0, h: 90.0 }, 8.0, "tv")
                 v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-                    line(mut v, "head", if s.prefs.autoplay { "Up next in ${s.player.seconds_left()} s" } else { "Next episode" }, 12.0, ui.FACE_REGULAR, MUTED)
-                    fill_line(mut v, "name", n.card_detail(), 14.0, ui.FACE_SEMIBOLD, TEXT)
+                    line(mut v, "head", if s.goes_on() { "Up next in ${s.player.seconds_left()} s" } else if n.is("Episode") { "Next episode" } else { "Next" }, 12.0, ui.FACE_REGULAR, MUTED)
+                    fill_line(mut v, "name", if n.is("Episode") { n.card_detail() } else { n.card_title() }, 14.0, ui.FACE_SEMIBOLD, TEXT)
                     v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
                     v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
                         button(mut v, "now", .Primary, "play.fill", "Play Now", .Player(.Next))
@@ -267,7 +476,7 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
                 }
             }
         } else {
-            let st = v.style(ui.Style { bg: .Some(veil(0xffffff, 0.92)), hover_bg: .Some(ink(0xffffff)), pressed_bg: .Some(ink(0xffffff)), radius: 9.0, pad: ui.Insets.xy(18.0, 0.0), fade_enter: true, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35 })
+            let st = v.style(ui.Style { bg: .Some(over(s, 0xffffff, 0.92)), hover_bg: .Some(ink(0xffffff)), pressed_bg: .Some(ink(0xffffff)), radius: 9.0, pad: ui.Insets.xy(18.0, 0.0), fade_enter: true, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35 })
             v.row("skip", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 42.0 }, gap: 8.0, align: .Center }) { mut v =>
                 v.on_click(.Player(.Skip))
                 v.describe(0, label)
@@ -277,9 +486,6 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
         }
     }
 }
-
-/// Until this episode ends.
-fn Player.seconds_left(p: Player) -> u64 { std.num.max<f64>((p.duration - p.position) / std.num.max<f64>(p.speed, 0.1), 0.0).to_u64() }
 
 fn failure(mut v: ui.View<Msg>, s: State) {
     v.col("failure", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>

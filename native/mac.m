@@ -1,42 +1,27 @@
-// The few macOS services Blood has no package for: waking the UI loop from other threads, keeping the
-// display on, hiding the cursor, full screen, quitting at logout, and media keys with the Now Playing panel.
+// The few macOS services Blood has no package for: waking the UI loop from other threads, a video layer behind
+// the UI, keeping the display on, hiding the cursor, full screen, quitting at logout, a panel for long texts,
+// and media keys with the Now Playing panel.
 #import <AppKit/AppKit.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
-#include <fcntl.h>
 #include <stdatomic.h>
-#include <unistd.h>
 
 #include "native.h"
 
-static int wake_fds[2] = { -1, -1 };
 static atomic_bool wake_pending;
 
-int32_t jf_wake_fd(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        if (pipe(wake_fds) != 0) return;
-        for (int i = 0; i < 2; i++) {
-            fcntl(wake_fds[i], F_SETFL, O_NONBLOCK);
-            fcntl(wake_fds[i], F_SETFD, FD_CLOEXEC);
-        }
-    });
-    return wake_fds[0];
-}
-
+// The loop waits for the app's events, so one of those ends the wait. It carries no message, and so by itself
+// causes no redraw. Blood wakes its own loop the same way.
 void jf_wake(void) {
-    if (atomic_exchange(&wake_pending, true)) return; // one byte in flight is enough
-    (void)jf_wake_fd();
-    (void)write(wake_fds[1], "w", 1);
-}
-
-// Empty the pipe, then clear the flag, then let the caller look at its queues. The other way round,
-// this read could swallow the byte of a wake that came in between and no later wake would write one.
-void jf_wake_drain(void) {
-    char buf[64];
-    while (read(wake_fds[0], buf, sizeof buf) > 0) {}
-    atomic_store(&wake_pending, false);
+    if (atomic_exchange(&wake_pending, true)) return; // one in flight is enough
+    dispatch_async(dispatch_get_main_queue(), ^{
+        atomic_store(&wake_pending, false);
+        NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                    windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        if (e) [NSApp postEvent:e atStart:NO];
+    });
 }
 
 static NSString *text(const uint8_t *s, size_t n) {
@@ -116,7 +101,7 @@ int32_t jf_media_key(double *value) {
     return k.key;
 }
 
-void jf_now_playing(const uint8_t *title, size_t title_len, const uint8_t *artist, size_t artist_len, double duration, double position, double rate) {
+void jf_now_playing(const uint8_t *title, size_t title_len, const uint8_t *artist, size_t artist_len, double duration, double position, double rate, int32_t video) {
     MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
     NSMutableDictionary *info = [center.nowPlayingInfo mutableCopy] ?: [NSMutableDictionary dictionary];
     info[MPMediaItemPropertyTitle] = text(title, title_len);
@@ -124,7 +109,7 @@ void jf_now_playing(const uint8_t *title, size_t title_len, const uint8_t *artis
     info[MPMediaItemPropertyPlaybackDuration] = @(duration);
     info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(position);
     info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
-    info[MPNowPlayingInfoPropertyMediaType] = @(MPNowPlayingInfoMediaTypeVideo);
+    info[MPNowPlayingInfoPropertyMediaType] = @(video ? MPNowPlayingInfoMediaTypeVideo : MPNowPlayingInfoMediaTypeAudio);
     center.nowPlayingInfo = info;
     center.playbackState = rate > 0 ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
 }
@@ -159,14 +144,98 @@ int32_t jf_window_fullscreen(uint64_t window) {
     return out_of_window ? 2 : 0;
 }
 
+// Above the window's background and below the UI, which is see-through wherever it draws nothing.
+static NSView *video;
+
+uint64_t jf_video_open(uint64_t window) {
+    NSView *root = window_of(window).contentView, *ui = nil;
+    for (NSView *v in root.subviews)
+        if (!ui && [v.layer isKindOfClass:CAMetalLayer.class]) ui = v;
+    if (!ui) return 0;
+    jf_video_close();
+    CALayer *l = [CALayer layer];
+    l.opaque = YES;
+    l.backgroundColor = NSColor.blackColor.CGColor;
+    l.contentsGravity = kCAGravityResizeAspect; // while the window is resized, until a frame of the new size is there
+    video = [[NSView alloc] initWithFrame:root.bounds];
+    video.layer = l;
+    video.wantsLayer = YES;
+    video.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:video positioned:NSWindowBelow relativeTo:ui];
+    return (uint64_t)(uintptr_t)l;
+}
+
+void jf_video_close(void) {
+    [video removeFromSuperview];
+    video = nil;
+}
+
+void jf_layer_show(void *layer, void *surface) {
+    @autoreleasepool {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        ((__bridge CALayer *)layer).contents = (__bridge id)surface;
+        [CATransaction commit];
+    }
+}
+
 void jf_keep_awake(int32_t on) {
     static IOPMAssertionID held = kIOPMNullAssertionID;
-    if (on && held == kIOPMNullAssertionID) {
-        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep, kIOPMAssertionLevelOn, CFSTR("Playing video"), &held);
-    } else if (!on && held != kIOPMNullAssertionID) {
-        IOPMAssertionRelease(held);
-        held = kIOPMNullAssertionID;
-    }
+    static int32_t what;
+    if (on == what) return;
+    if (held != kIOPMNullAssertionID) IOPMAssertionRelease(held);
+    held = kIOPMNullAssertionID;
+    what = on;
+    if (on) IOPMAssertionCreateWithName(on == 1 ? kIOPMAssertionTypePreventUserIdleDisplaySleep : kIOPMAssertionTypePreventUserIdleSystemSleep,
+                                        kIOPMAssertionLevelOn, on == 1 ? CFSTR("Playing video") : CFSTR("Playing music"), &held);
+}
+
+void jf_window_float(uint64_t window, int32_t on) { window_of(window).level = on ? NSFloatingWindowLevel : NSNormalWindowLevel; }
+
+double jf_free_space(const uint8_t *dir, size_t len) {
+    NSURL *u = [NSURL fileURLWithPath:text(dir, len)];
+    return [[u resourceValuesForKeys:@[ NSURLVolumeAvailableCapacityForImportantUsageKey ] error:nil][NSURLVolumeAvailableCapacityForImportantUsageKey] doubleValue];
+}
+
+void jf_open_file(const uint8_t *path, size_t len) { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:text(path, len)]]; }
+
+// --- Long texts, which the toolkit's one-line fields are no good for
+
+static NSData *edited;
+
+void jf_edit_text(uint64_t window, const uint8_t *title, size_t title_len, const uint8_t *was, size_t was_len) {
+    NSWindow *w = window_of(window);
+    if (!w) return;
+    NSAlert *a = [NSAlert new];
+    a.messageText = text(title, title_len);
+    [a addButtonWithTitle:@"OK"].keyEquivalent = @""; // Enter starts a new line
+    [a addButtonWithTitle:@"Cancel"];
+    NSScrollView *box = [NSTextView scrollableTextView];
+    box.frame = NSMakeRect(0, 0, 520, 300);
+    box.borderType = NSBezelBorder;
+    NSTextView *t = box.documentView;
+    t.string = text(was, was_len);
+    t.font = [NSFont systemFontOfSize:13];
+    t.allowsUndo = YES;
+    t.richText = t.automaticQuoteSubstitutionEnabled = t.automaticDashSubstitutionEnabled = NO;
+    t.textContainerInset = NSMakeSize(4, 6);
+    a.accessoryView = box;
+    a.window.initialFirstResponder = t;
+    [a beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
+        if (r != NSAlertFirstButtonReturn) return;
+        edited = [t.string dataUsingEncoding:NSUTF8StringEncoding];
+        jf_wake();
+    }];
+}
+
+int32_t jf_edited(uint64_t *len) {
+    *len = edited.length;
+    return edited != nil;
+}
+
+void jf_edited_text(uint8_t *dst, size_t cap) {
+    [edited getBytes:dst length:MIN(cap, (size_t)edited.length)];
+    edited = nil;
 }
 
 void jf_hide_cursor(void) { [NSCursor setHiddenUntilMouseMoves:YES]; }

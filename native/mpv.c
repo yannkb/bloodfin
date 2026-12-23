@@ -1,20 +1,27 @@
-// The player: one mpv core and the thread that renders it for the Blood UI.
+// The player: one mpv core and its two threads.
 //
-// mpv only renders through OpenGL (or on the CPU), the UI only samples Metal textures, and an
-// IOSurface is the memory both can see. One thread owns the GL context: it draws each frame mpv asks
-// for into a free surface and publishes it; the UI thread takes the newest one and binds it to a
-// texture slot of its window.
+// mpv only renders through OpenGL (or on the CPU), macOS only composites Metal and Core Animation, and an
+// IOSurface is the memory both can see. The render thread owns the GL context: it draws each frame mpv asks
+// for into a free surface and hands that to the window's video layer, behind the UI. So a film costs the UI
+// nothing: it redraws only when its own content changes. Without a window, in tests, there is no such layer,
+// and the UI binds the newest surface to a texture slot instead.
+//
+// The events thread takes mpv's news. The position changes with every frame, so it is only kept where the UI
+// can read it; anything else wakes the UI.
 #include "native.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
 #include <IOSurface/IOSurface.h>
 #include <OpenGL/CGLIOSurface.h>
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,18 +37,30 @@
 #define UI_EXT_PREMULTIPLIED 1
 uint64_t blood_mac_set_external_texture(uint64_t host, uint64_t slot, uint64_t kind, uint64_t object, uint64_t flags);
 
+typedef struct News {
+    struct News *next;
+    int32_t kind;
+    double number;
+    char name[32];
+    char text[];
+} News;
+
 typedef struct {
     mpv_handle *mpv;
     mpv_render_context *rc;
     CGLContextObj gl;
-    pthread_t thread;
+    pthread_t renderer, listener;
     pthread_mutex_t mu;
     pthread_cond_t cv;
     // Guarded by `mu`.
     bool ready, failed, quit, update;
+    void *layer; // where frames show, or NULL to only publish them
+    News *first, *last; // for the UI, oldest first
     uint32_t want_w, want_h;
     int front; // the newest finished surface, -1 before the first
     uint64_t seq;
+    // In seconds, NAN while unknown.
+    _Atomic double position, cached;
     // The render thread's own (`surf` is also read under `mu`, and only replaced under it).
     uint32_t w, h;
     IOSurfaceRef surf[POOL];
@@ -59,11 +78,6 @@ static void on_update(void *ctx) {
     v->update = true;
     pthread_cond_signal(&v->cv);
     pthread_mutex_unlock(&v->mu);
-}
-
-static void on_event(void *ctx) {
-    (void)ctx;
-    jf_wake();
 }
 
 static CGLContextObj create_gl(void) {
@@ -95,6 +109,12 @@ static IOSurfaceRef create_surface(uint32_t w, uint32_t h) {
     IOSurfaceRef s = IOSurfaceCreate(d);
     CFRelease(d);
     for (int i = 0; i < 5; i++) CFRelease(vals[i]);
+    // Or Core Animation would take the values for the screen's own, and a wide-gamut one shows them too strong.
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CFTypeRef named = CGColorSpaceCopyPropertyList(srgb);
+    if (s && named) IOSurfaceSetValue(s, kIOSurfaceColorSpace, named);
+    if (named) CFRelease(named);
+    CGColorSpaceRelease(srgb);
     return s;
 }
 
@@ -171,8 +191,11 @@ static void draw(Player *v) {
     pthread_mutex_lock(&v->mu);
     v->front = i;
     v->seq++;
+    // Under the lock, so that nothing shows once `jf_mpv_close` or `jf_mpv_layer` has taken the layer away.
+    if (v->layer) jf_layer_show(v->layer, v->surf[i]);
+    bool layered = v->layer != NULL;
     pthread_mutex_unlock(&v->mu);
-    jf_wake();
+    if (!layered) jf_wake();
 }
 
 static void *render_main(void *arg) {
@@ -218,6 +241,62 @@ static void *render_main(void *arg) {
     return NULL;
 }
 
+static void tell(Player *v, int32_t kind, const char *name, double number, const char *text) {
+    size_t n = strlen(text);
+    News *one = calloc(1, sizeof(News) + n + 1);
+    one->kind = kind;
+    one->number = number;
+    strncpy(one->name, name, sizeof one->name - 1);
+    memcpy(one->text, text, n);
+    pthread_mutex_lock(&v->mu);
+    if (v->last) v->last->next = one; else v->first = one;
+    v->last = one;
+    pthread_mutex_unlock(&v->mu);
+    jf_wake();
+}
+
+static void tell_property(Player *v, mpv_event_property *p) {
+    _Atomic double *quiet = !strcmp(p->name, "time-pos") ? &v->position : !strcmp(p->name, "demuxer-cache-time") ? &v->cached : NULL;
+    // At the end of a file mpv forgets the position, but the app wants to know where that was.
+    if (quiet == &v->position && !p->data) return;
+    if (quiet) atomic_store(quiet, p->data ? *(double *)p->data : NAN);
+    else if (!p->data) tell(v, JF_EV_UNSET, p->name, 0, "");
+    else if (p->format == MPV_FORMAT_DOUBLE) tell(v, JF_EV_NUMBER, p->name, *(double *)p->data, "");
+    else if (p->format == MPV_FORMAT_FLAG) tell(v, JF_EV_FLAG, p->name, *(int *)p->data, "");
+    else if (p->format == MPV_FORMAT_STRING) tell(v, JF_EV_TEXT, p->name, 0, *(char **)p->data);
+}
+
+static void *listen_main(void *arg) {
+    Player *v = arg;
+    pthread_setname_np("jf-mpv-news");
+    for (;;) {
+        mpv_event *e = mpv_wait_event(v->mpv, -1);
+        pthread_mutex_lock(&v->mu);
+        bool quit = v->quit;
+        pthread_mutex_unlock(&v->mu);
+        if (quit || e->event_id == MPV_EVENT_SHUTDOWN) return NULL;
+        switch (e->event_id) {
+        case MPV_EVENT_START_FILE:
+            // From here on the position is the new file's, or unknown.
+            atomic_store(&v->position, NAN);
+            atomic_store(&v->cached, NAN);
+            tell(v, JF_EV_OPENING, "", 0, "");
+            break;
+        case MPV_EVENT_FILE_LOADED: tell(v, JF_EV_LOADED, "", 0, ""); break;
+        case MPV_EVENT_PLAYBACK_RESTART: tell(v, JF_EV_RESTARTED, "", 0, ""); break;
+        case MPV_EVENT_END_FILE: {
+            mpv_event_end_file *end = e->data;
+            char reason[8];
+            snprintf(reason, sizeof reason, "%d", end->reason);
+            tell(v, JF_EV_ENDED, reason, atomic_load(&v->position), end->reason == MPV_END_FILE_REASON_ERROR ? mpv_error_string(end->error) : "");
+            break;
+        }
+        case MPV_EVENT_PROPERTY_CHANGE: tell_property(v, e->data); break;
+        default: break; // nothing the app follows
+        }
+    }
+}
+
 static char *c_string(const uint8_t *s, size_t n) {
     char *out = malloc(n + 1);
     memcpy(out, s, n);
@@ -228,6 +307,7 @@ static char *c_string(const uint8_t *s, size_t n) {
 static void destroy(Player *v) {
     if (v->mpv) mpv_terminate_destroy(v->mpv);
     if (v->gl) CGLDestroyContext(v->gl);
+    for (News *n = v->first; n;) { News *next = n->next; free(n); n = next; }
     pthread_cond_destroy(&v->cv);
     pthread_mutex_destroy(&v->mu);
     free(v);
@@ -238,6 +318,7 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
     pthread_mutex_init(&v->mu, NULL);
     pthread_cond_init(&v->cv, NULL);
     v->front = -1;
+    v->position = v->cached = NAN;
     v->mpv = mpv_create();
     v->gl = create_gl();
     if (!v->mpv || !v->gl) { destroy(v); return 0; }
@@ -252,13 +333,13 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
     }
     free(all);
     if (mpv_initialize(v->mpv) < 0) { destroy(v); return 0; }
-    pthread_create(&v->thread, NULL, render_main, v);
+    pthread_create(&v->renderer, NULL, render_main, v);
     pthread_mutex_lock(&v->mu);
     while (!v->ready) pthread_cond_wait(&v->cv, &v->mu);
     bool failed = v->failed;
     pthread_mutex_unlock(&v->mu);
-    if (failed) { pthread_join(v->thread, NULL); destroy(v); return 0; }
-    mpv_set_wakeup_callback(v->mpv, on_event, NULL);
+    if (failed) { pthread_join(v->renderer, NULL); destroy(v); return 0; }
+    pthread_create(&v->listener, NULL, listen_main, v);
     return (uint64_t)(uintptr_t)v;
 }
 
@@ -268,7 +349,8 @@ static int closing; // players still ending; guarded by `closing_mu`
 
 static void *close_main(void *arg) {
     Player *v = arg;
-    pthread_join(v->thread, NULL); // the renderer goes before the core: mpv requires it
+    pthread_join(v->listener, NULL);
+    pthread_join(v->renderer, NULL); // the renderer goes before the core: mpv requires it
     destroy(v);
     pthread_mutex_lock(&closing_mu);
     closing--;
@@ -280,11 +362,12 @@ static void *close_main(void *arg) {
 void jf_mpv_close(uint64_t player) {
     Player *v = (Player *)(uintptr_t)player;
     if (!v) return;
-    mpv_set_wakeup_callback(v->mpv, NULL, NULL);
     pthread_mutex_lock(&v->mu);
     v->quit = true;
+    v->layer = NULL;
     pthread_cond_signal(&v->cv);
     pthread_mutex_unlock(&v->mu);
+    mpv_wakeup(v->mpv);
     pthread_mutex_lock(&closing_mu);
     closing++;
     pthread_mutex_unlock(&closing_mu);
@@ -322,12 +405,32 @@ void jf_mpv_set(uint64_t player, const uint8_t *name, size_t name_len, const uin
     free(s);
 }
 
-void jf_mpv_observe(uint64_t player, const uint8_t *name, size_t len, int32_t format) {
+void jf_mpv_observe(uint64_t player, uint64_t id, const uint8_t *name, size_t len, int32_t format) {
     Player *v = (Player *)(uintptr_t)player;
     if (!v) return;
     char *n = c_string(name, len);
-    mpv_observe_property(v->mpv, 0, n, (mpv_format)format);
+    mpv_observe_property(v->mpv, id, n, (mpv_format)format);
     free(n);
+}
+
+void jf_mpv_unobserve(uint64_t player, uint64_t id) {
+    Player *v = (Player *)(uintptr_t)player;
+    if (v) mpv_unobserve_property(v->mpv, id);
+}
+
+double jf_mpv_clock(uint64_t player, double *cached) {
+    Player *v = (Player *)(uintptr_t)player;
+    *cached = v ? atomic_load(&v->cached) : NAN;
+    return v ? atomic_load(&v->position) : NAN;
+}
+
+void jf_mpv_layer(uint64_t player, uint64_t layer) {
+    Player *v = (Player *)(uintptr_t)player;
+    if (!v) return;
+    pthread_mutex_lock(&v->mu);
+    v->layer = (void *)(uintptr_t)layer;
+    if (v->layer && v->front >= 0) jf_layer_show(v->layer, v->surf[v->front]);
+    pthread_mutex_unlock(&v->mu);
 }
 
 void jf_mpv_resize(uint64_t player, uint32_t w, uint32_t h) {
@@ -365,48 +468,30 @@ int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot) {
     return ok == 1;
 }
 
-static const char *event_text; // points into the current event: valid until the next `jf_mpv_next`
+static News *current; // between `jf_mpv_next` calls
 
 int32_t jf_mpv_next(uint64_t player, uint8_t *name, size_t name_cap, double *number, uint64_t *text_len) {
     Player *v = (Player *)(uintptr_t)player;
-    event_text = "";
+    free(current);
+    current = NULL;
     *number = 0;
     *text_len = 0;
     memset(name, 0, name_cap);
     if (!v) return 0;
-    for (;;) {
-        mpv_event *e = mpv_wait_event(v->mpv, 0);
-        switch (e->event_id) {
-        case MPV_EVENT_NONE: return 0;
-        case MPV_EVENT_FILE_LOADED: return JF_EV_LOADED;
-        case MPV_EVENT_PLAYBACK_RESTART: return JF_EV_RESTARTED;
-        case MPV_EVENT_END_FILE: {
-            mpv_event_end_file *end = e->data;
-            *number = end->reason;
-            event_text = end->reason == MPV_END_FILE_REASON_ERROR ? mpv_error_string(end->error) : "";
-            *text_len = strlen(event_text);
-            return JF_EV_ENDED;
-        }
-        case MPV_EVENT_PROPERTY_CHANGE: {
-            mpv_event_property *p = e->data;
-            size_t n = strlen(p->name);
-            memcpy(name, p->name, n < name_cap ? n : name_cap);
-            if (!p->data) return JF_EV_UNSET;
-            if (p->format == MPV_FORMAT_DOUBLE) { *number = *(double *)p->data; return JF_EV_NUMBER; }
-            if (p->format == MPV_FORMAT_FLAG) { *number = *(int *)p->data; return JF_EV_FLAG; }
-            if (p->format == MPV_FORMAT_STRING) {
-                event_text = *(char **)p->data;
-                *text_len = strlen(event_text);
-                return JF_EV_TEXT;
-            }
-            return JF_EV_UNSET;
-        }
-        default: break; // nothing the app follows
-        }
-    }
+    pthread_mutex_lock(&v->mu);
+    current = v->first;
+    if (current) v->first = current->next;
+    if (!v->first) v->last = NULL;
+    pthread_mutex_unlock(&v->mu);
+    if (!current) return 0;
+    memcpy(name, current->name, strnlen(current->name, name_cap));
+    *number = current->number;
+    *text_len = strlen(current->text);
+    return current->kind;
 }
 
 void jf_mpv_text(uint8_t *dst, size_t cap) {
-    size_t n = strlen(event_text);
-    memcpy(dst, event_text, n < cap ? n : cap);
+    if (!current) return;
+    size_t n = strlen(current->text);
+    memcpy(dst, current->text, n < cap ? n : cap);
 }

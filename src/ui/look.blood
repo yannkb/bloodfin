@@ -202,9 +202,9 @@ fn picture_box(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, key: str, 
         let shown = false
         if p is .Some(pic) {
             want.push(pic.clone())
-            if s.pictures.lookup(pic.path) is .Some(image) {
+            if s.pictures.lookup(pic.path) is .Some(t) {
                 let fade = v.style(ui.Style { fade_enter: true })
-                v.image_styled("image", size, image, fade)
+                v.image_styled("image", size, t.id, fade)
                 shown = true
             }
         }
@@ -212,6 +212,13 @@ fn picture_box(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, key: str, 
             v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", symbol, std.num.min<f32>(size.w, size.h) * 0.2, HOVER) }
         }
     }
+}
+
+/// The size of a picture in points when it is as large as fits in `w` by `h`. It is never enlarged.
+pub fn fitted(t: Texture, w: f32, h: f32) -> (f32, f32) {
+    let (tw, th) = (std.num.max<f32>(t.w.to_f32(), 1.0), std.num.max<f32>(t.h.to_f32(), 1.0))
+    let k = std.num.min<f32>(std.num.min<f32>(w / tw, h / th), 1.0)
+    (tw * k, th * k)
 }
 
 fn Item.symbol(i: Item) -> str {

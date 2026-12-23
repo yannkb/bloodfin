@@ -1,0 +1,330 @@
+/// What is in the libraries: titles as the server describes them, how to ask for them, and what to say about them.
+namespace bloodfin
+
+@derive(Copy, std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct UserData {
+    playback_position_ticks: i64 = 0
+    played: bool = false
+    is_favorite: bool = false
+    unplayed_item_count: Option<i64> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Person {
+    id: str = ""
+    name: str = ""
+    role: Option<str> = .None
+    @std.Json(rename: "Type") job: Option<str> = .None
+    primary_image_tag: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Named { id: str = "", name: str = "" }
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Link { name: Option<str> = .None, url: Option<str> = .None }
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Chapter { start_position_ticks: i64 = 0, name: Option<str> = .None, image_tag: Option<str> = .None }
+
+/// Pictures of the whole length of a file at even distances, `tile_width` by `tile_height` of them on a sheet.
+@derive(Copy, std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Previews { width: u32 = 0, height: u32 = 0, tile_width: u32 = 0, tile_height: u32 = 0, thumbnail_count: u32 = 0, interval: u32 = 0 }
+
+/// What a channel shows now.
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Showing { id: str = "", name: str = "", episode_title: Option<str> = .None, start_date: Option<str> = .None, end_date: Option<str> = .None }
+
+/// Anything a library holds: a film, an episode, an album, a person, a channel. Which fields it has depends on
+/// its kind, and on whether it came from a list or from its own page.
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Item {
+    id: str = ""
+    name: str = ""
+    @std.Json(rename: "Type") kind: str = ""
+    media_type: Option<str> = .None
+    collection_type: Option<str> = .None
+    original_title: Option<str> = .None
+    overview: Option<str> = .None
+    taglines: Vec<str> = []
+    genres: Vec<str> = []
+    tags: Vec<str> = []
+    studios: Vec<Named> = []
+    production_year: Option<i64> = .None
+    premiere_date: Option<str> = .None
+    end_date: Option<str> = .None
+    status: Option<str> = .None
+    official_rating: Option<str> = .None
+    community_rating: Option<f64> = .None
+    critic_rating: Option<f64> = .None
+    run_time_ticks: Option<i64> = .None
+    index_number: Option<i64> = .None
+    index_number_end: Option<i64> = .None
+    parent_index_number: Option<i64> = .None
+    series_id: Option<str> = .None
+    series_name: Option<str> = .None
+    season_id: Option<str> = .None
+    child_count: Option<i64> = .None
+    user_data: UserData = UserData {}
+    image_tags: Map<str, str> = Map.new()
+    backdrop_image_tags: Vec<str> = []
+    series_primary_image_tag: Option<str> = .None
+    parent_backdrop_item_id: Option<str> = .None
+    parent_backdrop_image_tags: Vec<str> = []
+    parent_thumb_item_id: Option<str> = .None
+    parent_thumb_image_tag: Option<str> = .None
+    people: Vec<Person> = []
+    media_sources: Vec<Source> = []
+    chapters: Vec<Chapter> = []
+    /// By version and then by width.
+    trickplay: Map<str, Map<str, Previews>> = Map.new()
+    part_count: Option<i64> = .None
+    local_trailer_count: Option<i64> = .None
+    special_feature_count: Option<i64> = .None
+    remote_trailers: Vec<Link> = []
+    external_urls: Vec<Link> = []
+    can_delete: Option<bool> = .None
+    can_download: Option<bool> = .None
+    date_created: Option<str> = .None
+    container: Option<str> = .None
+    path: Option<str> = .None
+
+    // Music
+    album: Option<str> = .None
+    album_id: Option<str> = .None
+    album_primary_image_tag: Option<str> = .None
+    album_artist: Option<str> = .None
+    album_artists: Vec<Named> = []
+    artist_items: Vec<Named> = []
+    has_lyrics: Option<bool> = .None
+    /// In decibels, to bring all songs to the same loudness.
+    normalization_gain: Option<f64> = .None
+    /// Its place in the playlist it was listed from.
+    playlist_item_id: Option<str> = .None
+
+    // Live TV
+    channel_id: Option<str> = .None
+    channel_name: Option<str> = .None
+    channel_number: Option<str> = .None
+    channel_primary_image_tag: Option<str> = .None
+    current_program: Option<Showing> = .None
+    start_date: Option<str> = .None
+    episode_title: Option<str> = .None
+    timer_id: Option<str> = .None
+    series_timer_id: Option<str> = .None
+    is_series: Option<bool> = .None
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Items { items: Vec<Item> = [], total_record_count: u64 = 0 }
+
+// ---------------------------------------------------------------- requests
+
+pub fn Request.views(uid: str) -> Request { Request.get("/UserViews", [("userId", uid.clone())]) }
+
+pub fn Request.resume(uid: str) -> Request {
+    Request.get("/UserItems/Resume", [("userId", uid.clone()), ("limit", "20"), ("mediaTypes", "Video"), ("enableTotalRecordCount", "false")])
+}
+
+/// The next episode of every series in progress, or of one.
+pub fn Request.next_up(uid: str, series: str) -> Request {
+    // Episodes already started show under Continue Watching, except on their own series' page.
+    let resumable = if series.is_empty() { "false" } else { "true" }
+    Request.get("/Shows/NextUp", [("userId", uid.clone()), ("seriesId", series.clone()), ("limit", "20"), ("enableResumable", resumable), ("enableTotalRecordCount", "false")])
+}
+
+/// The newest items of a library. The reply is a bare list.
+pub fn Request.latest(uid: str, view: str) -> Request {
+    Request.get("/Items/Latest", [("userId", uid.clone()), ("parentId", view.clone()), ("limit", "20")])
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortBy { Name, Added, Released, Rating }
+
+/// What a grid page lists.
+@derive(Eq, Show)
+pub struct Filter {
+    parent: str = ""
+    person: str = ""
+    genre: str = ""
+    types: str = ""
+    /// Everything below the parent, not only its direct children.
+    recursive: bool = true
+    sort: SortBy = .Name
+    unplayed: bool = false
+    favorite: bool = false
+}
+
+pub fn Request.items(uid: str, f: Filter, start: u64, limit: u64) -> Request {
+    let (by, order) = match f.sort {
+        .Name => ("SortName", "Ascending")
+        .Added => ("DateCreated,SortName", "Descending")
+        .Released => ("PremiereDate,ProductionYear,SortName", "Descending")
+        .Rating => ("CommunityRating,SortName", "Descending")
+    }
+    Request.get("/Items", [
+        ("userId", uid.clone()), ("parentId", f.parent.clone()), ("personIds", f.person.clone()), ("genres", f.genre.clone()),
+        ("includeItemTypes", f.types.clone()), ("recursive", if f.recursive { "true" } else { "" }),
+        ("sortBy", by), ("sortOrder", order), ("isPlayed", if f.unplayed { "false" } else { "" }), ("isFavorite", if f.favorite { "true" } else { "" }),
+        ("startIndex", "$start"), ("limit", "$limit"),
+    ])
+}
+
+/// Everything there is to play in a list or a library, in the order it plays.
+pub fn Request.everything_in(uid: str, i: Item, shuffled: bool) -> Request {
+    let most = "$LIST_MOST"
+    let fields = "MediaSources"
+    if i.is("Playlist") { return Request.get("/Playlists/${i.id}/Items", [("userId", uid.clone()), ("limit", move most)]) }
+    let sort = match i.kind {
+        "Series" | "Season" => "ParentIndexNumber,IndexNumber,SortName"
+        "MusicAlbum" => "ParentIndexNumber,IndexNumber,SortName"
+        "MusicArtist" | "MusicGenre" => "Album,ParentIndexNumber,IndexNumber"
+        "BoxSet" => ""
+        _ => "SortName"
+    }
+    let (artist, genre) = (if i.is("MusicArtist") { i.id.clone() } else { "" }, if i.is("MusicGenre") { i.id.clone() } else { "" })
+    Request.get("/Items", [
+        ("userId", uid.clone()), ("parentId", if artist.is_empty() && genre.is_empty() { i.id.clone() } else { "" }), ("artistIds", artist), ("genreIds", genre), ("recursive", "true")
+        ("mediaTypes", "Audio,Video"), ("isMissing", "false"), ("sortBy", if shuffled { "Random" } else { sort }), ("limit", move most), ("fields", fields), ("enableTotalRecordCount", "false")
+    ])
+}
+
+pub fn Request.genres(uid: str, parent: str) -> Request {
+    Request.get("/Genres", [("userId", uid.clone()), ("parentId", parent.clone()), ("sortBy", "SortName"), ("enableImages", "false")])
+}
+
+pub fn Request.item(uid: str, id: str) -> Request { Request.get("/Items/$id", [("userId", uid.clone())]) }
+
+pub fn Request.similar(uid: str, id: str) -> Request { Request.get("/Items/$id/Similar", [("userId", uid.clone()), ("limit", "16")]) }
+
+pub fn Request.search(uid: str, text: str) -> Request {
+    Request.get("/Items", [
+        ("userId", uid.clone()), ("searchTerm", text.clone()), ("recursive", "true"), ("includeItemTypes", "Movie,Series,Episode,BoxSet,Video"), ("limit", "80"),
+        ("enableTotalRecordCount", "false"),
+    ])
+}
+
+pub fn Request.seasons(uid: str, series: str) -> Request { Request.get("/Shows/$series/Seasons", [("userId", uid.clone())]) }
+
+pub fn Request.episodes(uid: str, series: str, season: str) -> Request {
+    Request.get("/Shows/$series/Episodes", [("userId", uid.clone()), ("seasonId", season.clone()), ("fields", "Overview")])
+}
+
+/// An episode with the ones before and after it.
+pub fn Request.around(uid: str, series: str, episode: str) -> Request {
+    Request.get("/Shows/$series/Episodes", [("userId", uid.clone()), ("adjacentTo", episode.clone())])
+}
+
+pub fn Request.set_played(uid: str, id: str, on: bool) -> Request {
+    Request { method: if on { "POST" } else { "DELETE" }, path: with_query("/UserPlayedItems/$id", [("userId", uid.clone())]) }
+}
+
+pub fn Request.set_favorite(uid: str, id: str, on: bool) -> Request {
+    Request { method: if on { "POST" } else { "DELETE" }, path: with_query("/UserFavoriteItems/$id", [("userId", uid.clone())]) }
+}
+
+// ---------------------------------------------------------------- items
+
+pub fn Item.is(i: Item, kind: str) -> bool { i.kind == kind }
+
+/// Whether it is one thing to play, and not a list of them.
+pub fn Item.is_playable(i: Item) -> bool {
+    match i.kind { "Movie" | "Episode" | "Video" | "MusicVideo" | "Trailer" | "Audio" | "AudioBook" | "TvChannel" | "Recording" => true, _ => false }
+}
+
+/// Whether playing it means playing what is in it.
+pub fn Item.is_list(i: Item) -> bool { match i.kind { "MusicAlbum" | "MusicArtist" | "Playlist" | "BoxSet" | "Series" | "Season" | "MusicGenre" => true, _ => false } }
+
+pub fn Item.is_music(i: Item) -> bool { i.is("Audio") || i.is("AudioBook") }
+
+/// Whether opening it shows a page about it.
+pub fn Item.has_page(i: Item) -> bool { (i.is_playable() && !i.is("Audio") && !i.is("TvChannel")) || i.is_list() || i.is("Person") || i.is("Book") || i.is("Program") }
+
+pub fn Item.seconds(i: Item) -> f64 { (i.run_time_ticks ?? 0).to_f64() / TICKS }
+
+/// Where to resume, in seconds; 0 when it was not started or is finished.
+pub fn UserData.resume_at(d: UserData) -> f64 { d.playback_position_ticks.to_f64() / TICKS }
+
+pub fn Item.resume_at(i: Item) -> f64 { i.user_data.resume_at() }
+
+/// How much of it was watched, 0 to 1.
+pub fn Item.progress(i: Item) -> f32 {
+    let total = i.seconds()
+    if total <= 0.0 { 0.0 } else { std.num.min<f64>(i.resume_at() / total, 1.0).to_f32() }
+}
+
+/// `S2:E4`, or "" for anything but a numbered episode.
+pub fn Item.episode_code(i: Item) -> str {
+    let .Some(e) = i.index_number else { return "" }
+    let last = if i.index_number_end is .Some(n) && n > e { "-$n" } else { "" }
+    if i.parent_index_number is .Some(s) { "S$s:E$e$last" } else { "E$e$last" }
+}
+
+/// The years a series ran, or the year of anything else.
+pub fn Item.years(i: Item) -> str {
+    let .Some(from) = i.production_year else { return "" }
+    if !i.is("Series") { return "$from" }
+    if i.status == .Some("Continuing") { return "$from – Present" }
+    let .Some(end) = i.end_date else { return "$from" }
+    if end.len() < 4 || end[0..4] == "$from" { "$from" } else { "$from – ${end[0..4]}" }
+}
+
+/// What a card says: an episode goes by its series.
+pub fn Item.card_title(i: Item) -> str { if i.is("Episode") && i.series_name is .Some(s) { s.clone() } else { i.name.clone() } }
+
+pub fn Item.card_detail(i: Item) -> str {
+    if !i.is("Episode") { return i.years() }
+    let code = i.episode_code()
+    if code.is_empty() { i.name.clone() } else { "$code · ${i.name}" }
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// A picture on the server and the size in pixels to have it in. `path` doubles as its cache key.
+@derive(Eq, Show)
+pub struct Picture {
+    path: str
+    w: u32
+    h: u32
+    /// All of it fits into that size, whatever its shape. Else its middle fills it.
+    whole: bool = false
+}
+
+fn picture(item: str, kind: str, tag: str, w: u32, h: u32) -> Option<Picture> {
+    .Some(Picture { path: with_query("/Items/$item/Images/$kind", [("fillWidth", "$w"), ("fillHeight", "$h"), ("quality", "90"), ("format", "Jpg"), ("tag", tag.clone())]), w, h })
+}
+
+/// The upright picture. An episode shows its series' poster.
+pub fn Item.poster(i: Item) -> Option<Picture> {
+    if i.is("Episode") {
+        if i.series_id is .Some(series) && i.series_primary_image_tag is .Some(tag) { return picture(series, "Primary", tag, 360, 540) }
+        return .None
+    }
+    if i.image_tags.get_view("Primary") is .Some(tag) { return picture(i.id, "Primary", tag, 360, 540) }
+    .None
+}
+
+/// The wide picture for a card: a still for an episode, else the nearest thing to one.
+pub fn Item.still(i: Item) -> Option<Picture> {
+    let primary = i.image_tags.get_view("Primary")
+    if (i.is("Episode") || i.is("CollectionFolder") || i.is("UserView") || i.is("Video")) && primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }
+    if i.image_tags.get_view("Thumb") is .Some(tag) { return picture(i.id, "Thumb", tag, 640, 360) }
+    if !i.backdrop_image_tags.is_empty() { return picture(i.id, "Backdrop/0", i.backdrop_image_tags[0], 640, 360) }
+    if i.parent_thumb_item_id is .Some(p) && i.parent_thumb_image_tag is .Some(tag) { return picture(p, "Thumb", tag, 640, 360) }
+    if i.parent_backdrop_item_id is .Some(p) && !i.parent_backdrop_image_tags.is_empty() { return picture(p, "Backdrop/0", i.parent_backdrop_image_tags[0], 640, 360) }
+    if primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }
+    .None
+}
+
+/// The large picture behind a page.
+pub fn Item.backdrop(i: Item) -> Option<Picture> {
+    if !i.backdrop_image_tags.is_empty() { return picture(i.id, "Backdrop/0", i.backdrop_image_tags[0], 1600, 900) }
+    if i.parent_backdrop_item_id is .Some(p) && !i.parent_backdrop_image_tags.is_empty() { return picture(p, "Backdrop/0", i.parent_backdrop_image_tags[0], 1600, 900) }
+    .None
+}
+
+pub fn Person.portrait(p: Person) -> Option<Picture> {
+    let .Some(tag) = p.primary_image_tag else { return .None }
+    picture(p.id, "Primary", tag, 240, 360)
+}
+

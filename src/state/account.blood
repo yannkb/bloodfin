@@ -1,0 +1,47 @@
+/// Signing in and out.
+namespace bloodfin
+
+/// Shows the app for `session`.
+pub fn State.enter(mut s: State, move session: Session) {
+    s.session = .Some(move session)
+    s.form = Form {}
+    s.go_home()
+}
+
+/// Back to the form, for example because the server no longer knows the token.
+fn State.leave(mut s: State, why: str) {
+    if s.player.is_open() { s.outbox.push(.ClosePlayer) }
+    let server = s.base()
+    let name = if s.session is .Some(x) { x.server_name.clone() } else { "" }
+    let user = if s.session is .Some(x) { x.user_name.clone() } else { "" }
+    s.outbox.push(.KeepSession(.None))
+    s.session = .None
+    s.tags = Map.new()
+    s.reports = []
+    s.marks = Map.new()
+    s.pages = []
+    s.views = []
+    s.home = Home {}
+    s.search = Search {}
+    s.player = Player {}
+    s.queue = Queue {}
+    s.form = Form { stage: .Account, server: server.clone(), url: server, server_name: name, user, error: why.clone() }
+}
+
+fn State.connect(mut s: State) {
+    let url = server_url(s.form.server)
+    if url.is_empty() || s.form.busy { return }
+    s.form.busy = true
+    s.form.error = ""
+    s.form.url = url.clone()
+    s.send(.Server(move url), Request.server_info())
+}
+
+fn State.sign_in(mut s: State) {
+    if s.form.busy { return }
+    if s.form.user.trim().is_empty() { s.form.error = "Enter your user name."; return }
+    s.form.busy = true
+    s.form.error = ""
+    let request = Request.login(s.form.user.trim(), s.form.password)
+    s.send(.SignIn, move request)
+}

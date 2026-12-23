@@ -374,9 +374,9 @@ fn hero(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
         v.stack("art", ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: art_h } }) { mut v =>
             if i.backdrop() is .Some(p) {
                 want.push(p.clone())
-                if s.pictures.lookup(p.path) is .Some(image) {
+                if s.pictures.lookup(p.path) is .Some(t) {
                     let fade = v.style(ui.Style { fade_enter: true, opacity: 0.75 })
-                    v.image_styled("image", ui.Size { w: s.w, h: s.w * 9.0 / 16.0 }, image, fade)
+                    v.image_styled("image", ui.Size { w: s.w, h: s.w * 9.0 / 16.0 }, t.id, fade)
                 }
             }
             let down = v.style(ui.Style { gradient: .Some(ui.Gradient { from: veil(BG, 0.15), to: ink(BG), vertical: true }) })

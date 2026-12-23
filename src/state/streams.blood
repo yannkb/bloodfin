@@ -1,0 +1,262 @@
+/// Playing a title: its versions and tracks, how to ask the server for a stream, and what to tell it meanwhile.
+namespace bloodfin
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Stream {
+    index: i64 = 0
+    @std.Json(rename: "Type") kind: str = ""
+    codec: Option<str> = .None
+    display_title: Option<str> = .None
+    language: Option<str> = .None
+    title: Option<str> = .None
+    is_external: bool = false
+    is_text_subtitle_stream: bool = false
+    delivery_method: Option<str> = .None
+    delivery_url: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Source {
+    id: str = ""
+    name: Option<str> = .None
+    container: Option<str> = .None
+    size: Option<i64> = .None
+    bitrate: Option<i64> = .None
+    @std.Json(rename: "ETag") etag: Option<str> = .None
+    media_streams: Vec<Stream> = []
+    default_audio_stream_index: Option<i64> = .None
+    default_subtitle_stream_index: Option<i64> = .None
+    supports_direct_play: bool = true
+    live_stream_id: Option<str> = .None
+    transcoding_url: Option<str> = .None
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Playback {
+    media_sources: Vec<Source> = []
+    play_session_id: Option<str> = .None
+    error_code: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Segment {
+    @std.Json(rename: "Type") kind: str = ""
+    start_ticks: i64 = 0
+    end_ticks: i64 = 0
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Segments { items: Vec<Segment> = [] }
+
+// ---------------------------------------------------------------- requests
+
+/// mpv plays every format as it is, so the server only converts what is over the bitrate limit.
+const DEVICE_PROFILE: str = "{\"Name\":\"Bloodfin\",\"MaxStaticBitrate\":1000000000,\"MaxStreamingBitrate\":1000000000,\"DirectPlayProfiles\":[{\"Type\":\"Video\"},{\"Type\":\"Audio\"}],\"TranscodingProfiles\":[{\"Container\":\"ts\",\"Type\":\"Video\",\"Protocol\":\"hls\",\"Context\":\"Streaming\",\"VideoCodec\":\"h264\",\"AudioCodec\":\"aac,mp3,ac3\",\"MaxAudioChannels\":\"6\",\"MinSegments\":1,\"BreakOnNonKeyFrames\":true}],\"ContainerProfiles\":[],\"CodecProfiles\":[],\"SubtitleProfiles\":[{\"Format\":\"srt\",\"Method\":\"External\"},{\"Format\":\"srt\",\"Method\":\"Embed\"},{\"Format\":\"subrip\",\"Method\":\"Embed\"},{\"Format\":\"ass\",\"Method\":\"External\"},{\"Format\":\"ass\",\"Method\":\"Embed\"},{\"Format\":\"ssa\",\"Method\":\"External\"},{\"Format\":\"ssa\",\"Method\":\"Embed\"},{\"Format\":\"vtt\",\"Method\":\"External\"},{\"Format\":\"webvtt\",\"Method\":\"Embed\"},{\"Format\":\"mov_text\",\"Method\":\"Embed\"},{\"Format\":\"sub\",\"Method\":\"Embed\"},{\"Format\":\"pgssub\",\"Method\":\"Embed\"},{\"Format\":\"pgs\",\"Method\":\"Embed\"},{\"Format\":\"dvdsub\",\"Method\":\"Embed\"},{\"Format\":\"dvbsub\",\"Method\":\"Embed\"}]}"
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PlaybackBody {
+    user_id: str
+    max_streaming_bitrate: i64
+    start_time_ticks: i64
+    media_source_id: Option<str>
+    audio_stream_index: Option<i64>
+    subtitle_stream_index: Option<i64>
+    /// A channel has to be tuned in to before it can play.
+    auto_open_live_stream: bool
+    @std.Json(raw: true) device_profile: str
+}
+
+/// Asks how to play an item. `bitrate` is a limit in bits per second; 0 plays the file as it is.
+pub fn Request.playback(uid: str, item: Item, how: Choices, bitrate: i64, start: f64) -> Request {
+    Request.post("/Items/${item.id}/PlaybackInfo", PlaybackBody {
+        user_id: uid.clone(), max_streaming_bitrate: if bitrate == 0 || item.is_music() { 1000000000 } else { bitrate }, start_time_ticks: (start * TICKS).to_i64()
+        media_source_id: if how.version.is_empty() { .None } else { .Some(how.version.clone()) }, audio_stream_index: how.audio, subtitle_stream_index: how.subtitle
+        auto_open_live_stream: item.is("TvChannel"), device_profile: DEVICE_PROFILE
+    })
+}
+
+/// Lets go of a channel's tuner.
+pub fn Request.close_live(id: str) -> Request { Request { method: "POST", path: with_query("/LiveStreams/Close", [("liveStreamId", id.clone())]) } }
+
+/// Where the user left an item, and whether they saw it to the end.
+pub fn Request.user_data(uid: str, id: str) -> Request { Request.get("/UserItems/$id/UserData", [("userId", uid.clone())]) }
+
+pub fn Request.segments(id: str) -> Request { Request { path: "/MediaSegments/$id" } }
+
+/// Where playback stands, for the server's "now playing" and resume point.
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Report {
+    item_id: str
+    media_source_id: str
+    play_session_id: str
+    play_method: str
+    position_ticks: i64
+    is_paused: bool = false
+    is_muted: bool = false
+    volume_level: i64 = 100
+    audio_stream_index: Option<i64> = .None
+    subtitle_stream_index: Option<i64> = .None
+    can_seek: bool = true
+    live_stream_id: Option<str> = .None
+    playlist_item_id: Option<str> = .None
+    repeat_mode: str = "RepeatNone"
+    playback_order: str = "Default"
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReportKind { Start, Progress, Stop }
+
+pub fn Request.report(kind: ReportKind, r: Report) -> Request {
+    Request.post(match kind { .Start => "/Sessions/Playing", .Progress => "/Sessions/Playing/Progress", .Stop => "/Sessions/Playing/Stopped" }, r)
+}
+
+/// The file itself, byte for byte.
+pub fn direct_url(server: str, item: Item, source: Source, play_session: str) -> str {
+    let kind = if item.is_music() { "Audio" } else { "Videos" }
+    let path = with_query("/$kind/${item.id}/stream", [
+        ("static", "true"), ("mediaSourceId", source.id.clone()), ("playSessionId", play_session.clone()), ("tag", (source.etag ?? "").clone())
+        ("liveStreamId", (source.live_stream_id ?? "").clone())
+    ])
+    "$server$path"
+}
+
+// ---------------------------------------------------------------- how to play
+
+/// What the user chose before or while playing; what they left open is up to the server.
+@derive(Eq, Show)
+pub struct Choices {
+    /// The version's id, or "".
+    version: str = ""
+    audio: Option<i64> = .None
+    /// -1 for none.
+    subtitle: Option<i64> = .None
+}
+
+/// The server's answer: which file, and from where.
+@derive(Eq)
+pub struct Way {
+    source: Source = Source {}
+    /// The server's name for this playback.
+    session: str = ""
+    url: str = ""
+    transcoding: bool = false
+    audio: Option<i64> = .None
+    subtitle: Option<i64> = .None
+}
+
+/// Reads the server's answer, or says why it can't be played.
+pub fn read_way(body: [u8], server: str, item: Item, how: Choices) -> Result<Way, str> {
+    let .Some(r) = decoded<Playback>(body) else { return .Err(problem(UNREADABLE)) }
+    if r.media_sources.is_empty() || r.error_code.is_some() {
+        return .Err(match r.error_code ?? "" {
+            "NotAllowed" => "Your account isn't allowed to play this."
+            "RateLimitExceeded" => "Too many streams are playing on this account."
+            _ => "The server has nothing to play here."
+        })
+    }
+    let source = r.media_sources[0].clone()
+    for m in r.media_sources { if m.id == how.version { source = m.clone() } }
+    let session = (r.play_session_id ?? "").clone()
+    let w = Way { session: session.clone(), audio: how.audio, subtitle: .Some(how.subtitle ?? source.default_subtitle_stream_index ?? -1) }
+    if w.audio.is_none() { w.audio = source.default_audio_stream_index }
+    if source.transcoding_url is .Some(path) && !source.supports_direct_play {
+        w.transcoding = true
+        w.url = "$server$path"
+    } else {
+        w.url = direct_url(server, item, source, session)
+    }
+    w.source = move source
+    .Ok(move w)
+}
+
+/// Why the server converts it, such as `VideoCodecNotSupported`, from the address it gave.
+pub fn Source.reasons(s: Source) -> str {
+    let url = (s.transcoding_url ?? "").clone()
+    for part in url.split("&") { if part.starts_with("TranscodeReasons=") { return part[17..part.len()].clone().replace("%2C", ",").replace(",", ", ") } }
+    ""
+}
+
+pub fn Source.streams(s: Source, kind: str) -> Vec<Stream> { [t.clone() for t in s.media_streams if t.kind == kind] }
+
+pub fn Source.stream(s: Source, index: i64) -> Option<Stream> {
+    for t in s.media_streams { if t.index == index { return .Some(t.clone()) } }
+    .None
+}
+
+/// mpv numbers a file's own tracks from 1 for each type, leaving out those in files beside it.
+pub fn Source.track_id(s: Source, index: i64) -> Option<u64> {
+    for t in s.media_streams {
+        if t.index != index { continue }
+        if t.is_external { return .None }
+        let n: u64 = 0
+        for other in s.media_streams {
+            if other.kind == t.kind && !other.is_external { n += 1 }
+            if other.index == index { return .Some(n) }
+        }
+    }
+    .None
+}
+
+/// The track of another file that is most like `t`: the same language, and the same title if there is one.
+pub fn Source.like(s: Source, t: Stream) -> Option<i64> {
+    let best: Option<i64> = .None
+    let score: u64 = 0
+    for x in s.media_streams {
+        if x.kind != t.kind || x.language != t.language { continue }
+        let n: u64 = 1
+        if x.title == t.title { n += 2 }
+        if x.codec == t.codec { n += 1 }
+        if n > score {
+            score = n
+            best = .Some(x.index)
+        }
+    }
+    best
+}
+
+/// Where one of the previews of a timeline is: which sheet, and which part of it.
+@derive(Eq, Show)
+pub struct Preview { path: str, x: u32, y: u32, w: u32, h: u32 }
+
+/// The preview for `at` seconds into version `source`.
+pub fn Item.preview(i: Item, source: str, at: f64) -> Option<Preview> {
+    let .Some(sizes) = i.trickplay.get_view(source) else { return .None }
+    // One is enough to look at; servers usually make a single width anyway.
+    let pick: Option<Previews> = .None
+    sizes.for_each { _, p => if pick is .Some(q) { if p.width < q.width { pick = .Some(p) } } else { pick = .Some(p) } }
+    let .Some(p) = pick else { return .None }
+    let sheet = p.tile_width * p.tile_height
+    if p.interval == 0 || sheet == 0 || p.thumbnail_count == 0 { return .None }
+    let n = std.num.min<u32>((std.num.max<f64>(at, 0.0) * 1000.0).to_u64().to_u32() / p.interval, p.thumbnail_count - 1)
+    let cell = n % sheet
+    .Some(Preview {
+        path: with_query("/Videos/${i.id}/Trickplay/${p.width}/${n / sheet}.jpg", [("mediaSourceId", source.clone())])
+        x: cell % p.tile_width * p.width, y: cell / p.tile_width * p.height, w: p.width, h: p.height
+    })
+}
+
+/// The chapter that plays at `at` seconds.
+pub fn Item.chapter_at(i: Item, at: f64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for n in 0..i.chapters.len() { if i.chapters[n].starts() <= at + 0.05 { found = .Some(n) } }
+    found
+}
+
+pub fn Chapter.starts(c: Chapter) -> f64 { c.start_position_ticks.to_f64() / TICKS }
+
+pub fn Chapter.title(c: Chapter, n: u64) -> str { if c.name is .Some(x) && !x.is_empty() { x.clone() } else { "Chapter ${n + 1}" } }
+
+pub fn Segment.starts(x: Segment) -> f64 { x.start_ticks.to_f64() / TICKS }
+
+pub fn Segment.ends(x: Segment) -> f64 { x.end_ticks.to_f64() / TICKS }
+
+// ---------------------------------------------------------------- lyrics
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Lyric { text: str = "", start: Option<i64> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Lyrics { lyrics: Vec<Lyric> = [] }
+
+pub fn Request.lyrics(id: str) -> Request { Request { path: "/Audio/$id/Lyrics" } }
+

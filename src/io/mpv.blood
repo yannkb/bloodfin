@@ -15,10 +15,13 @@ pub enum EndReason { Finished, Stopped, Failed }
 /// What the core reports. Property names are mpv's own.
 @derive(Eq, Show)
 pub enum MpvNews {
+    /// On to the next file.
+    Opening
     Loaded
     /// Playback started, or resumed after a seek.
     Restarted
-    Ended { reason: EndReason, message: str }
+    /// `at` is how far it got, in seconds, NaN when nothing played.
+    Ended { reason: EndReason, message: str, at: f64 }
     Number { name: str, value: f64 }
     Flag { name: str, value: bool }
     Text { name: str, value: str }
@@ -26,15 +29,26 @@ pub enum MpvNews {
     Unset(str)
 }
 
-/// The properties the player follows, by the type they arrive as.
+/// The properties the player follows, by the type they arrive as. The first and the third change all the
+/// time, so they only come through `Mpv.clock`.
 priv const NUMBERS: [str; 6] = ["time-pos", "duration", "demuxer-cache-time", "volume", "speed", "sub-delay"]
 priv const FLAGS: [str; 4] = ["pause", "paused-for-cache", "seeking", "mute"]
-priv const TEXTS: [str; 2] = ["track-list", "hwdec-current"]
+priv const TEXTS: [str; 3] = ["track-list", "hwdec-current", "audio-device-list"]
 
-priv const DEFAULTS: [str; 13] = [
+/// What the playback info shows, followed only while it does.
+pub const STATS: [str; 12] = [
+    "video-codec", "video-params", "video-bitrate", "audio-codec", "audio-params", "audio-bitrate", "container-fps", "estimated-vf-fps",
+    "decoder-frame-drop-count", "frame-drop-count", "demuxer-cache-duration", "current-ao",
+]
+priv const STATS_ID: u64 = 1
+
+priv const DEFAULTS: [str; 14] = [
     "vo=libmpv", "hwdec=auto-safe", "idle=yes", "terminal=no", "osc=no", "osd-level=0",
     "input-default-bindings=no", "load-scripts=no", "ytdl=no", "sub-auto=no", "audio-client-name=Bloodfin",
-    "demuxer-max-bytes=150MiB", "demuxer-max-back-bytes=50MiB",
+    // The next file is opened as soon as this one is fully read, so music has no gaps.
+    "prefetch-playlist=yes", "gapless-audio=weak",
+    // Read far ahead in one go, then rest: the server's disk and the radio need not run all the time.
+    "demuxer-hysteresis-secs=60",
 ]
 
 pub fn Mpv.is_open(m: Mpv) -> bool { m.handle != 0 }
@@ -46,10 +60,22 @@ pub fn Mpv.open(options: Vec<str>) -> Mpv needs { Native } {
     for o in DEFAULTS { all.push(o.clone()) }
     for o in options { all.push(o.clone()) }
     let m = Mpv { handle: Native.mpv_open(nul_terminated(all)) }
-    for name in NUMBERS { Native.mpv_observe(m.handle, std.bytes.of_str(name), FORMAT_DOUBLE) }
-    for name in FLAGS { Native.mpv_observe(m.handle, std.bytes.of_str(name), FORMAT_FLAG) }
-    for name in TEXTS { Native.mpv_observe(m.handle, std.bytes.of_str(name), FORMAT_STRING) }
+    for name in NUMBERS { Native.mpv_observe(m.handle, 0, std.bytes.of_str(name), FORMAT_DOUBLE) }
+    for name in FLAGS { Native.mpv_observe(m.handle, 0, std.bytes.of_str(name), FORMAT_FLAG) }
+    for name in TEXTS { Native.mpv_observe(m.handle, 0, std.bytes.of_str(name), FORMAT_STRING) }
     m
+}
+
+/// Starts or stops the news about `STATS`.
+pub fn Mpv.watch_stats(m: Mpv, on: bool) needs { Native } {
+    if on { for name in STATS { Native.mpv_observe(m.handle, STATS_ID, std.bytes.of_str(name), FORMAT_STRING) } } else { Native.mpv_unobserve(m.handle, STATS_ID) }
+}
+
+/// The position, and up to where it can play without waiting, in seconds. NaN while unknown.
+pub fn Mpv.clock(m: Mpv) -> (f64, f64) needs { Native } {
+    let cached: f64 = 0.0
+    let at = Native.mpv_clock(m.handle, mut cached)
+    (at, cached)
 }
 
 /// Ends the core, in the background: a stalled stream can hold it up for a while.
@@ -62,6 +88,9 @@ pub fn Mpv.set(m: Mpv, name: str, value: str) needs { Native } { Native.mpv_set(
 
 /// The size in pixels to render at: the video box on screen.
 pub fn Mpv.resize(m: Mpv, w: u32, h: u32) needs { Native } { Native.mpv_resize(m.handle, w, h) }
+
+/// Shows the frames in `layer`, behind the window's UI, without the UI's help.
+pub fn Mpv.show_in(m: Mpv, layer: u64) needs { Native } { Native.mpv_layer(m.handle, layer) }
 
 /// Grows by one with each finished frame; 0 before the first.
 pub fn Mpv.frame(m: Mpv) -> u64 needs { Native } { Native.mpv_frame(m.handle) }
@@ -93,10 +122,11 @@ pub fn Mpv.next(m: Mpv) -> Option<MpvNews> needs { Native } {
     .Some(match kind {
         1 => .Loaded
         2 => .Restarted
-        3 => .Ended { reason: if number == 0.0 { .Finished } else if number == 4.0 { .Failed } else { .Stopped }, message: value }
+        3 => .Ended { reason: match name { "0" => .Finished, "4" => .Failed, _ => .Stopped }, message: value, at: number }
         4 => .Number { name, value: number }
         5 => .Flag { name, value: number != 0.0 }
         6 => .Text { name, value }
+        8 => .Opening
         _ => .Unset(name)
     })
 }

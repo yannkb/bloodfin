@@ -1,0 +1,282 @@
+/// Pages: opening them, fetching what they show, and keeping that right when something changes.
+namespace bloodfin
+
+pub fn State.page(s: State) -> view Page from { s } { s.pages[s.pages.len() - 1] }
+
+fn State.top(s: State) -> u64 { s.pages.len() - 1 }
+
+fn State.page_index(s: State, key: u64) -> Option<u64> {
+    for i in 0..s.pages.len() { if s.pages[i].key == key { return .Some(i) } }
+    .None
+}
+
+fn State.push_page(mut s: State, move p: Page) -> u64 {
+    let key = s.new_id()
+    p.key = key
+    s.pages.push(move p)
+    if s.pages.len() > HISTORY { let _ = try s.pages.remove(0) }
+    key
+}
+
+fn State.go_home(mut s: State) {
+    if s.pages.is_empty() || s.page().kind != .Home { let _ = s.push_page(Page { kind: .Home }) }
+    s.load_home()
+}
+
+fn State.load_home(mut s: State) {
+    let uid = s.uid()
+    s.home.stale = false
+    let top = s.top()
+    s.pages[top].error = ""
+    s.send(.Views, Request.views(uid))
+    s.send(.Resume, Request.resume(uid))
+    s.send(.NextUp, Request.next_up(uid, ""))
+}
+
+fn State.go_search(mut s: State) { if s.page().kind != .Search { let _ = s.push_page(Page { kind: .Search }) } }
+
+fn State.open_grid(mut s: State, title: str, move filter: Filter) {
+    let library = !filter.parent.is_empty() && filter.recursive
+    let parent = filter.parent.clone()
+    let key = s.push_page(Page { kind: .Grid, title: title.clone(), filter: move filter })
+    s.load_grid(s.top(), 0)
+    if library { s.send(.Genres(key), Request.genres(s.uid(), parent)) }
+}
+
+fn State.load_grid(mut s: State, ix: u64, start: u64) {
+    let request = Request.items(s.uid(), s.pages[ix].filter, start, PAGE_SIZE)
+    s.send(.Grid { page: s.pages[ix].key }, move request)
+    s.pages[ix].loading = true
+    s.pages[ix].error = ""
+    s.pages[ix].asked = s.last_id
+    s.pages[ix].restart = start == 0
+}
+
+/// Fetches the next part of a grid once the rows drawn come near the end of what is there.
+pub fn State.load_more(mut s: State) {
+    if s.pages.is_empty() || s.page().kind != .Grid { return }
+    let p = s.page()
+    let have = p.items.len()
+    if p.loading || !p.error.is_empty() || have >= p.total { return }
+    let g = posters_across(s.w)
+    if s.rows(g.rows(have), g.row_h).1 + 4 >= g.rows(have) { s.load_grid(s.top(), have) }
+}
+
+/// Starts a grid over, for example after its order changed.
+fn State.restart_grid(mut s: State) {
+    let ix = s.top()
+    s.pages[ix].menu = .None
+    s.want_scroll = -1000000.0
+    s.load_grid(ix, 0)
+}
+
+/// Finds an item on the shown page first, then anywhere else.
+pub fn State.find(s: State, id: str) -> Option<Item> {
+    let at = s.pages.len()
+    while at > 0 {
+        at -= 1
+        let p = s.pages[at]
+        if p.item.id == id { return .Some(p.item.clone()) }
+        if p.next is .Some(n) && n.id == id { return .Some(n.clone()) }
+        if in_list(p.items, id) is .Some(i) { return .Some(i) }
+        if in_list(p.episodes, id) is .Some(i) { return .Some(i) }
+        if in_list(p.similar, id) is .Some(i) { return .Some(i) }
+        if in_list(p.people, id) is .Some(i) { return .Some(i) }
+    }
+    if in_list(s.home.resume, id) is .Some(i) { return .Some(i) }
+    if in_list(s.home.next_up, id) is .Some(i) { return .Some(i) }
+    for x in s.home.latest { if in_list(x.items, id) is .Some(i) { return .Some(i) } }
+    if in_list(s.search.results, id) is .Some(i) { return .Some(i) }
+    in_list(s.views, id)
+}
+
+fn in_list(items: Vec<Item>, id: str) -> Option<Item> {
+    for i in items { if i.id == id { return .Some(i.clone()) } }
+    .None
+}
+
+fn State.open(mut s: State, id: str) {
+    let .Some(i) = s.find(id) else { return }
+    match i.kind {
+        "CollectionFolder" | "UserView" => {
+            let types = match i.collection_type ?? "" {
+                "movies" => "Movie"
+                "tvshows" => "Series"
+                "boxsets" => "BoxSet"
+                "musicvideos" => "MusicVideo"
+                "homevideos" => "Video,Movie"
+                _ => "Movie,Series,Video"
+            }
+            if s.page().kind == .Grid && s.page().filter.parent == i.id { return }
+            s.open_grid(i.name, Filter { parent: i.id.clone(), types })
+        }
+        "BoxSet" | "Folder" | "Playlist" => s.open_grid(i.name, Filter { parent: i.id.clone(), recursive: false })
+        "Person" => s.open_grid(i.name, Filter { person: i.id.clone(), types: "Movie,Series" })
+        _ => if i.has_page() { s.open_detail(move i) }
+    }
+}
+
+fn State.open_detail(mut s: State, move i: Item) {
+    if s.page().kind == .Detail && s.page().item.id == i.id { return }
+    let _ = s.push_page(Page { kind: .Detail, item: move i })
+    s.load_detail(s.top())
+}
+
+fn State.load_detail(mut s: State, ix: u64) {
+    let uid = s.uid()
+    let key = s.pages[ix].key
+    let item = s.pages[ix].item.clone()
+    s.pages[ix].stale = false
+    s.pages[ix].error = ""
+    s.pages[ix].loading = !s.pages[ix].full
+    s.send(.Item(key), Request.item(uid, item.id))
+    if s.pages[ix].similar.is_empty() && !item.is("Episode") { s.send(.Similar(key), Request.similar(uid, item.id)) }
+    if item.is("Series") {
+        s.send(.SeriesNext(key), Request.next_up(uid, item.id))
+        s.send(.Seasons(key), Request.seasons(uid, item.id))
+        let season = s.pages[ix].season.clone()
+        if !season.is_empty() { s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(uid, item.id, season)) }
+    } else if item.series_id is .Some(series) && item.season_id is .Some(season) {
+        s.pages[ix].season = season.clone()
+        s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(uid, series, season))
+    }
+}
+
+fn State.show_season(mut s: State, ix: u64, season: str) {
+    let key = s.pages[ix].key
+    s.pages[ix].season = season.clone()
+    s.pages[ix].episodes = []
+    s.pages[ix].loading = true
+    let request = Request.episodes(s.uid(), s.pages[ix].item.id, season)
+    s.send(.Episodes { page: key, season: season.clone() }, move request)
+}
+
+fn State.back(mut s: State) {
+    if s.pages.len() < 2 { return }
+    s.pages.truncate(s.pages.len() - 1)
+    s.catch_up()
+}
+
+/// Something changed on the server: fetches again what the shown page shows, keeping it on screen meanwhile.
+/// The pages before it follow once they show again.
+pub fn State.refresh(mut s: State) {
+    if s.pages.is_empty() { return }
+    s.home.stale = true
+    for p in mut s.pages { p.stale = true }
+    s.catch_up()
+}
+
+/// Long lists stay as they are, or their place would be lost; `each_copy` keeps their items right.
+fn State.catch_up(mut s: State) {
+    let ix = s.top()
+    match s.pages[ix].kind {
+        .Home => if s.home.stale { s.load_home() }
+        .Detail => if s.pages[ix].stale { s.load_detail(ix) }
+        .Search | .Grid => {}
+    }
+}
+
+fn State.reload(mut s: State) {
+    match s.page().kind {
+        .Grid => s.restart_grid()
+        .Search => s.ask_search()
+        .Home | .Detail => s.refresh()
+    }
+}
+
+/// Asks for what the search box says. Only the newest question matters.
+fn State.ask_search(mut s: State) {
+    s.search.ask_at = .None
+    let text = s.search.text.trim()
+    if text.is_empty() {
+        s.search.results = []
+        s.search.answered = ""
+        return
+    }
+    let old: Vec<u64> = []
+    s.tags.for_each { id, tag => if tag is .Search(_) { old.push(id) } }
+    for id in old {
+        let _ = s.tags.remove(id)
+        s.outbox.push(.Cancel(id))
+    }
+    for p in mut s.pages { if p.kind == .Search { p.error = "" } }
+    let request = Request.search(s.uid(), text)
+    s.send(.Search(move text), move request)
+}
+
+// ---------------------------------------------------------------- watched and favourite
+
+/// Changes an item wherever it shows, ahead of the server's answer.
+fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
+    for p in mut s.pages {
+        if p.item.id == id { change(mut p.item.user_data) }
+        for i in mut p.items { if i.id == id { change(mut i.user_data) } }
+        for i in mut p.episodes { if i.id == id { change(mut i.user_data) } }
+        for i in mut p.similar { if i.id == id { change(mut i.user_data) } }
+    }
+    for i in mut s.home.resume { if i.id == id { change(mut i.user_data) } }
+    for i in mut s.home.next_up { if i.id == id { change(mut i.user_data) } }
+    for x in mut s.home.latest { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
+    for i in mut s.search.results { if i.id == id { change(mut i.user_data) } }
+}
+
+fn State.mark_played(mut s: State, id: str, on: bool) {
+    s.each_copy(id) { mut d =>
+        d.played = on
+        d.playback_position_ticks = 0
+        if on { d.unplayed_item_count = .None }
+    }
+    // Marking a series covers its episodes.
+    for p in mut s.pages { if p.item.id == id && p.item.is("Series") { for i in mut p.episodes { i.user_data.played = on } } }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn State.fail_page(mut s: State, kind: PageKind, key: u64, why: str) {
+    for p in mut s.pages {
+        if p.kind == kind && (key == 0 || p.key == key) {
+            p.loading = false
+            p.error = why.clone()
+        }
+    }
+    // A page that still has something to show has no room for the reason.
+    let p = s.page()
+    if p.error.is_empty() || p.kind != kind { return }
+    let filled = match kind { .Home => !s.home.latest.is_empty(), .Grid => !p.items.is_empty(), .Detail => p.full, .Search => !s.search.answered.is_empty() }
+    if filled { s.toast(why) }
+}
+
+fn is_video_library(v: Item) -> bool {
+    match v.collection_type ?? "" { "music" | "books" | "livetv" | "playlists" | "photos" => false, _ => true }
+}
+
+fn holds(items: Vec<Item>, id: str) -> bool {
+    for i in items { if i.id == id { return true } }
+    false
+}
+
+/// A person as an item, so cast shelves are shelves like any other.
+fn person_item(p: Person) -> Item {
+    let i = Item { id: p.id.clone(), name: p.name.clone(), kind: "Person", overview: .Some((p.role ?? p.job ?? "").clone()) }
+    if p.primary_image_tag is .Some(tag) { i.image_tags.insert("Primary", tag.clone()) }
+    i
+}
+
+fn State.put_latest(mut s: State, view: str, items: Vec<Item>) {
+    let title = "Latest"
+    for v in s.views { if v.id == view { title = "Latest in ${v.name}" } }
+    let next = [i.clone() for i in items if i.has_page() || i.is("BoxSet")]
+    for x in mut s.home.latest {
+        if x.view == view { x.items = move next; return }
+    }
+    s.home.latest.push(Shelf { view: view.clone(), title: move title, items: move next })
+}
+
+/// Shelves in the order of the libraries, whichever answered first.
+pub fn State.latest_in_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for v in s.views {
+        for i in 0..s.home.latest.len() { if s.home.latest[i].view == v.id && !s.home.latest[i].items.is_empty() { out.push(i) } }
+    }
+    out
+}

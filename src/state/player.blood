@@ -1,5 +1,6 @@
 /// One playback, from asking the server how to play an item to telling it where the user stopped.
-/// Like `app.blood` this does no I/O: mpv's news comes in, jobs for it go out.
+/// `queue.blood` knows what follows it. Like `app.blood` this does no I/O: mpv's news comes in, jobs for it
+/// go out.
 namespace bloodfin
 
 /// How long the controls stay after the pointer rests.
@@ -30,6 +31,13 @@ pub enum Control {
     Pause
     SeekTo(f64)
     SeekBy(f64)
+    /// The steps set in the settings.
+    Back
+    Forward
+    /// To the next chapter (1) or back to the start of this one, then the one before (-1).
+    Chapter(i64)
+    /// One picture on or back, paused.
+    Frame(bool)
     /// The timeline is dragged to this point, 0 to 1 ...
     Scrub(f32)
     /// ... and let go.
@@ -42,11 +50,22 @@ pub enum Control {
     Mute
     Audio(i64)
     Subtitle(i64)
+    /// Subtitles off, or on again.
+    SubtitleToggle
+    /// A second subtitle at the top.
+    Second(i64)
     SubtitleSize(f64)
     SubtitleDelay(f64)
     Speed(f64)
     SpeedBy(i64)
     Limit(i64)
+    Fit(Fit)
+    Repeat(Repeat)
+    Shuffle(bool)
+    /// Numbers about the playback, over the picture.
+    Stats
+    /// The sound goes to this one of the known devices.
+    Device(u64)
     Menu(Menu)
     CloseMenu
     /// Hides the offer of the next episode and stays after the end.
@@ -55,13 +74,26 @@ pub enum Control {
     Skip
     Next
     Previous
+    /// To this one of the queue.
+    Jump(u64)
     /// The pointer moved, so the controls show.
     Moved
     Retry
     Stop
 }
 
-/// A subtitle file mpv has loaded beside the video.
+/// What to do at a part of the file the server marked, such as an intro.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Skip { Ask, Skip, Nothing }
+
+/// How a picture of another shape than the window's fills it.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Fit { Whole, Fill, Stretch }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Repeat { Off, All, One }
+
+/// A track of the file as mpv sees it. A subtitle file it loaded beside the video is `external`.
 @derive(std.Json)
 struct Track {
     id: i64 = 0
@@ -69,6 +101,10 @@ struct Track {
     external: bool = false
     @std.Json(rename: "external-filename") file: Option<str> = .None
 }
+
+/// Somewhere sound can go.
+@derive(std.Json)
+pub struct Device { name: str = "", description: str = "" }
 
 /// `left` and `watched` are what the server will say about `item` if nothing follows this report.
 struct QueuedReport { item: str, left: f64, watched: bool, kind: ReportKind, request: Request }
@@ -83,6 +119,7 @@ struct Mark { left: f64, server: UserData }
 enum Place { Unknown, Asked, Known }
 
 /// What to play: the file and where in it.
+@derive(Eq, Show)
 pub struct Load {
     url: str
     token: str
@@ -90,39 +127,54 @@ pub struct Load {
     /// mpv's own track choices: a number, `auto` or `no`.
     audio: str
     subtitle: str
+    /// Has a picture; the cover inside a song is none.
+    video: bool
+    /// In bytes, 0 when unknown or without an end.
+    size: i64
+    /// In decibels.
+    gain: f64
+    /// Plays once the current file has ended, instead of now.
+    follow: bool = false
 }
 
 pub struct Player {
     /// Replies find the playback they belong to by this; 0 when nothing plays.
     key: u64 = 0
     item: Item = Item {}
-    /// The version asked for, or "" for the server's pick.
-    wanted: str = ""
-    source: Source = Source {}
-    /// The server's name for this playback.
-    session: str = ""
-    transcoding: bool = false
-    /// The stream to open, once the server has answered. Until then the choices below may be empty.
-    url: str = ""
+    how: Choices = Choices {}
+    /// The stream to open, once the server has answered. `ready` says it has; until then the choices in it
+    /// may be empty.
+    way: Way = Way {}
     ready: bool = false
     /// `position` is where the server says it was left, and not only what a page knew. Someone may have watched
     /// on from another device since that page was fetched, and starting too early would undo that.
     place: Place = .Unknown
     /// When to start without the server's answer to that.
     place_by: u64 = 0
-    audio: Option<i64> = .None
-    /// -1 for none.
-    subtitle: Option<i64> = .None
+    /// The second subtitle, or -1.
+    second: i64 = -1
+    /// Its file was added, and mpv hasn't said yet under which number.
+    second_waits: bool = false
+    /// The subtitle to go back to after they were turned off.
+    last_subtitle: i64 = -1
+    /// The user changed a track, which the next title of the series follows.
+    chose: bool = false
     tracks: Vec<Track> = []
     segments: Vec<Segment> = []
+    /// Parts that were skipped by themselves, by where they start: whoever goes back into one wants to see it.
+    skipped: Vec<i64> = []
+    lyrics: Vec<Lyric> = []
     previous: Option<Item> = .None
     next: Option<Item> = .None
+    ahead: Option<Ahead> = .None
 
     /// mpv was told to open the stream, and has.
     opened: bool = false
     loaded: bool = false
     /// The first frame showed, and the server was told.
     started: bool = false
+    /// mpv has played the file to its end.
+    over: bool = false
     position: f64 = 0.0
     duration: f64 = 0.0
     /// Played without waiting up to here.
@@ -134,9 +186,13 @@ pub struct Player {
     subtitle_delay: f64 = 0.0
     decoder: str = ""
     error: str = ""
+    /// The picture is in a layer behind the window's content, and not part of it.
+    layered: bool = false
 
     scrub: Option<f32> = .None
     point: Option<f32> = .None
+    /// The film at that point, small, once it is there.
+    preview: Option<Texture> = .None
     menu: Menu = .None
     /// The offer of the next episode was turned down.
     declined: bool = false
@@ -145,9 +201,17 @@ pub struct Player {
     busy_since: Option<u64> = .None
     controls_until: u64 = 0
     report_at: u64 = 0
+    stats: bool = false
+    /// What mpv says about the playback while that shows, by its own names.
+    facts: Map<str, str> = Map.new()
 }
 
 pub fn Player.is_open(p: Player) -> bool { p.key != 0 }
+
+/// Whether it takes the whole window. Music plays on under the pages.
+pub fn Player.fills(p: Player) -> bool { p.is_open() && !p.item.is_music() }
+
+pub fn Player.is_live(p: Player) -> bool { p.item.is("TvChannel") }
 
 pub fn Player.is_busy(p: Player) -> bool { p.error.is_empty() && (!p.started || p.stalled || p.seeking) }
 
@@ -163,7 +227,7 @@ pub fn Player.shows_controls(p: Player, now: u64) -> bool {
 }
 
 /// The known length: the file's own once it is open.
-pub fn Player.total(p: Player) -> f64 { if p.duration > 0.0 { p.duration } else { p.item.seconds() } }
+pub fn Player.total(p: Player) -> f64 { if p.is_live() { 0.0 } else if p.duration > 0.0 { p.duration } else { p.item.seconds() } }
 
 /// Whether it counts as watched when it stops here.
 fn Player.is_watched(p: Player) -> bool { p.total() > 0.0 && p.position >= p.total() * WATCHED }
@@ -174,42 +238,35 @@ fn Player.left_at(p: Player) -> f64 { if p.position < p.total() * BEGUN || p.is_
 /// The point the timeline shows: the one being dragged to, else the one playing.
 pub fn Player.shown_at(p: Player) -> f64 { if p.scrub is .Some(r) { r.to_f64() * p.total() } else { p.position } }
 
-fn Player.stream(p: Player, index: i64) -> Option<Stream> {
-    for t in p.source.media_streams { if t.index == index { return .Some(t.clone()) } }
-    .None
+/// The point of the timeline under the pointer, in seconds.
+pub fn Player.pointed_at(p: Player) -> Option<f64> {
+    let at = if p.scrub.is_some() { p.scrub } else { p.point }
+    if at is .Some(x) { .Some(x.to_f64() * p.total()) } else { .None }
 }
 
-pub fn Source.streams(s: Source, kind: str) -> Vec<Stream> { [t.clone() for t in s.media_streams if t.kind == kind] }
-
-/// mpv numbers a file's own tracks from 1 for each type, leaving out those in files beside it.
-pub fn Source.track_id(s: Source, index: i64) -> Option<u64> {
-    for t in s.media_streams {
-        if t.index != index { continue }
-        if t.is_external { return .None }
-        let n: u64 = 0
-        for other in s.media_streams {
-            if other.kind == t.kind && !other.is_external { n += 1 }
-            if other.index == index { return .Some(n) }
-        }
-    }
-    .None
-}
+/// Until this title ends.
+pub fn Player.seconds_left(p: Player) -> u64 { std.num.max<f64>((p.duration - p.position) / std.num.max<f64>(p.speed, 0.1), 0.0).to_u64() }
 
 /// The part of the file the server marked, such as an intro, that is playing now.
 pub fn Player.segment(p: Player) -> Option<Segment> {
     for x in p.segments {
-        let end = x.end_ticks.to_f64() / TICKS
         // Nothing left to skip in the last second.
-        if p.position >= x.start_ticks.to_f64() / TICKS && p.position < end - 1.0 { return .Some(x.clone()) }
+        if p.position >= x.starts() && p.position < x.ends() - 1.0 { return .Some(x.clone()) }
     }
     .None
 }
 
+/// The user's wish for parts of this kind.
+pub fn Prefs.skips(p: Prefs, kind: str) -> Skip {
+    match kind { "Intro" => p.intro, "Recap" => p.recap, "Outro" => p.outro, "Preview" => p.preview, "Commercial" => p.commercial, _ => .Nothing }
+}
+
 /// What the skip button says now, or "" when there is nothing to skip.
-pub fn Player.skip_label(p: Player) -> str {
-    if !p.started { return "" }
-    if p.offers_next() { return "" }
+pub fn State.skip_label(s: State) -> str {
+    let p = s.player
+    if !p.started || s.offers_next() { return "" }
     let .Some(x) = p.segment() else { return "" }
+    if s.prefs.skips(x.kind) == .Nothing { return "" }
     match x.kind {
         "Intro" => "Skip Intro"
         "Recap" => "Skip Recap"
@@ -221,63 +278,108 @@ pub fn Player.skip_label(p: Player) -> str {
 }
 
 /// Whether to show the next episode over the end of this one.
-pub fn Player.offers_next(p: Player) -> bool {
-    if p.next.is_none() || p.declined || !p.started { return false }
-    for x in p.segments { if x.kind == "Outro" { return p.position >= x.start_ticks.to_f64() / TICKS } }
+pub fn State.offers_next(s: State) -> bool {
+    let p = s.player
+    if p.next.is_none() || p.declined || !p.started || p.item.is_music() || s.queue.repeat == .One { return false }
+    for x in p.segments { if x.kind == "Outro" && s.prefs.outro != .Nothing { return p.position >= x.starts() } }
     // A short clip is no reason to interrupt itself.
     p.duration >= 300.0 && p.position >= p.duration - OFFER_NEXT
 }
 
 // ---------------------------------------------------------------- starting
 
-/// Plays an item the app knows, by id, with the choices made on its page.
+/// Plays an item the app knows, by id, with the choices made on its page. Lists play what is in them.
 fn State.play(mut s: State, id: str, resume: bool) {
     let .Some(item) = s.find(id) else { return }
-    if !item.is_playable() { return }
-    let wanted = ""
-    let audio: Option<i64> = .None
-    let subtitle: Option<i64> = .None
+    if !item.is_playable() {
+        if item.is_list() { s.play_all(item, false) }
+        return
+    }
+    let how = Choices {}
     if !s.pages.is_empty() && s.page().kind == .Detail && s.page().item.id == id {
         let p = s.page()
-        if p.source < p.item.media_sources.len() { wanted = p.item.media_sources[p.source].id.clone() }
-        audio = p.audio
-        subtitle = p.subtitle
+        if p.source < p.item.media_sources.len() { how.version = p.item.media_sources[p.source].id.clone() }
+        how.audio = p.audio
+        how.subtitle = p.subtitle
     }
-    let at: Option<f64> = if resume { .None } else { .Some(0.0) }
-    s.begin(move item, move wanted, audio, subtitle, at)
+    s.queue = Queue { repeat: s.queue.repeat }
+    s.begin(move item, move how, if resume { .None } else { .Some(0.0) })
 }
 
 /// Asks the server how to play `item` from `at` seconds, or from where it was left. The player shows at once
 /// and waits.
-fn State.begin(mut s: State, move item: Item, move wanted: str, audio: Option<i64>, subtitle: Option<i64>, at: Option<f64>) {
+fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>) {
     s.end_report()
+    s.let_go()
+    let same = s.player.is_open() && s.player.item.id == item.id
+    let early: Option<Ahead> = if at.is_none() { s.take_ahead(item.id) } else { .None }
+    let queued = early is .Some(a) && a.queued
     let from = at ?? s.last_known(item)
     // Or it would play on, unseen, until the new stream opens.
-    if s.player.is_open() { s.outbox.push(.Command(["stop"])) }
-    let key = s.new_id()
-    let same = s.player.is_open() && s.player.item.id == item.id
-    let old = std.mem.replace(mut s.player, Player {
-        key, item: item.clone(), wanted: wanted.clone(), audio, subtitle, position: from, place: if at.is_some() { .Known } else { .Unknown }
-        controls_until: s.now + CONTROLS_FOR
-    })
-    s.player.speed = if old.is_open() { old.speed } else { 1.0 }
+    if s.player.is_open() && !queued { s.outbox.push(.Command(["stop"])) }
+    // Answers still on their way for it find it by its own key.
+    let key = if early is .Some(a) { a.key } else { s.new_id() }
+    let known = at.is_some() || !item.keeps_place()
+    let old = std.mem.replace(mut s.player, Player { key, item: item.clone(), how: how.clone(), position: if known { at ?? 0.0 } else { from }, place: if known { .Known } else { .Unknown }, controls_until: s.now + CONTROLS_FOR })
+    // Until the server says which, these are what the user wants.
+    s.player.way.audio = how.audio
+    s.player.way.subtitle = how.subtitle
+    s.player.layered = old.layered
+    if old.is_open() {
+        s.player.speed = old.speed
+        s.player.stats = old.stats
+    }
     if same {
         // Only the stream changes: keep what is known about the item.
         s.player.segments = old.segments.clone()
+        s.player.skipped = old.skipped.clone()
+        s.player.lyrics = old.lyrics.clone()
         s.player.previous = old.previous.clone()
         s.player.next = old.next.clone()
         s.player.duration = old.duration
         s.player.declined = old.declined
         s.player.broke_at = old.broke_at
         s.player.subtitle_delay = old.subtitle_delay
+        s.player.second = old.second
+        s.player.chose = old.chose
+        s.player.menu = old.menu
     } else {
-        s.send(.Segments(item.id.clone()), Request.segments(item.id))
-        if item.series_id is .Some(series) { s.send(.Around(item.id.clone()), Request.around(s.uid(), series, item.id)) }
+        s.about(item)
     }
-    let version: Option<str> = if wanted.is_empty() { .None } else { .Some(move wanted) }
-    let request = Request.playback(s.uid(), item.id, version, audio, subtitle, s.prefs.bitrate, (from * TICKS).to_i64())
+    if early is .Some(a) {
+        s.player.how = a.how.clone()
+        s.player.way = a.way.clone()
+        s.player.ready = a.has_way
+        s.player.opened = a.queued
+        if a.has_start { s.player.position = a.start }
+        s.player.place = if a.has_start { .Known } else { .Asked }
+        s.player.place_by = s.now + PLACE_WAIT
+        if a.queued {
+            s.set("sub-delay", "0")
+            // It follows by itself once the file before has ended.
+            if !old.over { s.outbox.push(.Command(["playlist-next", "force"])) }
+        }
+        return
+    }
+    let request = Request.playback(s.uid(), item, how, s.prefs.bitrate, s.player.position)
     s.send(.Playback(key), move request)
     s.ask_place()
+}
+
+/// Whether where it was left matters. A song starts at its start.
+fn Item.keeps_place(i: Item) -> bool { !i.is("Audio") && !i.is("TvChannel") }
+
+/// Asks for what else is worth knowing about a title that starts to play.
+fn State.about(mut s: State, item: Item) {
+    if item.is("TvChannel") { return }
+    if s.queue.is_list() { s.neighbours() } else if item.series_id is .Some(series) { s.send(.Around(item.id.clone()), Request.around(s.uid(), series, item.id)) }
+    if item.is_music() {
+        if item.has_lyrics == .Some(true) { s.send(.Lyrics(item.id.clone()), Request.lyrics(item.id)) }
+        return
+    }
+    s.send(.Segments(item.id.clone()), Request.segments(item.id))
+    // Lists leave out chapters and previews.
+    if item.chapters.is_empty() && item.trickplay.is_empty() { s.send(.Playing(item.id.clone()), Request.item(s.uid(), item.id)) }
 }
 
 /// Asks where the item was left, unless that is known. Not before the server has heard this app's own last
@@ -296,68 +398,70 @@ fn State.last_known(s: State, item: Item) -> f64 {
     if (m.left - m.server.resume_at()).abs() < 1.0 { std.num.max<f64>(m.left, item.resume_at()) } else { m.left }
 }
 
+/// Where to start, now that the server has said where it was left.
+fn State.place_from(mut s: State, id: str, d: UserData) -> f64 {
+    let at = d.resume_at()
+    if s.marks.lookup(id) is .Some(m) && m.server.played == d.played && (m.server.resume_at() - at).abs() < 1.0 { at = m.left }
+    s.marks.insert(id.clone(), Mark { left: at, server: d })
+    at
+}
+
 /// Without an answer, what the app knew has to do.
 fn State.on_place(mut s: State, key: u64, data: Option<UserData>) {
+    if s.player.ahead is .Some(a) && a.key == key {
+        s.ahead_place(data)
+        return
+    }
     if s.player.key != key || s.player.place == .Known { return }
     if data is .Some(d) {
         let id = s.player.item.id.clone()
-        s.player.position = d.resume_at()
-        if s.marks.lookup(id) is .Some(m) && m.server.played == d.played && (m.server.resume_at() - d.resume_at()).abs() < 1.0 { s.player.position = m.left }
-        s.marks.insert(id, Mark { left: s.player.position, server: d })
+        s.player.position = s.place_from(id, d)
     }
     s.player.place = .Known
     s.open_stream()
 }
 
 fn State.on_playback(mut s: State, key: u64, body: [u8]) {
+    if s.player.ahead is .Some(a) && a.key == key {
+        s.ahead_way(body)
+        return
+    }
     if s.player.key != key { return }
-    let .Some(r) = decoded<Playback>(body) else {
-        s.fail_playback(key, problem(UNREADABLE))
-        return
+    match read_way(body, s.base(), s.player.item, s.player.how) {
+        .Err(why) => s.fail_playback(key, why)
+        .Ok(way) => {
+            s.player.way = way.clone()
+            s.player.ready = true
+            s.player.place_by = s.now + PLACE_WAIT
+            s.open_stream()
+        }
     }
-    if r.media_sources.is_empty() || r.error_code.is_some() {
-        s.fail_playback(key, match r.error_code ?? "" {
-            "NotAllowed" => "Your account isn't allowed to play this."
-            "RateLimitExceeded" => "Too many streams are playing on this account."
-            _ => "The server has nothing to play here."
-        })
-        return
-    }
-    let source = r.media_sources[0].clone()
-    for m in r.media_sources { if m.id == s.player.wanted { source = m.clone() } }
-    s.player.session = (r.play_session_id ?? "").clone()
-    if s.player.audio.is_none() { s.player.audio = source.default_audio_stream_index }
-    s.player.subtitle = .Some(s.player.subtitle ?? source.default_subtitle_stream_index ?? -1)
-    if source.transcoding_url is .Some(path) && !source.supports_direct_play {
-        s.player.transcoding = true
-        s.player.url = "${s.base()}$path"
-    } else {
-        s.player.url = direct_url(s.base(), s.player.item.id, source, s.player.session)
-    }
-    s.player.source = move source
-    s.player.ready = true
-    s.player.place_by = s.now + PLACE_WAIT
-    s.open_stream()
 }
 
 /// Has mpv open the stream, once the server has said which one and where to start.
 fn State.open_stream(mut s: State) {
     if !s.player.ready || s.player.place != .Known { return }
     s.player.opened = true
+    s.outbox.push(.Load(s.load(s.player.item, s.player.way, s.player.position)))
+}
+
+/// What mpv has to be told to play `item` this way.
+fn State.load(s: State, item: Item, way: Way, start: f64) -> Load {
     // A converted stream carries one audio track and no subtitles of its own.
     let audio = "auto"
-    if !s.player.transcoding && s.player.audio is .Some(ix) && s.player.source.track_id(ix) is .Some(n) { audio = "$n" }
-    let load = Load { url: s.player.url.clone(), token: s.token(), start: s.player.position, audio: move audio, subtitle: s.own_subtitle() }
-    s.outbox.push(.Load(move load))
+    if !way.transcoding && way.audio is .Some(ix) && way.source.track_id(ix) is .Some(n) { audio = "$n" }
+    Load {
+        url: way.url.clone(), token: s.token(), start, audio: move audio, subtitle: way.own_subtitle(way.subtitle ?? -1), video: !item.is_music()
+        size: way.source.size ?? 0, gain: if item.is_music() && s.prefs.same_loudness { item.normalization_gain ?? 0.0 } else { 0.0 }
+    }
 }
 
-/// mpv's number for the chosen subtitle when it lies inside the file, else `no`.
-fn State.own_subtitle(s: State) -> str {
-    if !s.player.transcoding && s.player.source.track_id(s.player.subtitle ?? -1) is .Some(n) { "$n" } else { "no" }
-}
+/// mpv's number for a subtitle when it lies inside the file, else `no`.
+fn Way.own_subtitle(w: Way, index: i64) -> str { if !w.transcoding && w.source.track_id(index) is .Some(n) { "$n" } else { "no" } }
 
+/// The episodes beside this one.
 fn State.on_around(mut s: State, id: str, body: [u8]) {
-    if s.player.item.id != id { return }
+    if s.player.item.id != id || s.queue.is_list() { return }
     let .Some(r) = decoded<Items>(body) else { return }
     for i in 0..r.items.len() {
         if r.items[i].id != s.player.item.id { continue }
@@ -371,25 +475,38 @@ fn State.on_segments(mut s: State, id: str, body: [u8]) {
     if decoded<Segments>(body) is .Some(r) { s.player.segments = r.items.clone() }
 }
 
+/// Everything about the title that plays, where a list told only the basics.
+fn State.on_playing(mut s: State, id: str, body: [u8]) {
+    if s.player.item.id != id { return }
+    if decoded<Item>(body) is .Some(full) { s.player.item = Item { playlist_item_id: s.player.item.playlist_item_id.clone(), ..full.clone() } }
+}
+
 fn State.fail_playback(mut s: State, key: u64, why: str) {
     if s.player.key != key { return }
     s.end_report()
     s.player.error = why.clone()
     s.player.menu = .None
     s.player.started = false
+    s.player.ahead = .None
     s.outbox.push(.Command(["stop"]))
 }
 
 // ---------------------------------------------------------------- mpv's news
 
 pub fn State.on_news(mut s: State, move e: MpvNews) {
+    if e is .Text { name, value } && name == "audio-device-list" {
+        if decoded<Vec<Device>>(std.bytes.of_str(value)) is .Some(all) { s.devices = move all }
+        return
+    }
     if !s.player.is_open() { return }
     match move e {
+        .Opening => {}
         // News can still be about the file before: one that wasn't opened can't have loaded or failed, and one
         // that hasn't loaded can't be at its end.
         .Loaded => if s.player.opened {
             s.player.loaded = true
-            s.show_subtitle()
+            s.show_subtitle(s.player.way.subtitle ?? -1, "sid")
+            s.show_second()
         }
         .Restarted => {
             if !s.player.loaded || s.player.started { return }
@@ -397,17 +514,19 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             s.player.controls_until = s.now + CONTROLS_FOR
             s.report(.Start)
         }
-        .Ended { reason, message } => match reason {
-            .Finished => if s.player.loaded { s.on_finished() }
-            .Failed => if s.player.opened { s.fail_playback(s.player.key, "The video can't be played: $message.") }
+        .Ended { reason, message, at } => match reason {
+            .Finished => if s.player.loaded {
+                if known(at) { s.player.position = at }
+                s.player.over = true
+                s.on_finished()
+            }
+            .Failed => if s.player.opened { s.fail_playback(s.player.key, "It can't be played: $message.") }
             // Another file took over, or the player was closed.
             .Stopped => {}
         }
         .Number { name, value } => match name {
-            // Until the new file is open these still speak of the one before.
-            "time-pos" => if s.player.loaded { s.player.position = std.num.max<f64>(value, 0.0) }
+            // Until the new file is open this still speaks of the one before.
             "duration" => if s.player.loaded { s.player.duration = value }
-            "demuxer-cache-time" => if s.player.loaded { s.player.cached = value }
             "volume" => s.prefs.volume = value
             "speed" => s.player.speed = value
             "sub-delay" => s.player.subtitle_delay = value
@@ -428,16 +547,50 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             _ => {}
         }
         .Text { name, value } => match name {
-            "track-list" => if decoded<Vec<Track>>(std.bytes.of_str(value)) is .Some(tracks) { s.player.tracks = move tracks }
+            "track-list" => if decoded<Vec<Track>>(std.bytes.of_str(value)) is .Some(tracks) {
+                s.player.tracks = move tracks
+                // A file added for the second subtitle has its number now.
+                if s.player.second_waits && s.beside_url(s.player.second) is .Some(url) && s.player.added(url).is_some() { s.show_second() }
+            }
             "hwdec-current" => s.player.decoder = move value
-            _ => {}
+            _ => s.player.facts.insert(name, value)
         }
-        .Unset(name) => if name == "demuxer-cache-time" { s.player.cached = 0.0 }
+        .Unset(name) => { let _ = s.player.facts.remove(name) }
     }
+}
+
+fn known(x: f64) -> bool { x == x }
+
+/// Where mpv is, NaN while it doesn't know. This comes many times a second, so it is no news.
+pub fn State.on_clock(mut s: State, at: f64, cached: f64) {
+    // Until the new file is open this still speaks of the one before.
+    if !s.player.loaded || s.player.over { return }
+    if known(at) { s.player.position = std.num.max<f64>(at, 0.0) }
+    s.player.cached = if known(cached) { cached } else { 0.0 }
+    s.skip_by_itself()
+    s.prepare_next()
+}
+
+/// Goes past a marked part the user never wants to see, once.
+fn State.skip_by_itself(mut s: State) {
+    if !s.player.started || s.player.seeking || s.player.paused || s.player.scrub.is_some() { return }
+    let .Some(x) = s.player.segment() else { return }
+    if s.prefs.skips(x.kind) != .Skip { return }
+    for at in s.player.skipped { if at == x.start_ticks { return } }
+    s.player.skipped.push(x.start_ticks)
+    s.skip_segment(x)
+    s.say(match x.kind { "Intro" => "Skipped the intro", "Recap" => "Skipped the recap", "Outro" => "Skipped the credits", "Preview" => "Skipped the preview", _ => "Skipped an ad" })
+}
+
+/// To the end of a marked part. After one that lasts to the end of the file comes the next title.
+fn State.skip_segment(mut s: State, x: Segment) {
+    if x.ends() < s.player.total() - LAST_SECONDS { s.seek(x.ends()); return }
+    if s.goes_on() { s.go_to(true) } else { s.seek(x.ends()) }
 }
 
 fn State.on_finished(mut s: State) {
     let (at, total) = (s.player.position, s.player.total())
+    if s.player.is_live() { s.fail_playback(s.player.key, "The channel stopped sending."); return }
     if at < total - LAST_SECONDS {
         // mpv can't tell a broken connection from the end of the file. By now the server may be back.
         if at > s.player.broke_at + 1.0 {
@@ -453,7 +606,12 @@ fn State.on_finished(mut s: State) {
     }
     // The end of the file is what makes the server mark it as watched.
     s.player.position = total
-    if s.player.next.is_some() && s.prefs.autoplay && !s.player.declined { s.go_to(true) } else { s.stop() }
+    if s.queue.repeat == .One {
+        let (item, how) = (s.player.item.clone(), s.player.how.clone())
+        s.player.next = .None
+        s.begin(move item, move how, .Some(0.0))
+        s.neighbours()
+    } else if s.goes_on() { s.go_to(true) } else { s.stop() }
 }
 
 // ---------------------------------------------------------------- telling the server
@@ -461,9 +619,11 @@ fn State.on_finished(mut s: State) {
 fn State.report(mut s: State, kind: ReportKind) {
     let p = s.player
     let r = Report {
-        item_id: p.item.id.clone(), media_source_id: p.source.id.clone(), play_session_id: p.session.clone()
-        play_method: if p.transcoding { "Transcode" } else { "DirectPlay" }, position_ticks: (p.position * TICKS).to_i64()
-        is_paused: p.paused, is_muted: s.prefs.muted, volume_level: s.prefs.volume.to_i64(), audio_stream_index: p.audio, subtitle_stream_index: p.subtitle
+        item_id: p.item.id.clone(), media_source_id: p.way.source.id.clone(), play_session_id: p.way.session.clone()
+        play_method: if p.way.transcoding { "Transcode" } else { "DirectPlay" }, position_ticks: (p.position * TICKS).to_i64()
+        is_paused: p.paused, is_muted: s.prefs.muted, volume_level: s.prefs.volume.to_i64(), audio_stream_index: p.way.audio, subtitle_stream_index: p.way.subtitle
+        can_seek: !p.is_live(), live_stream_id: p.way.source.live_stream_id.clone(), playlist_item_id: p.item.playlist_item_id.clone()
+        repeat_mode: match s.queue.repeat { .Off => "RepeatNone", .All => "RepeatAll", .One => "RepeatOne" }, playback_order: if s.queue.plain.is_empty() { "Default" } else { "Shuffle" }
     }
     // Only the newest position is worth sending, but the first report is on its way already.
     let n = s.reports.len()
@@ -507,6 +667,7 @@ fn State.end_report(mut s: State) {
     if !s.player.started { return }
     s.report(.Stop)
     s.player.started = false
+    if !s.player.item.keeps_place() { return }
     let (id, left, watched) = (s.player.item.id.clone(), s.player.left_at(), s.player.is_watched())
     s.each_copy(id) { mut d =>
         if watched { d.played = true }
@@ -514,28 +675,31 @@ fn State.end_report(mut s: State) {
     }
 }
 
+/// Gives back the tuner a channel used.
+fn State.let_go(mut s: State) {
+    if s.player.way.source.live_stream_id is .Some(id) { s.send(.Ignored, Request.close_live(id)) }
+    s.player.way.source.live_stream_id = .None
+}
+
 /// Ends the playback and goes back to the page behind it.
 pub fn State.stop(mut s: State) {
     if !s.player.is_open() { return }
     s.end_report()
+    s.let_go()
     s.player = Player {}
+    s.queue = Queue { repeat: s.queue.repeat }
     s.outbox.push(.ClosePlayer)
     s.outbox.push(.KeepPrefs)
-}
-
-/// Moves on to the next or the previous episode, from where that one was left.
-fn State.go_to(mut s: State, forward: bool) {
-    let .Some(item) = (if forward { s.player.next.clone() } else { s.player.previous.clone() }) else { return }
-    s.begin(move item, "", .None, .None, .None)
 }
 
 /// The same item from the same point, for a choice only the server can carry out.
 fn State.restart(mut s: State) {
     let item = s.player.item.clone()
-    let version = if s.player.ready { s.player.source.id.clone() } else { s.player.wanted.clone() }
-    let (audio, subtitle) = (s.player.audio, s.player.subtitle)
+    let way = s.player.way.clone()
+    let how = Choices { version: if s.player.ready { way.source.id.clone() } else { s.player.how.version.clone() }, audio: way.audio, subtitle: way.subtitle }
     let at: Option<f64> = if s.player.place == .Known { .Some(s.player.position) } else { .None }
-    s.begin(move item, move version, audio, subtitle, at)
+    s.player.ahead = .None
+    s.begin(move item, move how, at)
 }
 
 // ---------------------------------------------------------------- user actions
@@ -543,7 +707,7 @@ fn State.restart(mut s: State) {
 fn State.set(mut s: State, name: str, value: str) { s.outbox.push(.Set { name: name.clone(), value: value.clone() }) }
 
 fn State.seek(mut s: State, to: f64) {
-    if !s.player.loaded { return }
+    if !s.player.loaded || s.player.is_live() { return }
     let at = std.num.clamp<f64>(to, 0.0, std.num.max<f64>(s.player.total() - 1.0, 0.0))
     s.player.position = at
     s.outbox.push(.Command(["seek", "${decimal(at)}", "absolute"]))
@@ -558,54 +722,88 @@ pub fn decimal(x: f64) -> str {
     "$sign${n / 1000}.$pad$rest"
 }
 
-/// Shows the chosen subtitle once the video is open.
-fn State.show_subtitle(mut s: State) {
-    let .Some(t) = s.player.stream(s.player.subtitle ?? -1) else { return }
-    // Inside the file it was chosen on loading, and one burnt into the picture needs nothing.
-    if !s.player.transcoding && !t.is_external { return }
-    let .Some(path) = t.delivery_url else { return }
-    let url = if path.starts_with("/") { "${s.base()}$path" } else { path.clone() }
+/// The address of a subtitle that isn't in the video's own file. One burnt into the picture has none.
+fn State.beside_url(s: State, index: i64) -> Option<str> {
+    let .Some(t) = s.player.way.source.stream(index) else { return .None }
+    if !s.player.way.transcoding && !t.is_external { return .None }
+    let .Some(path) = t.delivery_url else { return .None }
+    .Some(if path.starts_with("/") { "${s.base()}$path" } else { path.clone() })
+}
+
+/// mpv's number for a subtitle file that was added.
+fn Player.added(p: Player, url: str) -> Option<i64> {
+    for x in p.tracks { if x.kind == "sub" && x.file == .Some(url.clone()) { return .Some(x.id) } }
+    .None
+}
+
+/// Shows a subtitle that isn't in the video's own file, as `slot`: `sid`, or `secondary-sid` for the second.
+fn State.show_subtitle(mut s: State, index: i64, slot: str) {
+    let .Some(url) = s.beside_url(index) else { return }
     // mpv sends the token along with every request, and nobody else may have it.
     if !url.starts_with("${s.base()}/") {
         s.toast("This subtitle lies on another site, so it can't be shown.")
         return
     }
-    for x in s.player.tracks {
-        if x.kind == "sub" && x.file == .Some(url.clone()) {
-            s.set("sid", "${x.id}")
-            return
-        }
+    if s.player.added(url) is .Some(n) {
+        s.set(slot, "$n")
+        return
     }
-    s.outbox.push(.Command(["sub-add", move url, "select"]))
+    s.outbox.push(.Command(["sub-add", move url, if slot == "sid" { "select" } else { "auto" }]))
+    if slot != "sid" { s.player.second_waits = true }
 }
 
-fn Player.is_burnt_in(p: Player, index: i64) -> bool {
-    let .Some(t) = p.stream(index) else { return false }
-    p.transcoding && t.delivery_method == .Some("Encode")
+/// Shows the second subtitle, once mpv has it.
+fn State.show_second(mut s: State) {
+    s.player.second_waits = false
+    if s.player.second < 0 { return }
+    let own = s.player.way.own_subtitle(s.player.second)
+    if own != "no" { s.set("secondary-sid", own) } else { s.show_subtitle(s.player.second, "secondary-sid") }
+}
+
+fn Way.is_burnt_in(w: Way, index: i64) -> bool {
+    let .Some(t) = w.source.stream(index) else { return false }
+    w.transcoding && t.delivery_method == .Some("Encode")
 }
 
 fn State.pick_subtitle(mut s: State, index: i64) {
-    let was = s.player.subtitle ?? -1
+    let was = s.player.way.subtitle ?? -1
     if was == index { return }
-    s.player.subtitle = .Some(index)
-    if s.player.is_burnt_in(was) || s.player.is_burnt_in(index) {
+    if index < 0 { s.player.last_subtitle = was }
+    s.player.way.subtitle = .Some(index)
+    s.player.chose = true
+    if s.player.way.is_burnt_in(was) || s.player.way.is_burnt_in(index) {
         s.restart()
         return
     }
-    let own = s.own_subtitle()
+    let own = s.player.way.own_subtitle(index)
     s.set("sid", own)
-    if own == "no" { s.show_subtitle() }
+    if own == "no" { s.show_subtitle(index, "sid") }
     if s.player.started { s.report(.Progress) }
 }
 
+/// Subtitles off, or back to the last ones, else the first there are.
+fn State.toggle_subtitle(mut s: State) {
+    if (s.player.way.subtitle ?? -1) >= 0 { s.pick_subtitle(-1); return }
+    let all = s.player.way.source.streams("Subtitle")
+    if all.is_empty() { return }
+    s.pick_subtitle(if s.player.last_subtitle >= 0 { s.player.last_subtitle } else { all[0].index })
+}
+
+fn State.pick_second(mut s: State, index: i64) {
+    s.player.second = index
+    s.set("secondary-sid", "no")
+    s.show_second()
+}
+
 fn State.pick_audio(mut s: State, index: i64) {
-    if s.player.audio == .Some(index) { return }
-    s.player.audio = .Some(index)
-    if s.player.transcoding {
+    if s.player.way.audio == .Some(index) { return }
+    s.player.way.audio = .Some(index)
+    s.player.chose = true
+    if s.player.way.transcoding {
         s.restart()
         return
     }
-    if s.player.source.track_id(index) is .Some(n) { s.set("aid", "$n") }
+    if s.player.way.source.track_id(index) is .Some(n) { s.set("aid", "$n") }
     if s.player.started { s.report(.Progress) }
 }
 
@@ -624,6 +822,46 @@ fn State.set_speed(mut s: State, to: f64) {
     s.outbox.push(.NowPlaying)
 }
 
+/// To the next chapter, or back to the start of this one and then to the one before.
+fn State.go_chapter(mut s: State, by: i64) {
+    let all = s.player.item.chapters.len().to_i64()
+    if all == 0 { return }
+    let here = (s.player.item.chapter_at(s.player.position) ?? 0).to_i64()
+    let start = s.player.item.chapters[here.to_u64()].starts()
+    let to = if by > 0 { here + 1 } else if s.player.position > start + 3.0 { here } else { here - 1 }
+    if to >= all { return }
+    let at = s.player.item.chapters[std.num.max<i64>(to, 0).to_u64()].starts()
+    s.seek(at)
+}
+
+/// Changes settings, keeps them, and tells mpv what is new for it.
+pub fn State.change_prefs(mut s: State, change: |mut Prefs| -> ()) {
+    let was = s.prefs.options()
+    change(mut s.prefs)
+    let now = s.prefs.options()
+    for i in 0..now.len() { if now[i].1 != was[i].1 { s.set(now[i].0, now[i].1) } }
+    s.outbox.push(.KeepPrefs)
+}
+
+fn yes(on: bool) -> str { if on { "yes" } else { "no" } }
+
+/// mpv's options for these settings, always the same ones in the same order.
+pub fn Prefs.options(p: Prefs) -> Vec<(str, str)> {
+    [
+        ("volume", decimal(p.volume)), ("mute", yes(p.muted)), ("sub-scale", decimal(p.subtitle_scale))
+        ("sub-font", if p.subtitle_font.is_empty() { "sans-serif" } else { p.subtitle_font.clone() }), ("sub-bold", yes(p.subtitle_bold)), ("sub-color", p.subtitle_color.clone())
+        ("sub-border-style", if p.subtitle_edge == .Box { "background-box" } else { "outline-and-shadow" })
+        ("sub-back-color", if p.subtitle_edge == .Box { "#B0000000" } else { "#80000000" })
+        ("sub-outline-size", match p.subtitle_edge { .Outline => "1.65", .Shadow => "0.6", .Box | .Plain => "0" })
+        ("sub-shadow-offset", match p.subtitle_edge { .Shadow => "2.4", .Box => "4", .Outline | .Plain => "0" })
+        // Styled subtitles keep their own look unless the user wants theirs on all of them.
+        ("sub-ass-override", if p.subtitle_force { "force" } else { "scale" })
+        ("panscan", if p.fit == .Fill { "1" } else { "0" }), ("keepaspect", yes(p.fit != .Stretch))
+        ("audio-device", if p.audio_device.is_empty() { "auto" } else { p.audio_device.clone() }), ("audio-exclusive", yes(p.audio_exclusive))
+        ("audio-spdif", if p.passthrough { "ac3,eac3,truehd,dts-hd" } else { "" })
+    ]
+}
+
 pub fn State.control(mut s: State, c: Control) {
     if !s.player.is_open() { return }
     // Whatever was pressed, show its effect.
@@ -634,7 +872,11 @@ pub fn State.control(mut s: State, c: Control) {
         .Pause => s.set("pause", "yes")
         .SeekTo(at) => s.seek(at)
         .SeekBy(dt) => s.seek(s.player.position + dt)
-        .Scrub(r) => if s.player.loaded { s.player.scrub = .Some(std.num.clamp<f32>(r, 0.0, 1.0)) }
+        .Back => s.seek(s.player.position - s.prefs.back)
+        .Forward => s.seek(s.player.position + s.prefs.forward)
+        .Chapter(by) => s.go_chapter(by)
+        .Frame(on) => s.outbox.push(.Command([if on { "frame-step" } else { "frame-back-step" }]))
+        .Scrub(r) => if s.player.loaded && !s.player.is_live() { s.player.scrub = .Some(std.num.clamp<f32>(r, 0.0, 1.0)) }
         .Drop => if s.player.scrub is .Some(r) {
             s.player.scrub = .None
             s.seek(r.to_f64() * s.player.total())
@@ -655,10 +897,12 @@ pub fn State.control(mut s: State, c: Control) {
             s.player.menu = .None
             s.pick_subtitle(ix)
         }
-        .SubtitleSize(by) => {
-            s.prefs.subtitle_scale = std.num.clamp<f64>(s.prefs.subtitle_scale + by, 0.4, 3.0)
-            s.set("sub-scale", decimal(s.prefs.subtitle_scale))
+        .SubtitleToggle => s.toggle_subtitle()
+        .Second(ix) => {
+            s.player.menu = .None
+            s.pick_second(ix)
         }
+        .SubtitleSize(by) => s.change_prefs { mut p => p.subtitle_scale = std.num.clamp<f64>(p.subtitle_scale + by, 0.4, 3.0) }
         .SubtitleDelay(by) => {
             s.player.subtitle_delay = if by == 0.0 { 0.0 } else { s.player.subtitle_delay + by }
             s.set("sub-delay", decimal(s.player.subtitle_delay))
@@ -677,17 +921,36 @@ pub fn State.control(mut s: State, c: Control) {
             s.player.menu = .None
             s.restart()
         }
+        .Fit(fit) => {
+            s.player.menu = .None
+            s.change_prefs { mut p => p.fit = fit }
+        }
+        .Repeat(how) => {
+            s.player.menu = .None
+            s.set_repeat(how)
+        }
+        .Shuffle(on) => s.shuffle(on)
+        .Stats => {
+            s.player.menu = .None
+            s.player.stats = !s.player.stats
+            if !s.player.stats { s.player.facts = Map.new() }
+        }
+        .Device(n) => if n < s.devices.len() {
+            s.player.menu = .None
+            let name = s.devices[n].name.clone()
+            s.change_prefs { mut p => p.audio_device = name.clone() }
+        }
         .Menu(m) => s.player.menu = if s.player.menu == m { .None } else { m }
         .CloseMenu => s.player.menu = .None
-        .Decline => s.player.declined = true
-        .Skip => if s.player.offers_next() {
-            s.go_to(true)
-        } else if s.player.segment() is .Some(x) {
-            s.seek(x.end_ticks.to_f64() / TICKS)
+        .Decline => {
+            s.player.declined = true
+            s.drop_ahead()
         }
+        .Skip => if s.offers_next() { s.go_to(true) } else if s.player.segment() is .Some(x) { s.skip_segment(x) }
         .Next => s.go_to(true)
         // Like a CD player: first back to the start, then to the one before.
         .Previous => if s.player.position > 5.0 || s.player.previous.is_none() { s.seek(0.0) } else { s.go_to(false) }
+        .Jump(n) => s.jump(n)
         .Moved => {}
         .Retry => s.restart()
         .Stop => s.stop()
@@ -695,6 +958,30 @@ pub fn State.control(mut s: State, c: Control) {
 }
 
 // ---------------------------------------------------------------- timers
+
+/// What the window shows that changes by itself as time passes. Only when it does is the window drawn again.
+@derive(Copy, Eq)
+pub struct Face { controls: bool = false, spinner: bool = false, at: i64 = 0, left: u64 = 0, skip: bool = false, line: u64 = 0 }
+
+pub fn State.face(s: State) -> Face {
+    let p = s.player
+    if !p.is_open() { return Face {} }
+    let controls = p.shows_controls(s.now)
+    // A second, or how long the timeline takes for a point when that is shorter.
+    let step = std.num.clamp<f64>(p.total() / 700.0, 0.25, 1.0)
+    let next = s.offers_next()
+    Face {
+        controls, spinner: p.shows_spinner(s.now), at: if controls || p.item.is_music() || p.stats { (p.position / step).to_i64() } else { 0 }
+        left: if next { p.seconds_left() + 1 } else { 0 }, skip: !next && p.segment().is_some(), line: p.lyric_at() ?? 0
+    }
+}
+
+/// The line of the song that is sung now, when the server knows the times.
+pub fn Player.lyric_at(p: Player) -> Option<u64> {
+    let found: Option<u64> = .None
+    for n in 0..p.lyrics.len() { if p.lyrics[n].start is .Some(t) && t.to_f64() / TICKS <= p.position + 0.2 { found = .Some(n) } }
+    found
+}
 
 fn State.tick_player(mut s: State) {
     if !s.player.is_open() { return }
@@ -711,7 +998,8 @@ fn State.tick_player(mut s: State) {
 fn Player.next_tick(p: Player, now: u64) -> Option<u64> {
     if !p.is_open() { return .None }
     let at: Option<u64> = .None
-    if p.started { at = .Some(p.report_at) }
+    // The position moves on. Looking at it costs next to nothing, and only a visible change is drawn.
+    if p.started && !p.paused { at = .Some(now + SECOND / 4) } else if p.started { at = .Some(p.report_at) }
     if p.ready && p.place != .Known { at = .Some(p.place_by) }
     if p.controls_until > now { at = .Some(std.num.min<u64>(at ?? p.controls_until, p.controls_until)) }
     if p.busy_since is .Some(t) && t + PATIENCE > now { at = .Some(std.num.min<u64>(at ?? t + PATIENCE, t + PATIENCE)) }

@@ -21,13 +21,49 @@ pub struct Prefs {
     server: str = ""
     volume: f64 = 100.0
     muted: bool = false
-    subtitle_scale: f64 = 1.0
     /// Streaming limit in bits per second; 0 plays files as they are.
     bitrate: i64 = 0
+    /// The next episode follows by itself.
     autoplay: bool = true
+    /// What the arrow keys and the buttons skip, in seconds.
+    back: f64 = 10.0
+    forward: f64 = 30.0
+    intro: Skip = .Ask
+    recap: Skip = .Ask
+    outro: Skip = .Ask
+    preview: Skip = .Ask
+    commercial: Skip = .Ask
+    fit: Fit = .Whole
+
+    subtitle_scale: f64 = 1.0
+    /// The system's font when empty.
+    subtitle_font: str = ""
+    subtitle_bold: bool = false
+    subtitle_color: str = "#FFFFFF"
+    subtitle_edge: Edge = .Outline
+    /// Subtitles that bring their own look get this one too.
+    subtitle_force: bool = false
+
+    /// mpv's name for where sound goes; the system's choice when empty.
+    audio_device: str = ""
+    audio_exclusive: bool = false
+    /// Surround sound goes to the receiver as it is.
+    passthrough: bool = false
+    /// Songs play equally loud.
+    same_loudness: bool = true
+
+    /// Reads far ahead, into a file while there is room for one.
+    read_ahead: bool = true
+    /// The picture has a layer of its own. Drawn with the rest of the window it costs more.
+    own_layer: bool = true
+
     width: f32 = 1240.0
     height: f32 = 800.0
 }
+
+/// What makes subtitles stand out from the picture.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Edge { Outline, Shadow, Box, Plain }
 
 @derive(Copy, Eq, Show)
 pub enum Stage { Server, Account, Quick }
@@ -72,7 +108,7 @@ pub struct Search {
 pub enum PageKind { Home, Search, Grid, Detail }
 
 @derive(Copy, Eq, Show)
-pub enum Menu { None, User, Genre, Sort, Source, Audio, Subtitle, Speed, Quality }
+pub enum Menu { None, User, Genre, Sort, Source, Audio, Subtitle, Second, Speed, Quality, Chapters, Queue, More, Fit, Repeat, Device }
 
 /// One visited page with everything it shows, so Back returns to it as it was.
 pub struct Page {
@@ -119,7 +155,13 @@ pub struct Page {
     subtitle: Option<i64> = .None
 }
 
-pub struct Toast { id: u64, text: str, until: u64 }
+pub struct Toast {
+    id: u64
+    text: str
+    until: u64
+    /// Something went wrong.
+    bad: bool = true
+}
 
 /// What a request was for.
 pub enum Tag {
@@ -147,6 +189,13 @@ pub enum Tag {
     /// The episodes beside this one, by its id.
     Around(str)
     Segments(str)
+    Lyrics(str)
+    /// All about the title that plays, by its id.
+    Playing(str)
+    /// The next episode with its tracks.
+    NextFull(str)
+    /// What is in a list, to play it.
+    PlayAll { shuffled: bool }
     /// Where a playback stands; see `State.reports`.
     Report
     Ignored
@@ -159,7 +208,7 @@ pub enum Job {
     /// Save the session in the Keychain, or remove it.
     KeepSession(Option<Session>)
     KeepPrefs
-    /// Start the player core if it isn't running and play `url`.
+    /// Start the player core if it isn't running and play this.
     Load(Load)
     Command(Vec<str>)
     Set { name: str, value: str }
@@ -169,8 +218,6 @@ pub enum Job {
 }
 
 pub enum Msg {
-    /// Something outside may have changed: the network, the player or a timer.
-    Wake
     Resized(ui.WindowInfo)
     Quit
 
@@ -215,9 +262,15 @@ pub enum Msg {
     /// A click on the picture: one pauses, two go to full screen.
     StagePress(u32)
     Fullscreen
+    /// Keeps the window above those of other apps, or no longer.
+    KeepOnTop
     /// Escape: closes the innermost thing that is open.
     Escape
 }
+
+/// A picture on the graphics card, and its size in pixels.
+@derive(Copy)
+pub struct Texture { id: ui.ImageId, w: u32, h: u32 }
 
 pub struct State {
     device: str = "Mac"
@@ -229,6 +282,8 @@ pub struct State {
     /// Local time in minutes since midnight.
     minutes: u64 = 0
     fullscreen: bool = false
+    /// The window stays above those of other apps.
+    on_top: bool = false
     /// Quitting: the window is gone, and the app ends once the server knows everything, or else at this time.
     quit_by: Option<u64> = .None
     /// A keyboard scroll for `Outside.look` to carry out: the toolkit owns the offsets.
@@ -243,9 +298,12 @@ pub struct State {
     home: Home = Home {}
     search: Search = Search {}
     player: Player = Player {}
+    queue: Queue = Queue {}
+    /// Where sound can go, once the player has run.
+    devices: Vec<Device> = []
     toasts: Vec<Toast> = []
     /// Uploaded pictures by path.
-    pictures: Map<str, ui.ImageId> = Map.new()
+    pictures: Map<str, Texture> = Map.new()
 
     /// Reports to the server, the first of them under way and the rest waiting for its answer. Side by side,
     /// a stop the server is slow with could overtake a newer one, and its older position would stay.
@@ -264,544 +322,7 @@ pub fn State.new_id(mut s: State) -> u64 {
     s.last_id
 }
 
-// ---------------------------------------------------------------- requests
-
-fn State.base(s: State) -> str { if s.session is .Some(x) { x.server.clone() } else { s.form.url.clone() } }
-
-fn State.token(s: State) -> str { if s.session is .Some(x) { x.token.clone() } else { "" } }
-
-fn State.uid(s: State) -> str { if s.session is .Some(x) { x.user_id.clone() } else { "" } }
-
-fn State.send(mut s: State, move tag: Tag, move request: Request) {
-    let id = s.new_id()
-    s.tags.insert(id, move tag)
-    let url = "${s.base()}${request.path}"
-    let token = s.token()
-    s.outbox.push(.Http { id, url: move url, request: move request, token: move token })
-}
-
-/// What went wrong, for a status that is not a success: an HTTP one, a negative `NSURLError` or `UNREADABLE`.
-pub fn problem(status: i32) -> str {
-    match status {
-        0 => "The server's answer made no sense."
-        -1001 => "The server took too long to answer."
-        -1003 | -1006 => "No server was found at that address."
-        -1004 => "The server isn't accepting connections."
-        -1005 => "The connection was lost."
-        -1009 => "This Mac is offline."
-        -1000 | -1002 => "That address isn't valid."
-        -1022 => "macOS blocked an unencrypted connection."
-        401 => "The server didn't accept your sign-in."
-        403 => "Your account isn't allowed to do that."
-        404 => "The server doesn't have that."
-        _ => {
-            if status <= -1200 && status >= -1206 { "The server's certificate can't be trusted." }
-            else if status < 0 { "The connection failed ($status)." }
-            else { "The server reported an error ($status)." }
-        }
-    }
-}
-
-pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
-    let .Some(tag) = s.tags.remove(id) else { return }
-    if status == 401 && s.session.is_some() {
-        s.leave("You were signed out. Please sign in again.")
-        return
-    }
-    if status < 200 || status >= 300 {
-        s.on_failure(id, move tag, status)
-        return
-    }
-    match move tag {
-        .Server(url) => {
-            s.form.busy = false
-            // Any web page answers 200, only Jellyfin says who it is.
-            if decoded<ServerInfo>(body) is .Some(info) && !info.id.is_empty() {
-                s.form.url = move url
-                s.form.server_name = info.server_name.clone()
-                s.form.stage = .Account
-                s.form.error = ""
-            } else {
-                s.form.error = "That address isn't a Jellyfin server."
-            }
-        }
-        .SignIn => {
-            s.form.busy = false
-            let .Some(x) = decoded<Login>(body) else { s.on_failure(id, .SignIn, UNREADABLE); return }
-            let next = Session {
-                server: s.form.url.clone(), server_name: s.form.server_name.clone(), user_id: x.user.id.clone(), user_name: x.user.name.clone()
-                token: x.access_token.clone()
-            }
-            s.outbox.push(.KeepSession(.Some(next.clone())))
-            s.prefs.server = s.form.url.clone()
-            s.outbox.push(.KeepPrefs)
-            s.enter(move next)
-        }
-        .QuickStart => {
-            s.form.busy = false
-            let .Some(q) = decoded<QuickConnect>(body) else { s.on_failure(id, .QuickStart, UNREADABLE); return }
-            s.form.quick = q.clone()
-            s.form.stage = .Quick
-        }
-        // A slow server can have two checks to answer. Only the first yes signs in.
-        .QuickCheck => if decoded<QuickConnect>(body) is .Some(q) && q.authenticated && s.form.stage == .Quick && !s.form.busy {
-            s.form.busy = true
-            let request = Request.quick_login(s.form.quick.secret)
-            s.send(.SignIn, move request)
-        }
-        .Views => {
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Views, UNREADABLE); return }
-            s.views = [v.clone() for v in r.items if is_video_library(v)]
-            s.home.latest = [x.clone() for x in s.home.latest if holds(s.views, x.view)]
-            let uid = s.uid()
-            for v in s.views.clone() { s.send(.Latest(v.id.clone()), Request.latest(uid, v.id)) }
-        }
-        .Resume => {
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Resume, UNREADABLE); return }
-            s.home.loaded = true
-            s.home.resume = r.items.clone()
-        }
-        .NextUp => if decoded<Items>(body) is .Some(r) { s.home.next_up = r.items.clone() }
-        .Latest(view) => if decoded<Vec<Item>>(body) is .Some(items) { s.put_latest(view, items) }
-        .Grid { page } => {
-            let .Some(ix) = s.page_index(page) else { return }
-            if s.pages[ix].asked != id { return }
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Grid { page }, UNREADABLE); return }
-            s.pages[ix].loading = false
-            if s.pages[ix].restart { s.pages[ix].items = [] }
-            s.pages[ix].restart = false
-            for i in r.items { s.pages[ix].items.push(i.clone()) }
-            // An empty part is the end, whatever the total says: titles may have been removed meanwhile.
-            s.pages[ix].total = if r.items.is_empty() { s.pages[ix].items.len() } else { r.total_record_count }
-        }
-        .Genres(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
-            s.pages[ix].genres = [g.name.clone() for g in r.items]
-        }
-        .Item(page) => {
-            let .Some(ix) = s.page_index(page) else { return }
-            let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE); return }
-            s.pages[ix].loading = false
-            s.pages[ix].people = [person_item(p) for p in item.people]
-            s.pages[ix].item = item.clone()
-            s.pages[ix].full = true
-            // The lists it is in aren't fetched again, so they learn from here how many episodes are left.
-            let seen = item.user_data
-            s.each_copy(item.id) { mut d => d = seen }
-        }
-        .Similar(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
-            s.pages[ix].similar = [i.clone() for i in r.items if i.has_page()]
-        }
-        .Seasons(page) => {
-            let .Some(ix) = s.page_index(page) else { return }
-            let .Some(r) = decoded<Items>(body) else { return }
-            s.pages[ix].seasons = r.items.clone()
-            if s.pages[ix].season.is_empty() && !r.items.is_empty() {
-                // The season being watched, once known, else the first regular one.
-                let pick = r.items[0].id.clone()
-                for i in r.items { if (i.index_number ?? 0) > 0 { pick = i.id.clone(); break } }
-                if s.pages[ix].next is .Some(n) && n.season_id is .Some(at) { pick = at.clone() }
-                s.show_season(ix, pick)
-            }
-        }
-        .Episodes { page, season } => {
-            let .Some(ix) = s.page_index(page) else { return }
-            if s.pages[ix].season != season { return }
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Episodes { page, season }, UNREADABLE); return }
-            s.pages[ix].loading = false
-            s.pages[ix].episodes = r.items.clone()
-        }
-        .SeriesNext(page) => {
-            let .Some(ix) = s.page_index(page) else { return }
-            let .Some(r) = decoded<Items>(body) else { return }
-            if r.items.is_empty() { s.pages[ix].next = .None; return }
-            let next = r.items[0].clone()
-            let season = (next.season_id ?? "").clone()
-            let first = s.pages[ix].next.is_none()
-            s.pages[ix].next = .Some(move next)
-            if first && !season.is_empty() && season != s.pages[ix].season { s.show_season(ix, season) }
-        }
-        .Search(text) => {
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Search(text), UNREADABLE); return }
-            s.search.results = r.items.clone()
-            s.search.answered = move text
-            for p in mut s.pages { if p.kind == .Search { p.error = "" } }
-        }
-        .Marked => s.refresh()
-        .Report => s.on_report(true)
-        .Playback(key) => s.on_playback(key, body)
-        .Place(key) => s.on_place(key, decoded<UserData>(body))
-        .Around(item) => s.on_around(item, body)
-        .Segments(item) => s.on_segments(item, body)
-        .Ignored => {}
-    }
-}
-
-fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32) {
-    let why = problem(status)
-    match move tag {
-        .Server(_) => {
-            s.form.busy = false
-            // A site that answers but has no such page is a site, not a Jellyfin server.
-            s.form.error = if status == 404 { "That address isn't a Jellyfin server." } else { move why }
-        }
-        .SignIn => {
-            s.form.busy = false
-            s.form.stage = .Account
-            s.form.error = if status == 401 { "Wrong user name or password." } else { move why }
-        }
-        .QuickStart => {
-            s.form.busy = false
-            s.form.error = if status == 401 || status == 403 { "Quick Connect is turned off on this server." } else { move why }
-        }
-        .QuickCheck => if status == 404 && s.form.stage == .Quick {
-            s.form.stage = .Account
-            s.form.error = "The code expired."
-        }
-        .Views | .Resume => {
-            s.home.loaded = true
-            s.fail_page(.Home, 0, why)
-        }
-        .Grid { page } => if s.page_index(page) is .Some(ix) && s.pages[ix].asked == id { s.fail_page(.Grid, page, why) }
-        .Item(page) => s.fail_page(.Detail, page, why)
-        .Episodes { page, .. } => s.fail_page(.Detail, page, why)
-        .Search(_) => s.fail_page(.Search, 0, why)
-        .Marked => {
-            s.toast(why)
-            s.refresh()
-        }
-        .Playback(key) => s.fail_playback(key, why)
-        .Place(key) => s.on_place(key, .None)
-        .Report => s.on_report(false)
-        // Extras: the page works without them.
-        .NextUp | .Latest(_) | .Genres(_) | .Similar(_) | .Seasons(_) | .SeriesNext(_) | .Around(_) | .Segments(_) | .Ignored => {}
-    }
-}
-
-fn State.fail_page(mut s: State, kind: PageKind, key: u64, why: str) {
-    for p in mut s.pages {
-        if p.kind == kind && (key == 0 || p.key == key) {
-            p.loading = false
-            p.error = why.clone()
-        }
-    }
-    // A page that still has something to show has no room for the reason.
-    let p = s.page()
-    if p.error.is_empty() || p.kind != kind { return }
-    let filled = match kind { .Home => !s.home.latest.is_empty(), .Grid => !p.items.is_empty(), .Detail => p.full, .Search => !s.search.answered.is_empty() }
-    if filled { s.toast(why) }
-}
-
-fn is_video_library(v: Item) -> bool {
-    match v.collection_type ?? "" { "music" | "books" | "livetv" | "playlists" | "photos" => false, _ => true }
-}
-
-fn holds(items: Vec<Item>, id: str) -> bool {
-    for i in items { if i.id == id { return true } }
-    false
-}
-
-/// A person as an item, so cast shelves are shelves like any other.
-fn person_item(p: Person) -> Item {
-    let i = Item { id: p.id.clone(), name: p.name.clone(), kind: "Person", overview: .Some((p.role ?? p.job ?? "").clone()) }
-    if p.primary_image_tag is .Some(tag) { i.image_tags.insert("Primary", tag.clone()) }
-    i
-}
-
-fn State.put_latest(mut s: State, view: str, items: Vec<Item>) {
-    let title = "Latest"
-    for v in s.views { if v.id == view { title = "Latest in ${v.name}" } }
-    let next = [i.clone() for i in items if i.has_page() || i.is("BoxSet")]
-    for x in mut s.home.latest {
-        if x.view == view { x.items = move next; return }
-    }
-    s.home.latest.push(Shelf { view: view.clone(), title: move title, items: move next })
-}
-
-/// Shelves in the order of the libraries, whichever answered first.
-pub fn State.latest_in_order(s: State) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for v in s.views {
-        for i in 0..s.home.latest.len() { if s.home.latest[i].view == v.id && !s.home.latest[i].items.is_empty() { out.push(i) } }
-    }
-    out
-}
-
-// ---------------------------------------------------------------- signing in and out
-
-/// Shows the app for `session`.
-pub fn State.enter(mut s: State, move session: Session) {
-    s.session = .Some(move session)
-    s.form = Form {}
-    s.go_home()
-}
-
-/// Back to the form, for example because the server no longer knows the token.
-fn State.leave(mut s: State, why: str) {
-    if s.player.is_open() { s.outbox.push(.ClosePlayer) }
-    let server = s.base()
-    let name = if s.session is .Some(x) { x.server_name.clone() } else { "" }
-    let user = if s.session is .Some(x) { x.user_name.clone() } else { "" }
-    s.outbox.push(.KeepSession(.None))
-    s.session = .None
-    s.tags = Map.new()
-    s.reports = []
-    s.marks = Map.new()
-    s.pages = []
-    s.views = []
-    s.home = Home {}
-    s.search = Search {}
-    s.player = Player {}
-    s.form = Form { stage: .Account, server: server.clone(), url: server, server_name: name, user, error: why.clone() }
-}
-
-fn State.connect(mut s: State) {
-    let url = server_url(s.form.server)
-    if url.is_empty() || s.form.busy { return }
-    s.form.busy = true
-    s.form.error = ""
-    s.form.url = url.clone()
-    s.send(.Server(move url), Request.server_info())
-}
-
-fn State.sign_in(mut s: State) {
-    if s.form.busy { return }
-    if s.form.user.trim().is_empty() { s.form.error = "Enter your user name."; return }
-    s.form.busy = true
-    s.form.error = ""
-    let request = Request.login(s.form.user.trim(), s.form.password)
-    s.send(.SignIn, move request)
-}
-
-// ---------------------------------------------------------------- pages
-
-pub fn State.page(s: State) -> view Page from { s } { s.pages[s.pages.len() - 1] }
-
-fn State.top(s: State) -> u64 { s.pages.len() - 1 }
-
-fn State.page_index(s: State, key: u64) -> Option<u64> {
-    for i in 0..s.pages.len() { if s.pages[i].key == key { return .Some(i) } }
-    .None
-}
-
-fn State.push_page(mut s: State, move p: Page) -> u64 {
-    let key = s.new_id()
-    p.key = key
-    s.pages.push(move p)
-    if s.pages.len() > HISTORY { let _ = try s.pages.remove(0) }
-    key
-}
-
-fn State.go_home(mut s: State) {
-    if s.pages.is_empty() || s.page().kind != .Home { let _ = s.push_page(Page { kind: .Home }) }
-    s.load_home()
-}
-
-fn State.load_home(mut s: State) {
-    let uid = s.uid()
-    s.home.stale = false
-    let top = s.top()
-    s.pages[top].error = ""
-    s.send(.Views, Request.views(uid))
-    s.send(.Resume, Request.resume(uid))
-    s.send(.NextUp, Request.next_up(uid, ""))
-}
-
-fn State.go_search(mut s: State) { if s.page().kind != .Search { let _ = s.push_page(Page { kind: .Search }) } }
-
-fn State.open_grid(mut s: State, title: str, move filter: Filter) {
-    let library = !filter.parent.is_empty() && filter.recursive
-    let parent = filter.parent.clone()
-    let key = s.push_page(Page { kind: .Grid, title: title.clone(), filter: move filter })
-    s.load_grid(s.top(), 0)
-    if library { s.send(.Genres(key), Request.genres(s.uid(), parent)) }
-}
-
-fn State.load_grid(mut s: State, ix: u64, start: u64) {
-    let request = Request.items(s.uid(), s.pages[ix].filter, start, PAGE_SIZE)
-    s.send(.Grid { page: s.pages[ix].key }, move request)
-    s.pages[ix].loading = true
-    s.pages[ix].error = ""
-    s.pages[ix].asked = s.last_id
-    s.pages[ix].restart = start == 0
-}
-
-/// Fetches the next part of a grid once the rows drawn come near the end of what is there.
-pub fn State.load_more(mut s: State) {
-    if s.pages.is_empty() || s.page().kind != .Grid { return }
-    let p = s.page()
-    let have = p.items.len()
-    if p.loading || !p.error.is_empty() || have >= p.total { return }
-    let g = posters_across(s.w)
-    if s.rows(g.rows(have), g.row_h).1 + 4 >= g.rows(have) { s.load_grid(s.top(), have) }
-}
-
-/// Starts a grid over, for example after its order changed.
-fn State.restart_grid(mut s: State) {
-    let ix = s.top()
-    s.pages[ix].menu = .None
-    s.want_scroll = -1000000.0
-    s.load_grid(ix, 0)
-}
-
-/// Finds an item on the shown page first, then anywhere else.
-pub fn State.find(s: State, id: str) -> Option<Item> {
-    let at = s.pages.len()
-    while at > 0 {
-        at -= 1
-        let p = s.pages[at]
-        if p.item.id == id { return .Some(p.item.clone()) }
-        if p.next is .Some(n) && n.id == id { return .Some(n.clone()) }
-        if in_list(p.items, id) is .Some(i) { return .Some(i) }
-        if in_list(p.episodes, id) is .Some(i) { return .Some(i) }
-        if in_list(p.similar, id) is .Some(i) { return .Some(i) }
-        if in_list(p.people, id) is .Some(i) { return .Some(i) }
-    }
-    if in_list(s.home.resume, id) is .Some(i) { return .Some(i) }
-    if in_list(s.home.next_up, id) is .Some(i) { return .Some(i) }
-    for x in s.home.latest { if in_list(x.items, id) is .Some(i) { return .Some(i) } }
-    if in_list(s.search.results, id) is .Some(i) { return .Some(i) }
-    in_list(s.views, id)
-}
-
-fn in_list(items: Vec<Item>, id: str) -> Option<Item> {
-    for i in items { if i.id == id { return .Some(i.clone()) } }
-    .None
-}
-
-fn State.open(mut s: State, id: str) {
-    let .Some(i) = s.find(id) else { return }
-    match i.kind {
-        "CollectionFolder" | "UserView" => {
-            let types = match i.collection_type ?? "" {
-                "movies" => "Movie"
-                "tvshows" => "Series"
-                "boxsets" => "BoxSet"
-                "musicvideos" => "MusicVideo"
-                "homevideos" => "Video,Movie"
-                _ => "Movie,Series,Video"
-            }
-            if s.page().kind == .Grid && s.page().filter.parent == i.id { return }
-            s.open_grid(i.name, Filter { parent: i.id.clone(), types })
-        }
-        "BoxSet" | "Folder" | "Playlist" => s.open_grid(i.name, Filter { parent: i.id.clone(), recursive: false })
-        "Person" => s.open_grid(i.name, Filter { person: i.id.clone(), types: "Movie,Series" })
-        _ => if i.has_page() { s.open_detail(move i) }
-    }
-}
-
-fn State.open_detail(mut s: State, move i: Item) {
-    if s.page().kind == .Detail && s.page().item.id == i.id { return }
-    let _ = s.push_page(Page { kind: .Detail, item: move i })
-    s.load_detail(s.top())
-}
-
-fn State.load_detail(mut s: State, ix: u64) {
-    let uid = s.uid()
-    let key = s.pages[ix].key
-    let item = s.pages[ix].item.clone()
-    s.pages[ix].stale = false
-    s.pages[ix].error = ""
-    s.pages[ix].loading = !s.pages[ix].full
-    s.send(.Item(key), Request.item(uid, item.id))
-    if s.pages[ix].similar.is_empty() && !item.is("Episode") { s.send(.Similar(key), Request.similar(uid, item.id)) }
-    if item.is("Series") {
-        s.send(.SeriesNext(key), Request.next_up(uid, item.id))
-        s.send(.Seasons(key), Request.seasons(uid, item.id))
-        let season = s.pages[ix].season.clone()
-        if !season.is_empty() { s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(uid, item.id, season)) }
-    } else if item.series_id is .Some(series) && item.season_id is .Some(season) {
-        s.pages[ix].season = season.clone()
-        s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(uid, series, season))
-    }
-}
-
-fn State.show_season(mut s: State, ix: u64, season: str) {
-    let key = s.pages[ix].key
-    s.pages[ix].season = season.clone()
-    s.pages[ix].episodes = []
-    s.pages[ix].loading = true
-    let request = Request.episodes(s.uid(), s.pages[ix].item.id, season)
-    s.send(.Episodes { page: key, season: season.clone() }, move request)
-}
-
-fn State.back(mut s: State) {
-    if s.pages.len() < 2 { return }
-    s.pages.truncate(s.pages.len() - 1)
-    s.catch_up()
-}
-
-/// Something changed on the server: fetches again what the shown page shows, keeping it on screen meanwhile.
-/// The pages before it follow once they show again.
-pub fn State.refresh(mut s: State) {
-    if s.pages.is_empty() { return }
-    s.home.stale = true
-    for p in mut s.pages { p.stale = true }
-    s.catch_up()
-}
-
-/// Long lists stay as they are, or their place would be lost; `each_copy` keeps their items right.
-fn State.catch_up(mut s: State) {
-    let ix = s.top()
-    match s.pages[ix].kind {
-        .Home => if s.home.stale { s.load_home() }
-        .Detail => if s.pages[ix].stale { s.load_detail(ix) }
-        .Search | .Grid => {}
-    }
-}
-
-fn State.reload(mut s: State) {
-    match s.page().kind {
-        .Grid => s.restart_grid()
-        .Search => s.ask_search()
-        .Home | .Detail => s.refresh()
-    }
-}
-
-/// Asks for what the search box says. Only the newest question matters.
-fn State.ask_search(mut s: State) {
-    s.search.ask_at = .None
-    let text = s.search.text.trim()
-    if text.is_empty() {
-        s.search.results = []
-        s.search.answered = ""
-        return
-    }
-    let old: Vec<u64> = []
-    s.tags.for_each { id, tag => if tag is .Search(_) { old.push(id) } }
-    for id in old {
-        let _ = s.tags.remove(id)
-        s.outbox.push(.Cancel(id))
-    }
-    for p in mut s.pages { if p.kind == .Search { p.error = "" } }
-    let request = Request.search(s.uid(), text)
-    s.send(.Search(move text), move request)
-}
-
-// ---------------------------------------------------------------- watched and favourite
-
-/// Changes an item wherever it shows, ahead of the server's answer.
-fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
-    for p in mut s.pages {
-        if p.item.id == id { change(mut p.item.user_data) }
-        for i in mut p.items { if i.id == id { change(mut i.user_data) } }
-        for i in mut p.episodes { if i.id == id { change(mut i.user_data) } }
-        for i in mut p.similar { if i.id == id { change(mut i.user_data) } }
-    }
-    for i in mut s.home.resume { if i.id == id { change(mut i.user_data) } }
-    for i in mut s.home.next_up { if i.id == id { change(mut i.user_data) } }
-    for x in mut s.home.latest { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-    for i in mut s.search.results { if i.id == id { change(mut i.user_data) } }
-}
-
-fn State.mark_played(mut s: State, id: str, on: bool) {
-    s.each_copy(id) { mut d =>
-        d.played = on
-        d.playback_position_ticks = 0
-        if on { d.unplayed_item_count = .None }
-    }
-    // Marking a series covers its episodes.
-    for p in mut s.pages { if p.item.id == id && p.item.is("Series") { for i in mut p.episodes { i.user_data.played = on } } }
-}
+// ---------------------------------------------------------------- notices and timers
 
 /// The time of day `seconds` from now, such as `22:41`.
 pub fn State.ends_at(s: State, seconds: f64) -> str {
@@ -809,21 +330,26 @@ pub fn State.ends_at(s: State, seconds: f64) -> str {
     "${m / 60}:${two_digits(m % 60)}"
 }
 
-// ---------------------------------------------------------------- notices
-
 /// Says what went wrong, where the page itself has no room for it.
-pub fn State.toast(mut s: State, text: str) {
+pub fn State.toast(mut s: State, text: str) { s.notify(text, true, 9 * SECOND) }
+
+/// Says what was done.
+pub fn State.say(mut s: State, text: str) { s.notify(text, false, 4 * SECOND) }
+
+fn State.notify(mut s: State, text: str, bad: bool, long: u64) {
     for t in s.toasts { if t.text == text { return } }
     let id = s.new_id()
-    s.toasts.push(Toast { id, text: text.clone(), until: s.now + 9 * SECOND })
+    s.toasts.push(Toast { id, text: text.clone(), until: s.now + long, bad })
     if s.toasts.len() > 3 { s.toasts = s.toasts.slice(1, s.toasts.len()) }
 }
 
-/// Timers: runs what is due.
-pub fn State.tick(mut s: State) {
-    if !s.toasts.is_empty() { s.toasts = [Toast { id: t.id, text: t.text.clone(), until: t.until } for t in s.toasts if t.until > s.now] }
+/// Timers: runs what is due. True when that changed something in sight; `face` tells about the player.
+pub fn State.tick(mut s: State) -> bool {
+    let before = s.toasts.len()
+    if before > 0 { s.toasts = [Toast { id: t.id, text: t.text.clone(), until: t.until, bad: t.bad } for t in s.toasts if t.until > s.now] }
     if s.search.ask_at is .Some(at) && at <= s.now { s.ask_search() }
     s.tick_player()
+    s.toasts.len() != before
 }
 
 /// The next moment `tick` has something to do.
@@ -840,7 +366,6 @@ pub fn State.next_tick(s: State) -> Option<u64> {
 /// Everything the pointer and keyboard can do.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        .Wake => {}
         // The last position still has to reach the server: `Outside.turn` waits for that, then ends the app.
         .Quit => if s.quit_by.is_none() {
             s.quit_by = .Some(s.now + LAST_WORDS)
@@ -883,10 +408,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send(.Ignored, Request.logout())
             s.leave("")
         }
-        .Autoplay(on) => {
-            s.prefs.autoplay = on
-            s.outbox.push(.KeepPrefs)
-        }
+        .Autoplay(on) => s.change_prefs { mut p => p.autoplay = on }
 
         .GoHome => s.go_home()
         .GoSearch => {
@@ -975,6 +497,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if clicks == 2 { cmds.fullscreen() }
         }
         .Fullscreen => cmds.fullscreen()
+        .KeepOnTop => s.on_top = !s.on_top
         .Escape => {
             if s.player.is_open() {
                 if s.player.menu != .None { s.player.menu = .None }

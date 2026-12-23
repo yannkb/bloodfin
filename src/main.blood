@@ -4,7 +4,7 @@
 namespace bloodfin
 
 /// The window for a state.
-pub fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32) {
+pub fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Bloodfin", ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(s.prefs.width, s.prefs.height), min: .Some(ui.app.Size.new(760.0, 520.0)), toolbar: .Unified {}, close: .Ask, visible: s.quit_by.is_none()
@@ -14,17 +14,14 @@ pub fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32) {
     })
     sh.on_close(.Quit)
     sh.on_change { info => .Resized(info) }
-    sh.fd(wake, .Wake)
-    if s.next_tick() is .Some(at) { sh.at("tick", at, .Wake) }
     if s.form.stage == .Quick { sh.every("quick", std.time.Duration { ns: 3000000000 }, .CheckQuick) }
 }
 
 fn run(mut s: State, mut o: Outside) -> u8 needs { ui.WindowHost, Native, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    let wake = Native.wake_fd()
     let want: Vec<Picture> = []
-    while r.next(mut s, { s, mut sh => declare(s, mut sh, wake) }, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+    while r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
         if !r.is_open(ui.app.MAIN) { return 2 }
         if !o.turn(mut s, mut r, want) { break }
     }

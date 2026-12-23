@@ -1,0 +1,223 @@
+/// Sending requests, and what their answers change.
+namespace bloodfin
+
+fn State.base(s: State) -> str { if s.session is .Some(x) { x.server.clone() } else { s.form.url.clone() } }
+
+fn State.token(s: State) -> str { if s.session is .Some(x) { x.token.clone() } else { "" } }
+
+fn State.uid(s: State) -> str { if s.session is .Some(x) { x.user_id.clone() } else { "" } }
+
+fn State.send(mut s: State, move tag: Tag, move request: Request) {
+    let id = s.new_id()
+    s.tags.insert(id, move tag)
+    let url = "${s.base()}${request.path}"
+    let token = s.token()
+    s.outbox.push(.Http { id, url: move url, request: move request, token: move token })
+}
+
+/// What went wrong, for a status that is not a success: an HTTP one, a negative `NSURLError` or `UNREADABLE`.
+pub fn problem(status: i32) -> str {
+    match status {
+        0 => "The server's answer made no sense."
+        -1001 => "The server took too long to answer."
+        -1003 | -1006 => "No server was found at that address."
+        -1004 => "The server isn't accepting connections."
+        -1005 => "The connection was lost."
+        -1009 => "This Mac is offline."
+        -1000 | -1002 => "That address isn't valid."
+        -1022 => "macOS blocked an unencrypted connection."
+        401 => "The server didn't accept your sign-in."
+        403 => "Your account isn't allowed to do that."
+        404 => "The server doesn't have that."
+        _ => {
+            if status <= -1200 && status >= -1206 { "The server's certificate can't be trusted." }
+            else if status < 0 { "The connection failed ($status)." }
+            else { "The server reported an error ($status)." }
+        }
+    }
+}
+
+pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
+    let .Some(tag) = s.tags.remove(id) else { return }
+    if status == 401 && s.session.is_some() {
+        s.leave("You were signed out. Please sign in again.")
+        return
+    }
+    if status < 200 || status >= 300 {
+        s.on_failure(id, move tag, status)
+        return
+    }
+    match move tag {
+        .Server(url) => {
+            s.form.busy = false
+            // Any web page answers 200, only Jellyfin says who it is.
+            if decoded<ServerInfo>(body) is .Some(info) && !info.id.is_empty() {
+                s.form.url = move url
+                s.form.server_name = info.server_name.clone()
+                s.form.stage = .Account
+                s.form.error = ""
+            } else {
+                s.form.error = "That address isn't a Jellyfin server."
+            }
+        }
+        .SignIn => {
+            s.form.busy = false
+            let .Some(x) = decoded<Login>(body) else { s.on_failure(id, .SignIn, UNREADABLE); return }
+            let next = Session {
+                server: s.form.url.clone(), server_name: s.form.server_name.clone(), user_id: x.user.id.clone(), user_name: x.user.name.clone()
+                token: x.access_token.clone()
+            }
+            s.outbox.push(.KeepSession(.Some(next.clone())))
+            s.prefs.server = s.form.url.clone()
+            s.outbox.push(.KeepPrefs)
+            s.enter(move next)
+        }
+        .QuickStart => {
+            s.form.busy = false
+            let .Some(q) = decoded<QuickConnect>(body) else { s.on_failure(id, .QuickStart, UNREADABLE); return }
+            s.form.quick = q.clone()
+            s.form.stage = .Quick
+        }
+        // A slow server can have two checks to answer. Only the first yes signs in.
+        .QuickCheck => if decoded<QuickConnect>(body) is .Some(q) && q.authenticated && s.form.stage == .Quick && !s.form.busy {
+            s.form.busy = true
+            let request = Request.quick_login(s.form.quick.secret)
+            s.send(.SignIn, move request)
+        }
+        .Views => {
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Views, UNREADABLE); return }
+            s.views = [v.clone() for v in r.items if is_video_library(v)]
+            s.home.latest = [x.clone() for x in s.home.latest if holds(s.views, x.view)]
+            let uid = s.uid()
+            for v in s.views.clone() { s.send(.Latest(v.id.clone()), Request.latest(uid, v.id)) }
+        }
+        .Resume => {
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Resume, UNREADABLE); return }
+            s.home.loaded = true
+            s.home.resume = r.items.clone()
+        }
+        .NextUp => if decoded<Items>(body) is .Some(r) { s.home.next_up = r.items.clone() }
+        .Latest(view) => if decoded<Vec<Item>>(body) is .Some(items) { s.put_latest(view, items) }
+        .Grid { page } => {
+            let .Some(ix) = s.page_index(page) else { return }
+            if s.pages[ix].asked != id { return }
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Grid { page }, UNREADABLE); return }
+            s.pages[ix].loading = false
+            if s.pages[ix].restart { s.pages[ix].items = [] }
+            s.pages[ix].restart = false
+            for i in r.items { s.pages[ix].items.push(i.clone()) }
+            // An empty part is the end, whatever the total says: titles may have been removed meanwhile.
+            s.pages[ix].total = if r.items.is_empty() { s.pages[ix].items.len() } else { r.total_record_count }
+        }
+        .Genres(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
+            s.pages[ix].genres = [g.name.clone() for g in r.items]
+        }
+        .Item(page) => {
+            let .Some(ix) = s.page_index(page) else { return }
+            let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE); return }
+            s.pages[ix].loading = false
+            s.pages[ix].people = [person_item(p) for p in item.people]
+            s.pages[ix].item = item.clone()
+            s.pages[ix].full = true
+            // The lists it is in aren't fetched again, so they learn from here how many episodes are left.
+            let seen = item.user_data
+            s.each_copy(item.id) { mut d => d = seen }
+        }
+        .Similar(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
+            s.pages[ix].similar = [i.clone() for i in r.items if i.has_page()]
+        }
+        .Seasons(page) => {
+            let .Some(ix) = s.page_index(page) else { return }
+            let .Some(r) = decoded<Items>(body) else { return }
+            s.pages[ix].seasons = r.items.clone()
+            if s.pages[ix].season.is_empty() && !r.items.is_empty() {
+                // The season being watched, once known, else the first regular one.
+                let pick = r.items[0].id.clone()
+                for i in r.items { if (i.index_number ?? 0) > 0 { pick = i.id.clone(); break } }
+                if s.pages[ix].next is .Some(n) && n.season_id is .Some(at) { pick = at.clone() }
+                s.show_season(ix, pick)
+            }
+        }
+        .Episodes { page, season } => {
+            let .Some(ix) = s.page_index(page) else { return }
+            if s.pages[ix].season != season { return }
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Episodes { page, season }, UNREADABLE); return }
+            s.pages[ix].loading = false
+            s.pages[ix].episodes = r.items.clone()
+        }
+        .SeriesNext(page) => {
+            let .Some(ix) = s.page_index(page) else { return }
+            let .Some(r) = decoded<Items>(body) else { return }
+            if r.items.is_empty() { s.pages[ix].next = .None; return }
+            let next = r.items[0].clone()
+            let season = (next.season_id ?? "").clone()
+            let first = s.pages[ix].next.is_none()
+            s.pages[ix].next = .Some(move next)
+            if first && !season.is_empty() && season != s.pages[ix].season { s.show_season(ix, season) }
+        }
+        .Search(text) => {
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Search(text), UNREADABLE); return }
+            s.search.results = r.items.clone()
+            s.search.answered = move text
+            for p in mut s.pages { if p.kind == .Search { p.error = "" } }
+        }
+        .Marked => s.refresh()
+        .Report => s.on_report(true)
+        .Playback(key) => s.on_playback(key, body)
+        .Place(key) => s.on_place(key, decoded<UserData>(body))
+        .Around(item) => s.on_around(item, body)
+        .Segments(item) => s.on_segments(item, body)
+        .Lyrics(item) => if s.player.item.id == item && decoded<Lyrics>(body) is .Some(r) { s.player.lyrics = r.lyrics.clone() }
+        .Playing(item) => s.on_playing(item, body)
+        .NextFull(item) => s.on_next_full(item, body)
+        .PlayAll { shuffled } => {
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .PlayAll { shuffled }, UNREADABLE); return }
+            s.play_list(r.items.clone(), 0, shuffled, true)
+        }
+        .Ignored => {}
+    }
+}
+
+fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32) {
+    let why = problem(status)
+    match move tag {
+        .Server(_) => {
+            s.form.busy = false
+            // A site that answers but has no such page is a site, not a Jellyfin server.
+            s.form.error = if status == 404 { "That address isn't a Jellyfin server." } else { move why }
+        }
+        .SignIn => {
+            s.form.busy = false
+            s.form.stage = .Account
+            s.form.error = if status == 401 { "Wrong user name or password." } else { move why }
+        }
+        .QuickStart => {
+            s.form.busy = false
+            s.form.error = if status == 401 || status == 403 { "Quick Connect is turned off on this server." } else { move why }
+        }
+        .QuickCheck => if status == 404 && s.form.stage == .Quick {
+            s.form.stage = .Account
+            s.form.error = "The code expired."
+        }
+        .Views | .Resume => {
+            s.home.loaded = true
+            s.fail_page(.Home, 0, why)
+        }
+        .Grid { page } => if s.page_index(page) is .Some(ix) && s.pages[ix].asked == id { s.fail_page(.Grid, page, why) }
+        .Item(page) => s.fail_page(.Detail, page, why)
+        .Episodes { page, .. } => s.fail_page(.Detail, page, why)
+        .Search(_) => s.fail_page(.Search, 0, why)
+        .Marked => {
+            s.toast(why)
+            s.refresh()
+        }
+        .Playback(key) => s.fail_playback(key, why)
+        .Place(key) => s.on_place(key, .None)
+        .Report => s.on_report(false)
+        .PlayAll { .. } => s.toast(why)
+        // Asked again, with whatever the server picks, when it is its turn.
+        .NextFull(_) => {}
+        // Extras: the page works without them.
+        .NextUp | .Latest(_) | .Genres(_) | .Similar(_) | .Seasons(_) | .SeriesNext(_) | .Around(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Ignored => {}
+    }
+}

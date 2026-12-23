@@ -1,8 +1,8 @@
 /// Runs the real app, without a screen, against the Jellyfin server and the steps in a file:
 /// `JF_STEPS=steps.txt blood test -k drive`. Skipped when that isn't set.
 ///
-/// A step is a word and its arguments. `a/b/#3` names a view by the keys on the way to it, and `@page`
-/// is the shown page.
+/// A step is a word and its arguments. `a/b/#3` names a view by the keys on the way to it, and `@page` is the
+/// shown page. `=Next Up` names the topmost view with that text or description, `~Next` one that contains it.
 namespace bloodfin
 
 fn view_id(path: str) -> ui.Id {
@@ -19,6 +19,21 @@ fn number(s: str) -> f64 { (try std.num.parse_f64(s)).ok() ?? 0.0 }
 
 fn sixteenths(x: f64) -> i32 { (x * 16.0).to_i32() }
 
+fn text_in(w: ui.Scene<Msg>, at: u32, len: u32, name: str) -> bool {
+    let (from, to) = (at.to_u64(), at.to_u64() + len.to_u64())
+    if len == 0 || to > w.slab.v.decl.bytes.len() { return false }
+    let text = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()[from..to])
+    if name.starts_with("=") { text == name[1..name.len()] } else { text.contains(name[1..name.len()]) }
+}
+
+/// Its middle has to be in the window, or a click there would go elsewhere.
+fn is_in_sight(w: ui.Scene<Msg>, n: u64) -> bool {
+    if n >= w.slab.shown.presented.len() { return false }
+    let b = w.slab.shown.presented[n]
+    let (x, y) = (b.x + b.w / 2.0, b.y + b.h / 2.0)
+    b.w > 0.0 && b.h > 0.0 && x > 0.0 && x < w.vp().w && y > 0.0 && y < w.vp().h
+}
+
 fn where_is(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, name: str) -> Option<ui.Rect> {
     let path = name.replace("@page", if s.pages.is_empty() { "" } else { "page-${s.page().key}" })
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
@@ -26,7 +41,19 @@ fn where_is(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, name: str) -> Opti
     let leased = r.take_slot(ix)
     if move leased is .Some(lease) {
         let slot = move lease
-        out = slot.session.scene.rect_of(view_id(path))
+        if name.starts_with("=") || name.starts_with("~") {
+            // Texts and descriptions, by the number of their view. Later ones are on top.
+            let found: Option<u64> = .None
+            let many = slot.session.scene.node_count()
+            for n in 0..many { if text_in(slot.session.scene, slot.session.scene.slab.v.decl.text_at[n], slot.session.scene.slab.v.decl.text_len[n], name) && is_in_sight(slot.session.scene, n) { found = .Some(n) } }
+            for m in 0..slot.session.scene.slab.v.decl.marks.len() {
+                let node = slot.session.scene.slab.v.decl.marks[m].node.to_u64()
+                if text_in(slot.session.scene, slot.session.scene.slab.v.decl.marks[m].value_at, slot.session.scene.slab.v.decl.marks[m].value_len, name) && is_in_sight(slot.session.scene, node) && node >= (found ?? 0) { found = .Some(node) }
+            }
+            if found is .Some(n) { out = .Some(slot.session.scene.slab.shown.presented[n]) }
+        } else {
+            out = slot.session.scene.rect_of(view_id(path))
+        }
         r.restore_slot(ix, move slot)
     }
     out
@@ -61,14 +88,19 @@ fn summary(s: State) -> str {
     let page = "${p.kind} depth=${s.pages.len()} items=${p.items.len()}/${p.total} list_y=${p.list_y.to_i64()} loading=${p.loading} error=${p.error} episodes=${p.episodes.len()} pictures=${s.pictures.len()} title=${p.title}${p.item.name} toasts=${s.toasts.len()}"
     let q = s.player
     if !q.is_open() { return page }
-    "playing ${q.item.name} started=${q.started} at=${decimal(q.position)}/${decimal(q.duration)} cached=${decimal(q.cached)} paused=${q.paused} transcoding=${q.transcoding} decoder=${q.decoder} audio=${q.audio ?? -9} subtitle=${q.subtitle ?? -9} tracks=${q.tracks.len()} volume=${decimal(s.prefs.volume)} muted=${s.prefs.muted} speed=${decimal(q.speed)} menu=${q.menu} error=${q.error}"
+    "playing ${q.item.name} started=${q.started} at=${decimal(q.position)}/${decimal(q.duration)} cached=${decimal(q.cached)} paused=${q.paused} transcoding=${q.way.transcoding} decoder=${q.decoder} audio=${q.way.audio ?? -9} subtitle=${q.way.subtitle ?? -9} tracks=${q.tracks.len()} volume=${decimal(s.prefs.volume)} muted=${s.prefs.muted} speed=${decimal(q.speed)} menu=${q.menu} error=${q.error}"
 }
 
 /// Whether what a waiting step waits for has come true.
-fn holds_now(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, o: Outside, words: Vec<str>) -> bool {
+fn holds_now(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, o: Outside, words: Vec<str>) -> bool needs { ui.WindowHost } {
     match words[0] {
         "see" | "click" | "double" | "hover" => where_is(mut r, s, words[1]).is_some()
         "gone" => where_is(mut r, s, words[1]).is_none()
+        "reveal" => {
+            if where_is(mut r, s, words[1]).is_some() { return true }
+            post(mut r, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, sixteenths(-120.0))
+            false
+        }
         "started" => s.player.started
         "stopped" => !s.player.is_open()
         "past" => s.player.started && s.player.position >= number(words[1])
@@ -83,7 +115,6 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
     let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
     defer r.close()
     r.set_idle_wait_ms(1)
-    let wake = Native.wake_fd()
     let want: Vec<Picture> = []
     let at: u64 = 0
     let since = std.perf.now_ns()
@@ -91,19 +122,19 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
     // Lets the window draw between steps.
     let turns: u64 = 0
     let left: u64 = 0
-    while r.next(mut s, { s, mut sh => declare(s, mut sh, wake) }, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+    while r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
         let stays = o.turn(mut s, mut r, want)
         turns += 1
         let now = std.perf.now_ns()
         if s.quit_by.is_some() {
-            // From here on the loop sleeps as long as the app's does, so a timer it lacks would show.
-            r.set_idle_wait_ms(ui.app.DEFAULT_IDLE_WAIT_MS)
-            if stays { continue }
+            if stays { r.set_idle_wait_ms(20); continue }
             std.sys.Stdio.eprintln("[quitting took ${(now - left) / 1000000} ms, ${s.reports.len()} reports lost]")
             return if at >= steps.len() { "" } else { "the app quit before step ${steps[at]}" }
         }
         // Animations move on the display's refresh, which a window without a screen has to be sent.
         post(mut r, ui.engine.EV_TICK, 0, 0, 0)
+        // The app sleeps until something is due; news can't wake a window without a screen.
+        r.set_idle_wait_ms(1)
         // Two turns after the last step, so its effect was drawn, and a breath for the hosts' clocks.
         if turns < 3 || now - since < 30000000 { continue }
         if at >= steps.len() {
@@ -113,7 +144,9 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
         }
         let line: str = steps[at].trim()
         if line.is_empty() || line.starts_with("//") { at += 1; continue }
-        let words = line.split(" ")
+        let words = [w.clone() for w in line.split(" ")]
+        // A text has spaces.
+        if words.len() > 2 && (words[1].starts_with("=") || words[1].starts_with("~")) { words = [words[0].clone(), line[words[0].len() + 1..line.len()].clone()] }
         if words[0] == "wait" && now - since < (number(words[1]) * 1000000.0).to_u64() { continue }
         if !holds_now(mut r, s, o, words) {
             if now - since > 20 * SECOND { return "gave up on: $line\n${summary(s)}" }

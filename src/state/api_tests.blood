@@ -51,7 +51,7 @@ test "years" {
 }
 
 test "the playback request is valid JSON" {
-    let r = Request.playback("u", "i", .None, .Some(2), .Some(-1), 8000000, 50)
+    let r = Request.playback("u", Item { id: "i" }, Choices { audio: .Some(2), subtitle: .Some(-1) }, 8000000, 50.0)
     let .Some(v) = decoded<std.json.Value>(std.bytes.of_str(r.body)) else { assert false; return }
     assert v.get("DeviceProfile")?.get("DirectPlayProfiles")?.at(0)?.get("Type")? == .Str("Video")
     assert r.body.contains("\"SubtitleStreamIndex\":-1") && r.body.contains("\"MaxStreamingBitrate\":8000000") && !r.body.contains("EnableDirectPlay")

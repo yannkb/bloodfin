@@ -1,0 +1,125 @@
+/// Lists: playing on from title to title. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+fn clip(id: str) -> Item { Item { id: id.clone(), name: "Clip $id", kind: "Video", run_time_ticks: .Some(6000000000) } }
+
+/// Four clips, the second of which plays.
+fn four() -> State {
+    let s = signed_in()
+    s.play_list([clip("a"), clip("b"), clip("c"), clip("d")], 1, false, true)
+    opens(mut s)
+    s
+}
+
+/// The current title opens and starts.
+fn opens(mut s: State) {
+    let id = s.player.item.id.clone()
+    let _ = answer(mut s, "/UserItems/$id/UserData", 200, left_json(0))
+    let _ = answer(mut s, "/Items/$id/PlaybackInfo", 200, FILE)
+    start_film(mut s, 600.0)
+}
+
+fn finishes(mut s: State) { s.on_news(.Ended { reason: .Finished, message: "", at: 599.9 }) }
+
+fn order(s: State) -> str { std.text.join([i.id.clone() for i in s.queue.items], "") }
+
+test "a list plays on to its end" {
+    let s = four()
+    assert s.player.item.id == "b" && s.queue.at == 1
+    finishes(mut s)
+    opens(mut s)
+    finishes(mut s)
+    assert s.player.item.id == "d" && s.queue.at == 3
+    opens(mut s)
+    finishes(mut s)
+    assert !s.player.is_open() && !s.queue.is_list()
+}
+
+test "a list goes on although the next episode shouldn't start by itself" {
+    let s = four()
+    s.prefs.autoplay = false
+    finishes(mut s)
+    assert s.player.item.id == "c"
+}
+
+test "repeating" {
+    let s = four()
+    press(mut s, .Repeat(.One))
+    finishes(mut s)
+    assert s.player.item.id == "b" && s.player.position == 0.0
+    opens(mut s)
+    // Going on by hand still goes on.
+    press(mut s, .Next)
+    assert s.player.item.id == "c"
+    opens(mut s)
+    press(mut s, .Repeat(.All))
+    press(mut s, .Next)
+    opens(mut s)
+    finishes(mut s)
+    assert s.player.item.id == "a" && s.queue.at == 0
+    opens(mut s)
+    press(mut s, .Previous)
+    assert s.player.item.id == "d"
+}
+
+test "shuffling keeps the current title and each of the others once" {
+    let s = four()
+    press(mut s, .Shuffle(true))
+    assert s.player.item.id == "b" && s.queue.items[0].id == "b" && s.queue.at == 0 && s.queue.items.len() == 4
+    for id in ["a", "b", "c", "d"] { assert order(s).contains(id) }
+    press(mut s, .Next)
+    let now = s.player.item.id.clone()
+    press(mut s, .Shuffle(false))
+    assert order(s) == "abcd" && s.queue.items[s.queue.at].id == now
+}
+
+test "adding to and taking from a list" {
+    let s = four()
+    s.enqueue([clip("x")], true)
+    s.enqueue([clip("y"), clip("z")], false)
+    assert order(s) == "abxcdyz" && s.player.next.is_some()
+    s.dequeue(0)
+    assert order(s) == "bxcdyz" && s.queue.at == 0
+    // Not the one that plays.
+    s.dequeue(0)
+    assert order(s) == "bxcdyz"
+    s.dequeue(1)
+    press(mut s, .Next)
+    assert s.player.item.id == "c"
+    press(mut s, .Jump(4))
+    assert s.player.item.id == "z" && s.player.next.is_none()
+}
+
+test "a title added behind a single one makes a list" {
+    let s = playing(0)
+    s.enqueue([clip("x")], false)
+    assert order(s) == "mx" && s.player.next.is_some()
+    // With nothing playing it starts.
+    let t = signed_in()
+    t.enqueue([clip("x"), clip("y")], true)
+    assert t.player.item.id == "x" && t.queue.is_list()
+}
+
+test "a title removed from the list is no longer opened early" {
+    let s = four()
+    plays_at(mut s, 580.0)
+    assert answer(mut s, "/UserItems/c/UserData", 200, left_json(0)) && answer(mut s, "/Items/c/PlaybackInfo", 200, FILE)
+    s.outbox = []
+    s.dequeue(2)
+    assert was_told(s, "playlist-clear")
+    plays_at(mut s, 581.0)
+    assert waiting(s, "/Items/d/PlaybackInfo") == 1
+}
+
+test "playing a series plays what is in it" {
+    let s = signed_in()
+    s.home.resume = [Item { id: "s", name: "Show", kind: "Series" }]
+    act(mut s, .Play { id: "s", resume: true })
+    assert sent(s, "/Items?").contains("parentId=s") && sent(s, "/Items?").contains("sortBy=ParentIndexNumber")
+    assert answer(mut s, "/Items?", 200, list_json([episode_json(1, 0), episode_json(2, 0)], 2))
+    assert s.player.item.id == "e1" && s.queue.is_list() && s.player.next.is_some()
+    let empty = signed_in()
+    empty.home.resume = [Item { id: "s", name: "Show", kind: "Series" }]
+    act(mut empty, .Play { id: "s", resume: true })
+    assert answer(mut empty, "/Items?", 200, list_json([], 0)) && !empty.player.is_open() && empty.toasts.len() == 1
+}

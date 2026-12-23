@@ -9,7 +9,6 @@ Package {
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
-        Dep { name: "image", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["jf_*"]
@@ -19,7 +18,7 @@ Package {
             c_flags: ["-O2", "-I/opt/homebrew/include", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-multichar", "-DGL_SILENCE_DEPRECATION"]
             libs: ["mpv"]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
-            frameworks: ["AppKit", "Foundation", "CoreFoundation", "IOKit", "IOSurface", "MediaPlayer", "OpenGL", "Security"]
+            frameworks: ["AppKit", "Foundation", "CoreFoundation", "CoreGraphics", "ImageIO", "IOKit", "IOSurface", "MediaPlayer", "OpenGL", "QuartzCore", "Security"]
         }
     }
 }
