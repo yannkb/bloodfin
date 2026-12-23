@@ -88,7 +88,8 @@ fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, help: str, o: IconLoo
             corners: .Circle, focus_for: id
         })
         v.button_box("hit", help, .Fill, .Fill, st, move msg)
-        v.col("art", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", symbol, o.size, if o.on { ACCENT } else { TEXT }) }
+        // Without a symbol the caller draws something over it.
+        v.col("art", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => if !symbol.is_empty() { icon(mut v, "icon", symbol, o.size, if o.on { ACCENT } else { TEXT }) } }
         v.decorative()
         if v.is_hovered(id) { tooltip(mut v, help, o) }
     }
@@ -141,9 +142,22 @@ fn chip(mut v: ui.View<Msg>, key: str, symbol: str, label: str, on: bool, move m
 
 // ---------------------------------------------------------------- menus
 
-struct Choice { label: str, detail: str, on: bool, msg: Msg }
+/// One line of a menu. Without a label it is a line between two groups.
+pub struct Choice { label: str, detail: str = "", on: bool = false, symbol: str = "", head: bool = false, msg: Msg }
 
 fn choice(label: str, detail: str, on: bool, move msg: Msg) -> Choice { Choice { label: label.clone(), detail: detail.clone(), on, msg: move msg } }
+
+/// One with a symbol before it, for something to do.
+fn pictured(symbol: str, label: str, move msg: Msg) -> Choice { Choice { label: label.clone(), symbol: symbol.clone(), msg: move msg } }
+
+fn rule() -> Choice { Choice { label: "", msg: .NoTitleMenu } }
+
+/// The name of the choices below it.
+fn heading(label: str) -> Choice { Choice { label: label.clone(), head: true, msg: .NoTitleMenu } }
+
+fn Choice.is_rule(c: Choice) -> bool { c.label.is_empty() }
+
+fn Choice.height(c: Choice) -> f32 { if c.is_rule() { 9.0 } else if c.head { 28.0 } else { ROW_H } }
 
 /// The size of the button a menu hangs from, and which way the menu opens.
 @derive(Copy)
@@ -152,34 +166,88 @@ struct Anchor { w: f32, h: f32, up: bool = false, left: bool = false }
 const ROW_H: f32 = 30.0
 
 /// A list of choices beside the button in whose stack it is declared.
-fn menu(mut v: ui.View<Msg>, move choices: Vec<Choice>, w: f32, most_h: f32, a: Anchor) {
-    let h = std.num.min<f32>(choices.len().to_f32() * ROW_H + 10.0, most_h)
+fn menu(mut v: ui.View<Msg>, move choices: Vec<Choice>, w: f32, most_h: f32, a: Anchor) { menu_with(mut v, move choices, w, most_h, a, .None) }
+
+/// `menu` with a field above the choices to narrow them down, which holds `filter`.
+fn menu_with(mut v: ui.View<Msg>, move choices: Vec<Choice>, w: f32, most_h: f32, a: Anchor, filter: Option<str>) {
+    hanging(mut v, w, a) { mut v => menu_panel(mut v, choices, w, most_h, filter) }
+}
+
+/// Something `w` points wide that hangs from a button.
+fn hanging(mut v: ui.View<Msg>, w: f32, a: Anchor, content: |mut ui.View<Msg>| -> ()) {
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     // Aligned to its end, content larger than the anchor grows past the start of it.
     v.row("menu", ui.Box { style: layer, w: .Fixed { pt: a.w }, h: .Fixed { pt: a.h }, justify: if a.left { .End } else { .Start } }) { mut v =>
         v.col("place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: a.h }, justify: if a.up { .End } else { .Start } }) { mut v =>
             if !a.up { v.spacer("under", .Fixed { pt: 1.0 }, .Fixed { pt: a.h + 6.0 }) }
-            let panel = v.style(ui.Style {
-                overlay: true, bg: .Some(ink(PANEL)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 10.0, clip_children: true, fade_enter: true
-                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
-            })
-            v.scroll("list", ui.Box { style: panel, w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(5.0) }) { mut v =>
-                let at: u64 = 0
-                for c in move choices {
-                    let one = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(HOVER)), pressed_bg: .Some(ink(HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
-                    v.row_ix(at, ui.Box { style: one, h: .Fixed { pt: ROW_H }, gap: 8.0, align: .Center }) { mut v =>
-                        v.on_click(move c.msg)
-                        v.describe(ui.SELECTABLE | (if c.on { ui.SELECTED } else { 0 }), c.label)
-                        if c.on { icon(mut v, "mark", "checkmark", 11.0, ACCENT) } else { v.spacer("mark", .Fixed { pt: 13.75 }, .Fixed { pt: 1.0 }) }
-                        fill_line(mut v, "label", c.label, 13.0, ui.FACE_REGULAR, TEXT)
-                        if !c.detail.is_empty() { line(mut v, "detail", c.detail, 11.0, ui.FACE_REGULAR, FAINT) }
-                    }
-                    at += 1
-                }
-            }
+            content(mut v)
             if a.up { v.spacer("over", .Fixed { pt: 1.0 }, .Fixed { pt: a.h + 6.0 }) }
         }
     }
+}
+
+/// What a menu looks like, and whatever else hangs from a button.
+fn menu_style() -> ui.Style {
+    ui.Style {
+        overlay: true, bg: .Some(ink(PANEL)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 10.0, clip_children: true, fade_enter: true
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
+    }
+}
+
+/// How high the panel of a menu is.
+fn menu_height(choices: Vec<Choice>, most_h: f32, filter: bool) -> f32 {
+    let h: f32 = 10.0 + (if filter { FIELD_H + 5.0 } else { 0.0 })
+    for c in choices { h += c.height() }
+    std.num.min<f32>(h, most_h)
+}
+
+fn menu_panel(mut v: ui.View<Msg>, choices: Vec<Choice>, w: f32, most_h: f32, filter: Option<str>) {
+    // Enter takes the first one that is left.
+    let first = Msg.Filter("")
+    for c in choices { if !c.is_rule() && !c.head { first = c.msg.clone(); break } }
+    let h = menu_height(choices, most_h, filter.is_some())
+    // Room for the tick only where something can be ticked.
+    let ticks = false
+    for c in choices { if c.on || (!c.is_rule() && !c.head && c.symbol.is_empty()) { ticks = true } }
+    let panel = v.style(menu_style())
+    v.scroll("list", ui.Box { style: panel, w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(5.0) }) { mut v =>
+        if filter is .Some(text) {
+            v.row("filter-row", ui.Box { h: .Fixed { pt: FIELD_H + 5.0 } }) { mut v => entry(mut v, "filter", "Find", text, "Find", false, w - 12.0, { move t => .Filter(move t) }, first.clone()) }
+        }
+        let at: u64 = 0
+        for c in choices {
+            if c.is_rule() {
+                v.col_ix(at, ui.Box { h: .Fixed { pt: 9.0 }, justify: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => let st = v.style(ui.Style { bg: .Some(veil(0xffffff, 0.2)) }); v.rect("rule", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } }) }
+            } else if c.head {
+                v.row_ix(at, ui.Box { h: .Fixed { pt: 28.0 }, align: .End, pad: ui.Insets { left: 9.0, bottom: 4.0 } }) { mut v => line(mut v, "label", c.label, 11.0, ui.FACE_SEMIBOLD, FAINT) }
+            } else {
+                let one = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(HOVER)), pressed_bg: .Some(ink(HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+                v.row_ix(at, ui.Box { style: one, h: .Fixed { pt: ROW_H }, gap: 8.0, align: .Center }) { mut v =>
+                    v.on_click(c.msg.clone())
+                    v.describe(ui.SELECTABLE | (if c.on { ui.SELECTED } else { 0 }), c.label)
+                    if ticks { if c.on { icon(mut v, "mark", "checkmark", 11.0, ACCENT) } else { v.spacer("mark", .Fixed { pt: 13.75 }, .Fixed { pt: 1.0 }) } }
+                    if !c.symbol.is_empty() { v.col("symbol", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", c.symbol, 13.0, MUTED) } }
+                    fill_line(mut v, "label", c.label, 13.0, ui.FACE_REGULAR, TEXT)
+                    if !c.detail.is_empty() { line(mut v, "detail", c.detail, 11.0, ui.FACE_REGULAR, FAINT) }
+                }
+            }
+            at += 1
+        }
+    }
+}
+
+const TITLE_MENU_W: f32 = 268.0
+
+/// The menu of a title where it was asked for, moved so that all of it is in the window.
+fn title_menu(mut v: ui.View<Msg>, s: State) {
+    let .Some(m) = s.title_menu else { return }
+    menu_backdrop(mut v, .NoTitleMenu)
+    let all = s.title_choices(m)
+    let h = menu_height(all, s.h - 24.0, false)
+    let x = std.num.clamp<f32>(if m.x + TITLE_MENU_W > s.w - 12.0 { m.x - TITLE_MENU_W } else { m.x }, 12.0, std.num.max<f32>(s.w - TITLE_MENU_W - 12.0, 12.0))
+    let y = std.num.clamp<f32>(m.y, 12.0, std.num.max<f32>(s.h - h - 12.0, 12.0))
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("title-menu", ui.Box { style: layer, w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v => menu_panel(mut v, all, TITLE_MENU_W, s.h - 24.0, .None) }
 }
 
 /// Catches clicks outside an open menu.
@@ -195,16 +263,23 @@ fn menu_backdrop(mut v: ui.View<Msg>, move close: Msg) {
 
 // ---------------------------------------------------------------- pictures
 
+/// What a frame leaves behind: the pictures it has a place for, and the title under the pointer, by its id.
+pub struct Wants { pictures: Vec<Picture> = [], pointed: str = "" }
+
 /// A picture from the server in a frame of its shape, or `symbol` until it is there.
-fn picture_box(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, key: str, p: Option<Picture>, size: ui.Size, radius: f32, symbol: str) {
+fn picture_box(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, p: Option<Picture>, size: ui.Size, radius: f32, symbol: str) {
     let frame = v.style(ui.Style { bg: .Some(ink(PANEL)), radius, clip_children: true })
     v.stack(key, ui.Box { style: frame, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
         let shown = false
         if p is .Some(pic) {
-            want.push(pic.clone())
+            want.pictures.push(pic.clone())
             if s.pictures.lookup(pic.path) is .Some(t) {
                 let fade = v.style(ui.Style { fade_enter: true })
-                v.image_styled("image", size, t.id, fade)
+                if pic.whole {
+                    // Kept off the edges, as such signs are drawn to be seen.
+                    let (w, h) = fitted(t, size.w * 0.72, size.h * 0.66)
+                    v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.image_styled("image", ui.Size { w, h }, t.id, fade) }
+                } else { v.image_styled("image", size, t.id, fade) }
                 shown = true
             }
         }
@@ -223,10 +298,18 @@ pub fn fitted(t: Texture, w: f32, h: f32) -> (f32, f32) {
 
 fn Item.symbol(i: Item) -> str {
     match i.kind {
-        "Series" | "Episode" | "Season" => "tv"
+        "Series" | "Episode" | "Season" | "TvChannel" | "Program" => "tv"
         "Person" => "person.fill"
         "BoxSet" => "square.stack.fill"
-        "CollectionFolder" | "UserView" | "Folder" => "folder.fill"
+        "Folder" | "ManualPlaylistsFolder" => "folder.fill"
+        "Audio" | "MusicAlbum" => "music.note"
+        "MusicArtist" => "music.mic"
+        "Playlist" => "music.note.list"
+        "Book" | "AudioBook" => "book.closed.fill"
+        "Photo" | "PhotoAlbum" => "photo.fill"
+        "Genre" | "MusicGenre" => "tag.fill"
+        "Studio" => "building.2.fill"
+        "CollectionFolder" | "UserView" => match i.collection_type ?? "" { "music" => "music.note", "books" => "books.vertical.fill", "livetv" => "tv", "homevideos" | "photos" => "photo.fill", "playlists" => "music.note.list", "movies" => "film", "tvshows" => "tv", _ => "folder.fill" }
         _ => "film"
     }
 }
@@ -234,38 +317,80 @@ fn Item.symbol(i: Item) -> str {
 // ---------------------------------------------------------------- cards
 
 @derive(Copy, Eq, Show)
-pub enum Shape { Poster, Still, Person }
+pub enum Shape { Poster, Still, Person, Square }
 
-fn Shape.height(shape: Shape, w: f32) -> f32 { if shape == .Still { (w * 9.0 / 16.0).round() } else { (w * 1.5).round() } }
+fn Shape.height(shape: Shape, w: f32) -> f32 { match shape { .Still => (w * 9.0 / 16.0).round(), .Square => w, _ => (w * 1.5).round() } }
+
+/// The shape most pictures of its kind have.
+pub fn Item.shape(i: Item) -> Shape {
+    match i.kind {
+        "MusicAlbum" | "MusicArtist" | "Audio" | "Playlist" | "AudioBook" | "PhotoAlbum" | "Photo" => .Square
+        "Episode" | "Video" | "MusicVideo" | "Trailer" | "TvChannel" | "Program" | "Recording" | "Genre" | "Studio" | "Folder" => .Still
+        _ => .Poster
+    }
+}
+
+/// The picture of a title in such a shape.
+pub fn Item.art(i: Item, shape: Shape) -> Option<Picture> {
+    if i.is_channel() { return i.sign() }
+    match shape { .Still => { let p = i.still(); if p.is_none() && i.is_program() { i.sign() } else { p } }, .Square => i.cover(360), _ => i.poster() }
+}
+
+/// What a card says under its picture.
+fn State.card_words(s: State, i: Item) -> (str, str) {
+    if i.is_program() { return (i.name.clone(), together([s.air_text(i), (i.channel_name ?? "").clone()])) }
+    (i.card_title(), i.card_detail())
+}
 
 /// Under a card's picture: two lines of text and the space to the next row.
 const CAPTION_H: f32 = 46.0
 
 /// A picture with what it is underneath. Playable ones offer to play when pointed at.
-fn card(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, i: Item, shape: Shape, w: f32) {
+fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w: f32) {
     let h = shape.height(w)
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 10.0 })
     v.col("card", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h + CAPTION_H }, gap: 7.0 }) { mut v =>
         let id = v.scope_id()
         v.on_click(.Open(i.id.clone()))
-        let (title, detail) = match shape {
-            .Person => (i.name.clone(), (i.overview ?? "").clone())
-            _ => (i.card_title(), i.card_detail())
-        }
+        let (title, detail) = s.card_words(i)
         v.describe(0, "$title, $detail")
         let over = v.hover_within(id)
+        if over { want.pointed = i.id.clone() }
         v.stack("top", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
-            let p = match shape { .Still => i.still(), _ => i.poster() }
-            picture_box(mut v, s, mut want, "picture", p, ui.Size { w, h }, 10.0, i.symbol())
+            let art = if s.prefs.show_pictures && shape == .Still && i.is("Episode") && s.page().kind == .Home { i.of_show() } else { i.art(shape) }
+            picture_box(mut v, s, mut want, "picture", art, ui.Size { w, h }, 10.0, i.symbol())
             marks(mut v, i, w, h)
-            let edge = v.style(ui.Style { border_w: if over { 2.0 } else { 1.0 }, border: .Some(if over { veil(0xffffff, 0.85) } else { veil(0xffffff, 0.06) }), radius: 10.0 })
+            let picked = s.has_pick(i.id)
+            let edge = v.style(ui.Style { border_w: if picked { 3.0 } else if over { 2.0 } else { 1.0 }, border: .Some(if picked { ink(ACCENT) } else if over { veil(0xffffff, 0.85) } else { veil(0xffffff, 0.06) }), radius: 10.0 })
             v.rect("edge", ui.Box { style: edge, w: .Fill, h: .Fill })
             v.decorative()
-            if over && i.is_playable() { play_overlay(mut v, i) }
+            if s.is_picking() {
+                if i.can_pick() { v.row("pick-corner", ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.all(7.0) }) { mut v => pick_mark(mut v, s.has_pick(i.id), 24.0) } }
+            } else {
+                if over && i.plays_from_card() { play_overlay(mut v, i) }
+                if over && i.has_menu() { menu_corner(mut v, i, w, h) }
+            }
         }
         v.col("words", ui.Box { gap: 0.0 }) { mut v =>
             fill_line(mut v, "title", title, 13.0, ui.FACE_MEDIUM, TEXT)
             if !detail.is_empty() { fill_line(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, MUTED) }
+        }
+    }
+}
+
+/// Whether pointing at its card offers to play it.
+fn Item.plays_from_card(i: Item) -> bool { i.is_playable() || i.is("MusicAlbum") || i.is("Playlist") || i.is("MusicArtist") || i.is("BoxSet") }
+
+fn Item.has_menu(i: Item) -> bool { match i.kind { "Genre" | "Studio" | "Folder" | "UserView" | "CollectionFolder" | "ManualPlaylistsFolder" => false, _ => true } }
+
+/// The button for a title's menu, in the lower corner of its picture.
+fn menu_corner(mut v: ui.View<Msg>, i: Item, w: f32, h: f32) {
+    v.row("menu-corner", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .End, justify: .End, pad: ui.Insets.all(7.0) }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(veil(0x000000, 0.62)), hover_bg: .Some(ink(ACCENT)), pressed_bg: .Some(ink(ACCENT_HOVER)), corners: .Circle, fade_enter: true })
+        v.col("disc", ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })
+            v.describe(0, "More about ${i.name}")
+            icon(mut v, "icon", "ellipsis", 13.0, 0xffffff)
         }
     }
 }
@@ -283,6 +408,8 @@ fn play_overlay(mut v: ui.View<Msg>, i: Item) {
 
 /// What the user has seen of it: a tick, how many episodes are left, or how far it got.
 fn marks(mut v: ui.View<Msg>, i: Item, w: f32, h: f32) {
+    // To the server an empty one is watched.
+    if i.is("Playlist") { return }
     let left = i.user_data.unplayed_item_count ?? 0
     if i.user_data.played || left > 0 {
         v.row("corner", ui.Box { w: .Fixed { pt: w }, h: .Hug, justify: .End, pad: ui.Insets.all(7.0) }) { mut v =>
@@ -310,7 +437,7 @@ fn progress_line(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
 
 // ---------------------------------------------------------------- shelves
 
-fn Shape.shelf_w(shape: Shape) -> f32 { match shape { .Poster => 150.0, .Still => 268.0, .Person => 116.0 } }
+fn Shape.shelf_w(shape: Shape) -> f32 { match shape { .Poster => 150.0, .Still => 268.0, .Person => 116.0, .Square => 158.0 } }
 
 /// Content wider than the window, `n` pieces of `w` points, shifted by how far the user scrolled it.
 /// `body` draws piece `i`; those out of sight are left out.
@@ -347,13 +474,24 @@ fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, body: 
 fn strip_most(s: State, n: u64, w: f32) -> f32 { std.num.max<f32>(2.0 * PAD + n.to_f32() * (w + GAP) - GAP - s.w, 0.0) }
 
 /// A titled strip of cards, with buttons to page through it when it is wider than the window.
-fn shelf(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, key: str, title: str, items: Vec<Item>, shape: Shape) {
+/// A click on the title sends the first of `open`.
+fn shelf(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, title: str, items: Vec<Item>, shape: Shape, open: Vec<Msg>) {
     if items.is_empty() { return }
     let w = shape.shelf_w()
     v.col("shelf-$key", ui.Box { w: .Fixed { pt: s.w }, gap: 10.0 }) { mut v =>
         let most = strip_most(s, items.len(), w)
-        v.row("head", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-            fill_line(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, TEXT)
+        // A heading to click lines up by its text, not by its edge.
+        v.row("head", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: if open.is_empty() { PAD } else { PAD - 8.0 }, right: PAD } }) { mut v =>
+            if open.is_empty() { fill_line(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, TEXT) } else {
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(veil(0xffffff, 0.1)), radius: 7.0, pad: ui.Insets.xy(8.0, 0.0) })
+                v.row("all", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center }) { mut v =>
+                    v.on_click(open[0].clone())
+                    v.describe(0, title)
+                    line(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, TEXT)
+                    icon(mut v, "more", "chevron.right", 12.0, MUTED)
+                }
+                gap_x(mut v, "gap")
+            }
             if most > 0.0 {
                 let page = std.num.max<f32>(((s.w - 2.0 * PAD) / (w + GAP)).floor(), 1.0) * (w + GAP)
                 let o = IconLook { side: 28.0, size: 12.0, left: true }
@@ -371,11 +509,12 @@ fn shelf(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, key: str, title:
 @derive(Copy, Eq, Show)
 pub struct Cells { cols: u64, w: f32, row_h: f32 }
 
-pub fn posters_across(w: f32) -> Cells {
+pub fn cells_across(w: f32, shape: Shape) -> Cells {
     let room = std.num.max<f32>(w - 2.0 * PAD, 160.0)
-    let cols = std.num.max<u64>(((room + GAP) / (158.0 + GAP)).to_u64(), 1)
+    let least: f32 = match shape { .Still => 250.0, .Square => 166.0, _ => 158.0 }
+    let cols = std.num.max<u64>(((room + GAP) / (least + GAP)).to_u64(), 1)
     let card = ((room - GAP * (cols - 1).to_f32()) / cols.to_f32()).floor()
-    Cells { cols, w: card, row_h: Shape.Poster.height(card) + CAPTION_H + 14.0 }
+    Cells { cols, w: card, row_h: shape.height(card) + CAPTION_H + 14.0 }
 }
 
 pub fn Cells.rows(c: Cells, n: u64) -> u64 { (n + c.cols - 1) / c.cols }

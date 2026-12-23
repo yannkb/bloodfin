@@ -107,7 +107,7 @@ struct Track {
 pub struct Device { name: str = "", description: str = "" }
 
 /// `left` and `watched` are what the server will say about `item` if nothing follows this report.
-struct QueuedReport { item: str, left: f64, watched: bool, kind: ReportKind, request: Request }
+struct QueuedReport { item: str, left: f64, watched: bool, kind: ReportKind, request: Request, queue: Option<Vec<Entry>> = .None }
 
 /// Where this app left an item, in seconds, and what the server last said or accepted about it. While the
 /// server still says that, nobody has watched it elsewhere, and a later place that got lost on the way counts.
@@ -135,6 +135,8 @@ pub struct Load {
     gain: f64
     /// Plays once the current file has ended, instead of now.
     follow: bool = false
+    /// Stops at the first picture, until the others of a group are as far.
+    paused: bool = false
 }
 
 pub struct Player {
@@ -157,8 +159,11 @@ pub struct Player {
     second_waits: bool = false
     /// The subtitle to go back to after they were turned off.
     last_subtitle: i64 = -1
-    /// The user changed a track, which the next title of the series follows.
+    /// The user changed a track, which the next titles of the series follow.
     chose: bool = false
+    /// Until its own tracks are known: another title of the series, whose tracks this one is to have the like of.
+    was: Way = Way {}
+    follows: bool = false
     tracks: Vec<Track> = []
     segments: Vec<Segment> = []
     /// Parts that were skipped by themselves, by where they start: whoever goes back into one wants to see it.
@@ -177,6 +182,10 @@ pub struct Player {
     over: bool = false
     position: f64 = 0.0
     duration: f64 = 0.0
+    /// What mpv last said of the length, whichever file it was about.
+    told: f64 = 0.0
+    /// Until then the clock may still speak of the place before a seek.
+    held: u64 = 0
     /// Played without waiting up to here.
     cached: f64 = 0.0
     paused: bool = false
@@ -186,6 +195,8 @@ pub struct Player {
     subtitle_delay: f64 = 0.0
     decoder: str = ""
     error: str = ""
+    /// The disk is nearly full, so it reads ahead in memory.
+    near: bool = false
     /// The picture is in a layer behind the window's content, and not part of it.
     layered: bool = false
 
@@ -196,6 +207,8 @@ pub struct Player {
     menu: Menu = .None
     /// The offer of the next episode was turned down.
     declined: bool = false
+    /// It is over, and the next one waits for a sign that someone is still there.
+    asks: bool = false
     /// Where the stream last broke off and was picked up again by itself.
     broke_at: f64 = -1.0
     busy_since: Option<u64> = .None
@@ -213,11 +226,11 @@ pub fn Player.fills(p: Player) -> bool { p.is_open() && !p.item.is_music() }
 
 pub fn Player.is_live(p: Player) -> bool { p.item.is("TvChannel") }
 
-pub fn Player.is_busy(p: Player) -> bool { p.error.is_empty() && (!p.started || p.stalled || p.seeking) }
+pub fn Player.is_busy(p: Player) -> bool { p.error.is_empty() && !p.asks && (!p.started || p.stalled || p.seeking) }
 
 /// Whether waiting has gone on long enough to say so.
 pub fn Player.shows_spinner(p: Player, now: u64) -> bool {
-    if !p.error.is_empty() { return false }
+    if !p.error.is_empty() || p.asks { return false }
     if !p.started { return true }
     if p.busy_since is .Some(t) { now >= t + PATIENCE } else { false }
 }
@@ -265,6 +278,7 @@ pub fn Prefs.skips(p: Prefs, kind: str) -> Skip {
 pub fn State.skip_label(s: State) -> str {
     let p = s.player
     if !p.started || s.offers_next() { return "" }
+    if s.queue.is_before() { return "Skip Trailer" }
     let .Some(x) = p.segment() else { return "" }
     if s.prefs.skips(x.kind) == .Nothing { return "" }
     match x.kind {
@@ -280,7 +294,8 @@ pub fn State.skip_label(s: State) -> str {
 /// Whether to show the next episode over the end of this one.
 pub fn State.offers_next(s: State) -> bool {
     let p = s.player
-    if p.next.is_none() || p.declined || !p.started || p.item.is_music() || s.queue.repeat == .One { return false }
+    if p.next.is_none() || p.declined || !p.started || p.item.is_music() || s.queue.repeat == .One || s.in_party() || s.queue.is_before() { return false }
+    if !s.prefs.offer_next { return false }
     for x in p.segments { if x.kind == "Outro" && s.prefs.outro != .Nothing { return p.position >= x.starts() } }
     // A short clip is no reason to interrupt itself.
     p.duration >= 300.0 && p.position >= p.duration - OFFER_NEXT
@@ -295,6 +310,15 @@ fn State.play(mut s: State, id: str, resume: bool) {
         if item.is_list() { s.play_all(item, false) }
         return
     }
+    let how = s.chosen(id)
+    if s.in_party() { let from = if resume { s.last_known(item) } else { 0.0 }; s.play_for_all([move item], 0, from, how); return }
+    if !s.remote.is_on() && s.wants_trailers(item, if resume { s.last_known(item) } else { 0.0 }) { s.ask_trailers([move item], [], how); return }
+    s.queue = Queue { repeat: s.queue.repeat }
+    s.begin(move item, move how, if resume { .None } else { .Some(0.0) })
+}
+
+/// The version and the tracks chosen for a title on its page.
+fn State.chosen(s: State, id: str) -> Choices {
     let how = Choices {}
     if !s.pages.is_empty() && s.page().kind == .Detail && s.page().item.id == id {
         let p = s.page()
@@ -302,13 +326,13 @@ fn State.play(mut s: State, id: str, resume: bool) {
         how.audio = p.audio
         how.subtitle = p.subtitle
     }
-    s.queue = Queue { repeat: s.queue.repeat }
-    s.begin(move item, move how, if resume { .None } else { .Some(0.0) })
+    how
 }
 
 /// Asks the server how to play `item` from `at` seconds, or from where it was left. The player shows at once
 /// and waits.
 fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>) {
+    if s.remote.is_on() { let from = at ?? s.last_known(item); s.play_there([move item], 0, from, "PlayNow", how); return }
     s.end_report()
     s.let_go()
     let same = s.player.is_open() && s.player.item.id == item.id
@@ -326,6 +350,7 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
     s.player.way.subtitle = how.subtitle
     s.player.layered = old.layered
     if old.is_open() {
+        s.player.told = old.told
         s.player.speed = old.speed
         s.player.stats = old.stats
     }
@@ -340,10 +365,16 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
         s.player.declined = old.declined
         s.player.broke_at = old.broke_at
         s.player.subtitle_delay = old.subtitle_delay
+        s.player.near = old.near
         s.player.second = old.second
         s.player.chose = old.chose
+        s.player.was = old.was.clone()
+        s.player.follows = old.follows && !old.ready
         s.player.menu = old.menu
     } else {
+        s.player.chose = old.chose && item.series_id.is_some() && item.series_id == old.item.series_id
+        s.player.follows = s.player.chose
+        if s.player.follows { s.player.was = if old.ready { old.way.clone() } else { old.was.clone() } }
         s.about(item)
     }
     if early is .Some(a) {
@@ -357,7 +388,10 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
         if a.queued {
             s.set("sub-delay", "0")
             // It follows by itself once the file before has ended.
-            if !old.over { s.outbox.push(.Command(["playlist-next", "force"])) }
+            if !old.over {
+                s.set("pause", "no")
+                s.outbox.push(.Command(["playlist-next", "weak"]))
+            }
         }
         return
     }
@@ -372,7 +406,7 @@ fn Item.keeps_place(i: Item) -> bool { !i.is("Audio") && !i.is("TvChannel") }
 /// Asks for what else is worth knowing about a title that starts to play.
 fn State.about(mut s: State, item: Item) {
     if item.is("TvChannel") { return }
-    if s.queue.is_list() { s.neighbours() } else if item.series_id is .Some(series) { s.send(.Around(item.id.clone()), Request.around(s.uid(), series, item.id)) }
+    if s.queue.is_list() { s.neighbours() } else if !s.in_party() && item.series_id is .Some(series) { s.send(.Around(item.id.clone()), Request.around(s.uid(), series, item.id)) }
     if item.is_music() {
         if item.has_lyrics == .Some(true) { s.send(.Lyrics(item.id.clone()), Request.lyrics(item.id)) }
         return
@@ -429,8 +463,16 @@ fn State.on_playback(mut s: State, key: u64, body: [u8]) {
     if s.player.key != key { return }
     match read_way(body, s.base(), s.player.item, s.player.how) {
         .Err(why) => s.fail_playback(key, why)
-        .Ok(way) => {
-            s.player.way = way.clone()
+        .Ok(found) => {
+            let way = found.clone()
+            let again = s.player.follows && way.follow(s.player.was)
+            s.player.follows = false
+            if again {
+                s.player.how = way.choices()
+                s.send(.Playback(key), Request.playback(s.uid(), s.player.item, s.player.how, s.prefs.bitrate, s.player.position))
+                return
+            }
+            s.player.way = move way
             s.player.ready = true
             s.player.place_by = s.now + PLACE_WAIT
             s.open_stream()
@@ -442,7 +484,10 @@ fn State.on_playback(mut s: State, key: u64, body: [u8]) {
 fn State.open_stream(mut s: State) {
     if !s.player.ready || s.player.place != .Known { return }
     s.player.opened = true
-    s.outbox.push(.Load(s.load(s.player.item, s.player.way, s.player.position)))
+    let waits = s.in_party() && s.party.awaits
+    // mpv only tells of a change.
+    if waits { s.player.paused = true }
+    s.outbox.push(.Load(Load { paused: waits, ..s.load(s.player.item, s.player.way, s.player.position) }))
 }
 
 /// What mpv has to be told to play `item` this way.
@@ -482,6 +527,7 @@ fn State.on_playing(mut s: State, id: str, body: [u8]) {
 }
 
 fn State.fail_playback(mut s: State, key: u64, why: str) {
+    if s.player.ahead is .Some(a) && a.key == key { s.player.ahead = .Some(Ahead { key: 0, ..a.clone() }) }
     if s.player.key != key { return }
     s.end_report()
     s.player.error = why.clone()
@@ -489,6 +535,8 @@ fn State.fail_playback(mut s: State, key: u64, why: str) {
     s.player.started = false
     s.player.ahead = .None
     s.outbox.push(.Command(["stop"]))
+    // Nobody should wait for what won't come.
+    if s.in_party() { s.party.follows = false; s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":true}") }
 }
 
 // ---------------------------------------------------------------- mpv's news
@@ -505,14 +553,18 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
         // that hasn't loaded can't be at its end.
         .Loaded => if s.player.opened {
             s.player.loaded = true
+            s.player.duration = s.player.told
             s.show_subtitle(s.player.way.subtitle ?? -1, "sid")
             s.show_second()
         }
         .Restarted => {
-            if !s.player.loaded || s.player.started { return }
-            s.player.started = true
-            s.player.controls_until = s.now + CONTROLS_FOR
-            s.report(.Start)
+            if !s.player.loaded { return }
+            if !s.player.started {
+                s.player.started = true
+                s.player.controls_until = s.now + CONTROLS_FOR
+                s.report(.Start)
+            }
+            s.party_ready()
         }
         .Ended { reason, message, at } => match reason {
             .Finished => if s.player.loaded {
@@ -526,7 +578,10 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
         }
         .Number { name, value } => match name {
             // Until the new file is open this still speaks of the one before.
-            "duration" => if s.player.loaded { s.player.duration = value }
+            "duration" => {
+                s.player.told = value
+                if s.player.loaded { s.player.duration = value }
+            }
             "volume" => s.prefs.volume = value
             "speed" => s.player.speed = value
             "sub-delay" => s.player.subtitle_delay = value
@@ -555,7 +610,10 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             "hwdec-current" => s.player.decoder = move value
             _ => s.player.facts.insert(name, value)
         }
-        .Unset(name) => { let _ = s.player.facts.remove(name) }
+        .Unset(name) => {
+            if name == "duration" { s.player.told = 0.0 }
+            let _ = s.player.facts.remove(name)
+        }
     }
 }
 
@@ -565,7 +623,7 @@ fn known(x: f64) -> bool { x == x }
 pub fn State.on_clock(mut s: State, at: f64, cached: f64) {
     // Until the new file is open this still speaks of the one before.
     if !s.player.loaded || s.player.over { return }
-    if known(at) { s.player.position = std.num.max<f64>(at, 0.0) }
+    if known(at) && s.now >= s.player.held { s.player.position = std.num.max<f64>(at, 0.0) }
     s.player.cached = if known(cached) { cached } else { 0.0 }
     s.skip_by_itself()
     s.prepare_next()
@@ -573,7 +631,8 @@ pub fn State.on_clock(mut s: State, at: f64, cached: f64) {
 
 /// Goes past a marked part the user never wants to see, once.
 fn State.skip_by_itself(mut s: State) {
-    if !s.player.started || s.player.seeking || s.player.paused || s.player.scrub.is_some() { return }
+    // In a group the others may want to see it.
+    if !s.player.started || s.player.seeking || s.player.paused || s.player.scrub.is_some() || s.in_party() { return }
     let .Some(x) = s.player.segment() else { return }
     if s.prefs.skips(x.kind) != .Skip { return }
     for at in s.player.skipped { if at == x.start_ticks { return } }
@@ -585,7 +644,10 @@ fn State.skip_by_itself(mut s: State) {
 /// To the end of a marked part. After one that lasts to the end of the file comes the next title.
 fn State.skip_segment(mut s: State, x: Segment) {
     if x.ends() < s.player.total() - LAST_SECONDS { s.seek(x.ends()); return }
-    if s.goes_on() { s.go_to(true) } else { s.seek(x.ends()) }
+    if !s.goes_on() || s.queue.repeat == .One { s.seek(x.ends()); return }
+    // Whoever skips the credits has seen it all, however early they start.
+    if !s.in_party() { s.player.position = s.player.total() }
+    s.go_to(true)
 }
 
 fn State.on_finished(mut s: State) {
@@ -606,12 +668,17 @@ fn State.on_finished(mut s: State) {
     }
     // The end of the file is what makes the server mark it as watched.
     s.player.position = total
+    if s.in_party() { s.end_for_all(); return }
     if s.queue.repeat == .One {
-        let (item, how) = (s.player.item.clone(), s.player.how.clone())
-        s.player.next = .None
+        let way = s.player.way
+        let (item, how) = (s.player.item.clone(), way.choices())
         s.begin(move item, move how, .Some(0.0))
         s.neighbours()
-    } else if s.goes_on() { s.go_to(true) } else { s.stop() }
+    } else if s.goes_on() {
+        if s.asks_first() { s.end_report(); s.player.asks = true; return }
+        s.unattended += 1
+        s.go_to(true)
+    } else { s.stop() }
 }
 
 // ---------------------------------------------------------------- telling the server
@@ -623,12 +690,20 @@ fn State.report(mut s: State, kind: ReportKind) {
         play_method: if p.way.transcoding { "Transcode" } else { "DirectPlay" }, position_ticks: (p.position * TICKS).to_i64()
         is_paused: p.paused, is_muted: s.prefs.muted, volume_level: s.prefs.volume.to_i64(), audio_stream_index: p.way.audio, subtitle_stream_index: p.way.subtitle
         can_seek: !p.is_live(), live_stream_id: p.way.source.live_stream_id.clone(), playlist_item_id: p.item.playlist_item_id.clone()
-        repeat_mode: match s.queue.repeat { .Off => "RepeatNone", .All => "RepeatAll", .One => "RepeatOne" }, playback_order: if s.queue.plain.is_empty() { "Default" } else { "Shuffle" }
+        repeat_mode: s.queue.repeat.mode(), playback_order: if s.queue.plain.is_empty() { "Default" } else { "Shuffle" }
+    }
+    // Whoever controls this app from another device sees its queue. Version 12 of the server takes it only at a stop.
+    if s.queue.is_list() && (kind == .Stop || !s.queue.told) {
+        r.now_playing_queue = .Some([Entry { id: i.id.clone(), playlist_item_id: i.playlist_item_id.clone() } for i in s.queue.items])
+        s.queue.told = true
     }
     // Only the newest position is worth sending, but the first report is on its way already.
     let n = s.reports.len()
-    if kind == .Progress && n > 1 && s.reports[n - 1].kind == .Progress { s.reports.truncate(n - 1) }
-    s.reports.push(QueuedReport { item: p.item.id.clone(), left: p.left_at(), watched: p.is_watched(), kind, request: Request.report(kind, r) })
+    if kind == .Progress && n > 1 && s.reports[n - 1].kind == .Progress {
+        if r.now_playing_queue.is_none() { r.now_playing_queue = s.reports[n - 1].queue.clone() }
+        s.reports.truncate(n - 1)
+    }
+    s.reports.push(QueuedReport { item: p.item.id.clone(), left: p.left_at(), watched: p.is_watched(), kind, request: Request.report(kind, r), queue: r.now_playing_queue.clone() })
     let server = if s.marks.lookup(p.item.id) is .Some(m) { m.server } else { p.item.user_data }
     s.marks.insert(p.item.id.clone(), Mark { left: p.left_at(), server })
     if n == 0 { s.send_report() }
@@ -683,6 +758,12 @@ fn State.let_go(mut s: State) {
 
 /// Ends the playback and goes back to the page behind it.
 pub fn State.stop(mut s: State) {
+    if s.in_party() { s.halt_party(); return }
+    s.end_playback()
+    if !s.has_deck() { s.close_playing() }
+}
+
+fn State.end_playback(mut s: State) {
     if !s.player.is_open() { return }
     s.end_report()
     s.let_go()
@@ -699,6 +780,11 @@ fn State.restart(mut s: State) {
     let how = Choices { version: if s.player.ready { way.source.id.clone() } else { s.player.how.version.clone() }, audio: way.audio, subtitle: way.subtitle }
     let at: Option<f64> = if s.player.place == .Known { .Some(s.player.position) } else { .None }
     s.player.ahead = .None
+    // The others wait until it is back.
+    if s.in_party() {
+        if s.player.started { s.tell_party("Buffering", false) }
+        s.party.awaits = true
+    }
     s.begin(move item, move how, at)
 }
 
@@ -709,7 +795,12 @@ fn State.set(mut s: State, name: str, value: str) { s.outbox.push(.Set { name: n
 fn State.seek(mut s: State, to: f64) {
     if !s.player.loaded || s.player.is_live() { return }
     let at = std.num.clamp<f64>(to, 0.0, std.num.max<f64>(s.player.total() - 1.0, 0.0))
+    if s.in_party() { s.ask_party("Seek", "{\"PositionTicks\":${(at * TICKS).to_i64()}}") } else { s.seek_here(at) }
+}
+
+fn State.seek_here(mut s: State, at: f64) {
     s.player.position = at
+    s.player.held = s.now + 3 * SECOND / 10
     s.outbox.push(.Command(["seek", "${decimal(at)}", "absolute"]))
 }
 
@@ -807,7 +898,11 @@ fn State.pick_audio(mut s: State, index: i64) {
     if s.player.started { s.report(.Progress) }
 }
 
+/// Tells the server soon, but only once for several changes: whoever controls this app sees them there.
+fn State.report_soon(mut s: State) { if s.player.started { s.player.report_at = std.num.min<u64>(s.player.report_at, s.now + SECOND / 3) } }
+
 fn State.set_volume(mut s: State, to: f64) {
+    s.report_soon()
     s.prefs.volume = std.num.clamp<f64>(to, 0.0, 100.0)
     s.set("volume", decimal(s.prefs.volume))
     if s.prefs.muted {
@@ -862,20 +957,30 @@ pub fn Prefs.options(p: Prefs) -> Vec<(str, str)> {
     ]
 }
 
+/// Goes on or pauses, for everyone when in a group.
+fn State.let_play(mut s: State, on: bool) {
+    if s.in_party() { s.ask_party(if on { "Unpause" } else { "Pause" }, "") }
+    // It pauses at once, but goes on only together with the others.
+    if !on || !s.in_party() { s.set("pause", yes(!on)) }
+}
+
 pub fn State.control(mut s: State, c: Control) {
+    if !(c is .Point(_)) { s.unattended = 0 }
+    if s.remote.is_on() { s.steer(c); return }
     if !s.player.is_open() { return }
+    if s.player.asks && (c is .Toggle | .Play | .Skip) { s.go_to(true); return }
     // Whatever was pressed, show its effect.
     if !(c is .Point(_) | .Stop) { s.player.controls_until = s.now + CONTROLS_FOR }
     match c {
-        .Toggle => s.set("pause", if s.player.paused { "no" } else { "yes" })
-        .Play => s.set("pause", "no")
-        .Pause => s.set("pause", "yes")
+        .Toggle => s.let_play(if s.in_party() { s.party.step != .Play } else { s.player.paused })
+        .Play => s.let_play(true)
+        .Pause => s.let_play(false)
         .SeekTo(at) => s.seek(at)
         .SeekBy(dt) => s.seek(s.player.position + dt)
         .Back => s.seek(s.player.position - s.prefs.back)
         .Forward => s.seek(s.player.position + s.prefs.forward)
         .Chapter(by) => s.go_chapter(by)
-        .Frame(on) => s.outbox.push(.Command([if on { "frame-step" } else { "frame-back-step" }]))
+        .Frame(on) => if !s.in_party() { s.outbox.push(.Command([if on { "frame-step" } else { "frame-back-step" }])) }
         .Scrub(r) => if s.player.loaded && !s.player.is_live() { s.player.scrub = .Some(std.num.clamp<f32>(r, 0.0, 1.0)) }
         .Drop => if s.player.scrub is .Some(r) {
             s.player.scrub = .None
@@ -887,6 +992,7 @@ pub fn State.control(mut s: State, c: Control) {
         .VolumeBy(dv) => s.set_volume(s.prefs.volume + dv)
         .Mute => {
             s.prefs.muted = !s.prefs.muted
+            s.report_soon()
             s.set("mute", if s.prefs.muted { "yes" } else { "no" })
         }
         .Audio(ix) => {
@@ -907,6 +1013,7 @@ pub fn State.control(mut s: State, c: Control) {
             s.player.subtitle_delay = if by == 0.0 { 0.0 } else { s.player.subtitle_delay + by }
             s.set("sub-delay", decimal(s.player.subtitle_delay))
         }
+        .Speed(_) | .SpeedBy(_) if s.in_party() => s.say("In a group everyone watches at normal speed.")
         .Speed(to) => {
             s.player.menu = .None
             s.set_speed(to)
@@ -940,19 +1047,23 @@ pub fn State.control(mut s: State, c: Control) {
             let name = s.devices[n].name.clone()
             s.change_prefs { mut p => p.audio_device = name.clone() }
         }
-        .Menu(m) => s.player.menu = if s.player.menu == m { .None } else { m }
+        .Menu(m) => {
+            s.player.menu = if s.player.menu == m { .None } else { m }
+            if s.player.menu == .Peers { s.ask_peers() }
+            if s.player.menu == .Party { s.ask_circles() }
+        }
         .CloseMenu => s.player.menu = .None
         .Decline => {
             s.player.declined = true
             s.drop_ahead()
         }
-        .Skip => if s.offers_next() { s.go_to(true) } else if s.player.segment() is .Some(x) { s.skip_segment(x) }
+        .Skip => if s.offers_next() || s.queue.is_before() { s.go_to(true) } else if s.player.segment() is .Some(x) { s.skip_segment(x) }
         .Next => s.go_to(true)
         // Like a CD player: first back to the start, then to the one before.
         .Previous => if s.player.position > 5.0 || s.player.previous.is_none() { s.seek(0.0) } else { s.go_to(false) }
         .Jump(n) => s.jump(n)
         .Moved => {}
-        .Retry => s.restart()
+        .Retry => if s.party.is_on() && !s.party.follows { s.on_party_act(.Follow) } else { s.restart() }
         .Stop => s.stop()
     }
 }
@@ -961,18 +1072,19 @@ pub fn State.control(mut s: State, c: Control) {
 
 /// What the window shows that changes by itself as time passes. Only when it does is the window drawn again.
 @derive(Copy, Eq)
-pub struct Face { controls: bool = false, spinner: bool = false, at: i64 = 0, left: u64 = 0, skip: bool = false, line: u64 = 0 }
+pub struct Face { controls: bool = false, spinner: bool = false, at: i64 = 0, left: u64 = 0, skip: i64 = -1, line: u64 = 0 }
 
 pub fn State.face(s: State) -> Face {
-    let p = s.player
+    let p = s.deck()
     if !p.is_open() { return Face {} }
-    let controls = p.shows_controls(s.now)
-    // A second, or how long the timeline takes for a point when that is shorter.
-    let step = std.num.clamp<f64>(p.total() / 700.0, 0.25, 1.0)
+    let film = s.player.fills()
+    let controls = !film || p.shows_controls(s.now)
+    // A second, or how long the timeline takes for a point when that is shorter. The bar under the pages can wait.
+    let step = if film { std.num.clamp<f64>(p.total() / 700.0, 0.25, 1.0) } else { 1.0 }
     let next = s.offers_next()
     Face {
-        controls, spinner: p.shows_spinner(s.now), at: if controls || p.item.is_music() || p.stats { (p.position / step).to_i64() } else { 0 }
-        left: if next { p.seconds_left() + 1 } else { 0 }, skip: !next && p.segment().is_some(), line: p.lyric_at() ?? 0
+        controls, spinner: p.shows_spinner(s.now), at: if controls || p.stats { (p.position / step).to_i64() } else { 0 }
+        left: if next { p.seconds_left() + 1 } else { 0 }, skip: if !next && p.segment() is .Some(x) { x.start_ticks } else { -1 }, line: p.lyric_at() ?? 0
     }
 }
 
@@ -987,6 +1099,7 @@ fn State.tick_player(mut s: State) {
     if !s.player.is_open() { return }
     if s.player.started && s.player.report_at <= s.now { s.report(.Progress) }
     if s.player.ready && s.player.place != .Known && s.player.place_by <= s.now { s.on_place(s.player.key, .None) }
+    if !s.player.shows_controls(s.now) { s.player.point = .None }
     if s.player.is_busy() {
         if s.player.busy_since.is_none() { s.player.busy_since = .Some(s.now) }
     } else {

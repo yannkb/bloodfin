@@ -1,0 +1,92 @@
+/// How the server converts and streams.
+namespace bloodfin
+
+const HARDWARE: [(str, str); 8] = [
+    ("none", "None"), ("amf", "AMD AMF"), ("nvenc", "Nvidia NVENC"), ("qsv", "Intel Quick Sync (QSV)"), ("vaapi", "VA-API"), ("rkmpp", "Rockchip MPP"), ("videotoolbox", "Apple VideoToolbox"), ("v4l2m2m", "Video4Linux2 (V4L2)"),
+]
+
+/// Formats, and the hardware that can decode them.
+const DECODES: [(str, str, str); 9] = [
+    ("h264", "H.264", "amf nvenc qsv vaapi rkmpp videotoolbox v4l2m2m"), ("hevc", "HEVC", "amf nvenc qsv vaapi rkmpp videotoolbox"), ("mpeg1video", "MPEG-1", "rkmpp"), ("mpeg2video", "MPEG-2", "amf nvenc qsv vaapi rkmpp"),
+    ("mpeg4", "MPEG-4", "nvenc rkmpp"), ("vc1", "VC-1", "amf nvenc qsv vaapi"), ("vp8", "VP8", "nvenc qsv vaapi rkmpp videotoolbox"), ("vp9", "VP9", "amf nvenc qsv vaapi rkmpp videotoolbox"),
+    ("av1", "AV1", "amf nvenc qsv vaapi rkmpp videotoolbox"),
+]
+
+/// A few kinds of hardware, by name.
+fn any_of(hw: str, all: str) -> bool { all.split(" ").contains(hw) }
+
+fn transcoding_rows(p: Panel) -> Vec<Row> {
+    let hw = p.str("encoding.HardwareAccelerationType")
+    let out: Vec<Row> = [
+        Row.Note("The server converts a file only when a device can't play it as it is. This app plays nearly everything as it is.")
+        Row.Head("Hardware"), p.pick("encoding.HardwareAccelerationType", "Convert with", [(a.clone(), b.clone()) for (a, b) in HARDWARE], "Needs drivers on the server. With the wrong choice converting fails."),
+    ]
+    if hw == "vaapi" { out.push(p.text("encoding.VaapiDevice", "VA-API device")) }
+    if hw == "qsv" { out.push(p.text("encoding.QsvDevice", "QSV device", "Only for a machine with several graphics cards.")) }
+    if hw != "none" {
+        for (codec, label, on) in DECODES { if any_of(hw, on) { out.push(p.member("encoding.HardwareDecodingCodecs", codec, "Decode $label")) } }
+        if any_of(hw, "amf nvenc qsv vaapi rkmpp videotoolbox") { out.push(p.switch("encoding.EnableDecodingColorDepth10Hevc", "Decode HEVC 10 bit")); out.push(p.switch("encoding.EnableDecodingColorDepth10Vp9", "Decode VP9 10 bit")) }
+        if any_of(hw, "nvenc qsv vaapi") { out.push(p.switch("encoding.EnableDecodingColorDepth10HevcRext", "Decode HEVC RExt 8/10 bit")); out.push(p.switch("encoding.EnableDecodingColorDepth12HevcRext", "Decode HEVC RExt 12 bit")) }
+        if hw == "nvenc" { out.push(p.switch("encoding.EnableEnhancedNvdecDecoder", "Enhanced NVDEC decoder", "Turn it off when decoding fails.")) }
+        if hw == "qsv" { out.push(p.switch("encoding.PreferSystemNativeHwDecoder", "Prefer the system's own decoders")) }
+        out.push(p.switch("encoding.EnableHardwareEncoding", "Encode with it too"))
+        if any_of(hw, "qsv vaapi") { out.push(p.switch("encoding.EnableIntelLowPowerH264HwEncoder", "Intel low-power H.264 encoder", "Needs the HuC firmware on Linux.")); out.push(p.switch("encoding.EnableIntelLowPowerHevcHwEncoder", "Intel low-power HEVC encoder")) }
+        out.push(.Head("HDR to SDR"))
+        if any_of(hw, "qsv vaapi") {
+            out.push(p.switch("encoding.EnableVppTonemapping", "By the Intel driver", "Only for HDR10. Quick."))
+            if p.is_on("encoding.EnableVppTonemapping") { out.push(p.text("encoding.VppTonemappingBrightness", "Brightness gain", "16 is usual.")); out.push(p.text("encoding.VppTonemappingContrast", "Contrast gain", "1 is usual.")) }
+        }
+        if hw == "videotoolbox" { out.push(p.switch("encoding.EnableVideoToolboxTonemapping", "By VideoToolbox", "Works with most kinds of HDR.")) }
+        if hw != "v4l2m2m" { out.push(p.switch("encoding.EnableTonemapping", "With the methods below", "Keeps detail and colours. Needs OpenCL, Vulkan or CUDA on the server.")) }
+    } else { out.push(.Head("HDR to SDR")); out.push(p.switch("encoding.EnableTonemapping", "With the methods below", "Slow without hardware.")) }
+    let rest: Vec<Row> = [
+        p.pick("encoding.TonemappingAlgorithm", "Method", [("none", "None"), ("clip", "Clip"), ("linear", "Linear"), ("gamma", "Gamma"), ("reinhard", "Reinhard"), ("hable", "Hable"), ("mobius", "Mobius"), ("bt2390", "BT.2390")])
+        p.pick("encoding.TonemappingMode", "Mode", [("auto", "Automatic"), ("max", "Max"), ("rgb", "RGB"), ("lum", "Lum"), ("itp", "ITP")], "Try RGB when bright parts are blown out.")
+        p.pick("encoding.TonemappingRange", "Range", [("auto", "As the video"), ("tv", "TV"), ("pc", "PC")])
+        p.text("encoding.TonemappingDesat", "Desaturation", "0 is usual."), p.text("encoding.TonemappingPeak", "Peak", "100 is usual."), p.text("encoding.TonemappingParam", "Method's own number", "0 is usual.")
+        Row.Head("Formats"), p.switch("encoding.AllowHevcEncoding", "May convert to HEVC"), p.switch("encoding.AllowAv1Encoding", "May convert to AV1")
+        Row.Head("Quality"), p.pick("encoding.EncoderPreset", "Preset", [(x.clone(), if x == "auto" { "Automatic" } else { x.clone() }) for x in ["auto", "veryslow", "slower", "slow", "medium", "fast", "faster", "veryfast", "superfast", "ultrafast"]], "Slower ones look better and take more work.")
+        p.text("encoding.H264Crf", "H.264 CRF", "0 to 51, lower looks better. 23 is usual."), p.text("encoding.H265Crf", "HEVC CRF", "28 is usual.")
+        p.pick("encoding.DeinterlaceMethod", "Deinterlace with", [("yadif", "YADIF"), ("bwdif", "BWDIF, slower and better")]), p.switch("encoding.DeinterlaceDoubleRate", "Double the frame rate when deinterlacing")
+        Row.Head("Sound"), p.switch("encoding.EnableAudioVbr", "Variable bitrate", "Better for its size. Seldom, a device stutters.")
+        p.text("encoding.DownMixAudioBoost", "Louder when made stereo, times", "1 leaves it as it is.")
+        p.pick("encoding.DownMixStereoAlgorithm", "Make stereo with", [("None", "The usual way"), ("Dave750", "Dave750"), ("NightmodeDialogue", "Night mode, clear dialogue"), ("Rfc7845", "RFC 7845"), ("Ac4", "AC-4")])
+        p.pick("encoding.HlsAudioSeekStrategy", "Sound after a jump", [("TrimCopiedAudio", "Cut to fit"), ("TranscodeAudio", "Convert it")])
+        Row.Head("Work"), p.pick("encoding.EncodingThreadCount", "Threads", [("${n}", if n < 0 { "Automatic" } else if n == 0 { "All" } else { "$n" }) for n in [-1i64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]])
+        p.text("encoding.MaxMuxingQueueSize", "Packets that may wait", "More helps against “Too many packets buffered” in the logs. 2048 is usual.")
+        p.switch("encoding.EnableThrottling", "Pause when far enough ahead")
+    ]
+    if p.is_on("encoding.EnableThrottling") { rest.push(p.text("encoding.ThrottleDelaySeconds", "Pause once … seconds ahead")) }
+    rest.push(p.switch("encoding.EnableSegmentDeletion", "Delete what was sent", "Saves room on the disk while something is converted."))
+    if p.is_on("encoding.EnableSegmentDeletion") { rest.push(p.text("encoding.SegmentKeepSeconds", "But keep the last … seconds")) }
+    rest.push(p.switch("encoding.EnableSubtitleExtraction", "Take subtitles out of files on the go", "They then show without converting the video."))
+    if p.is_on("encoding.EnableSubtitleExtraction") { rest.push(p.text("encoding.SubtitleExtractionTimeoutMinutes", "Give up after … minutes")) }
+    let last: Vec<Row> = [
+        Row.Head("Files"), Row.Fact { name: "FFmpeg", value: p.str("encoding.EncoderAppPathDisplay") }, p.folder("encoding.TranscodingTempPath", "Converted video", "The server's own choice when empty.")
+        p.switch("encoding.EnableFallbackFont", "Fonts for subtitles without their own"), p.folder("encoding.FallbackFontPath", "Folder with these fonts"),
+    ]
+    for r in move rest { out.push(move r) }
+    for r in move last { out.push(move r) }
+    out
+}
+
+fn resuming_rows(p: Panel) -> Vec<Row> { [
+    Row.Head("Films and Episodes"), p.text("config.MinResumePct", "Counts as started from, in percent", "Stopped before this, a title counts as unwatched.")
+    p.text("config.MaxResumePct", "Counts as watched from, in percent"), p.text("config.MinResumeDurationSeconds", "Shortest title to resume, in seconds", "The place in shorter ones isn't kept.")
+    Row.Head("Audiobooks"), p.text("config.MinAudiobookResume", "Counts as started after, in minutes"), p.text("config.MaxAudiobookResume", "Counts as finished with, in minutes left")
+] }
+
+fn streaming_rows(p: Panel) -> Vec<Row> { [
+    p.units("config.RemoteClientBitrateLimit", 1000000.0, "Limit away from home, in Mbps", "For each stream to a device outside your network. What needs more is converted.", "No limit")
+] }
+
+fn trickplay_rows(p: Panel) -> Vec<Row> { [
+    Row.Note("Trickplay makes the small pictures that show while you point at the timeline. Each library says whether it has them.")
+    Row.Head("Hardware"), p.switch("config.TrickplayOptions.EnableHwAcceleration", "Decode with hardware"), p.switch("config.TrickplayOptions.EnableHwEncoding", "Encode with hardware", "Works with QSV, VA-API, VideoToolbox and Rockchip.")
+    p.switch("config.TrickplayOptions.EnableKeyFrameOnlyExtraction", "Only key frames", "Many times faster, but less exact.")
+    Row.Head("Work"), p.pick("config.TrickplayOptions.ScanBehavior", "During a scan", [("NonBlocking", "Go on while they are made"), ("Blocking", "Wait until they are made")])
+    p.pick("config.TrickplayOptions.ProcessPriority", "Priority", [("High", "High"), ("AboveNormal", "Above normal"), ("Normal", "Normal"), ("BelowNormal", "Below normal"), ("Idle", "Only when idle")]), p.text("config.TrickplayOptions.ProcessThreads", "Threads", "0 lets FFmpeg choose.")
+    Row.Head("Pictures"), p.text("config.TrickplayOptions.Interval", "One every … milliseconds"), p.text("config.TrickplayOptions.WidthResolutions", "Widths in pixels", "Separated by commas.")
+    p.text("config.TrickplayOptions.TileWidth", "Pictures beside each other on a sheet"), p.text("config.TrickplayOptions.TileHeight", "Pictures below each other on a sheet")
+    p.text("config.TrickplayOptions.JpegQuality", "JPEG quality, 1 to 100"), p.text("config.TrickplayOptions.Qscale", "FFmpeg quality, 2 to 31", "2 is best.")
+] }

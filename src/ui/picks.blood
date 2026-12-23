@@ -1,0 +1,24 @@
+/// What shows while several titles are being chosen.
+namespace bloodfin
+
+/// The mark on a title that can be chosen.
+fn pick_mark(mut v: ui.View<Msg>, on: bool, side: f32) {
+    let st = v.style(ui.Style { bg: .Some(if on { ink(ACCENT) } else { veil(0x000000, 0.5) }), border_w: 1.5, border: .Some(ink(0xffffff)), corners: .Circle })
+    v.col("pick", ui.Box { style: st, w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v => if on { icon(mut v, "tick", "checkmark", side * 0.45, 0xffffff) } }
+    v.decorative()
+}
+
+/// Takes the place of the top bar: how many are chosen, and what can be done with them.
+fn pick_bar(mut v: ui.View<Msg>, s: State) {
+    let bar = v.style(ui.Style { overlay: true, bg: .Some(ink(0x0d3a4c)), fade_enter: true })
+    let left: f32 = if s.fullscreen { 16.0 } else { 84.0 }
+    v.row("bar", ui.Box { style: bar, w: .Fill, h: .Fixed { pt: BAR_H }, gap: 4.0, align: .Center, pad: ui.Insets { left, right: 16.0 } }) { mut v =>
+        icon_button(mut v, "none", "xmark", "Choose none (Esc)", IconLook { side: 30.0, size: 13.0 }, .PickNone)
+        let n = s.picks.len()
+        line(mut v, "count", if n == 1 { "1 chosen" } else { "$n chosen" }, 14.0, ui.FACE_SEMIBOLD, TEXT)
+        if !s.page().items.is_empty() || !s.page().episodes.is_empty() { button(mut v, "all", .Quiet, "", "Choose All", .PickAll) }
+        gap_x(mut v, "gap")
+        let all = s.pick_choices()
+        for c in all { icon_button(mut v, "do-${c.symbol}", c.symbol, c.label, IconLook { side: 32.0, size: 15.0, left: true }, c.msg.clone()) }
+    }
+}

@@ -1,0 +1,92 @@
+/// Several titles at once, and photos. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+fn photo(id: str) -> Item { Item { id: id.clone(), name: "Photo $id", kind: "Photo", image_tags: tagged(id) } }
+
+fn tagged(id: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("Primary", id.clone())
+    m
+}
+
+/// A page that lists these.
+fn listing(move items: Vec<Item>) -> State {
+    let s = signed_in()
+    let n = items.len()
+    let _ = s.push_page(Page { kind: .Grid, title: "All", items: move items, total: n })
+    s
+}
+
+fn picked(s: State) -> str { std.text.join([i.id.clone() for i in s.picks], "") }
+
+test "choosing several titles" {
+    let s = listing([clip("a"), clip("b"), clip("c"), clip("d")])
+    s.cmd_down = true
+    act(mut s, .Open("b"))
+    s.cmd_down = false
+    assert picked(s) == "b" && s.page().kind == .Grid
+    // From now on a click is enough, and one more takes it back.
+    act(mut s, .Open("a"))
+    act(mut s, .Open("b"))
+    assert picked(s) == "a"
+    s.shift_down = true
+    act(mut s, .Open("c"))
+    s.shift_down = false
+    assert picked(s) == "abc"
+    act(mut s, .PickAll)
+    assert picked(s) == "abcd"
+    act(mut s, .PlayPicks(.All))
+    assert s.picks.is_empty() && s.queue.items.len() == 4 && s.player.item.id == "a"
+}
+
+test "one word for many requests" {
+    let s = listing([clip("a"), clip("b"), clip("c")])
+    act(mut s, .Each { method: "POST", paths: ["/x/1", "/x/2", "/x/3"], said: "Done." })
+    assert waiting(s, "/x/") == 3
+    assert answer(mut s, "/x/1", 204, "") && answer(mut s, "/x/2", 403, "")
+    assert s.toasts.is_empty()
+    assert answer(mut s, "/x/3", 204, "")
+    assert s.toasts.len() == 1 && s.toasts[0].text.contains("1 of 3") && s.toasts[0].bad
+}
+
+test "photos follow one another" {
+    let s = listing([photo("a"), clip("x"), photo("b"), photo("c")])
+    act(mut s, .Open("b"))
+    assert s.photos.items.len() == 3 && s.photos.at == 1
+    act(mut s, .Photo(.Next))
+    act(mut s, .Photo(.Next))
+    assert s.photos.at == 0
+    act(mut s, .Photo(.Last))
+    assert s.photos.at == 2
+    act(mut s, .Escape)
+    assert !s.photos.is_open() && s.page().kind == .Grid
+}
+
+test "a slideshow waits for the next picture, but not forever" {
+    let s = listing([photo("a"), photo("b")])
+    act(mut s, .SlidesFrom("a"))
+    assert s.photos.runs
+    s.now += 6 * SECOND
+    let _ = s.tick()
+    assert s.photos.at == 0
+    if s.photos.items[1].photo(PHOTO_SIDE) is .Some(p) { s.pictures.insert(p.path.clone(), Texture { id: ui.ImageId.none(), w: 10, h: 10 }) }
+    let _ = s.tick()
+    assert s.photos.at == 1
+    // The first was never fetched here.
+    s.now += 6 * SECOND
+    let _ = s.tick()
+    assert s.photos.at == 1
+    s.now += PHOTO_PATIENCE
+    let _ = s.tick()
+    assert s.photos.at == 0
+}
+
+test "only a part of a long list of photos was here" {
+    let s = listing([photo("a"), photo("b")])
+    let ix = s.top()
+    s.pages[ix].total = 3
+    act(mut s, .Open("b"))
+    assert s.photos.items.len() == 2
+    assert answer(mut s, "/Items?", 200, "{\"Items\":[{\"Id\":\"z\",\"Type\":\"Photo\"},{\"Id\":\"a\",\"Type\":\"Photo\"},{\"Id\":\"b\",\"Type\":\"Photo\"}],\"TotalRecordCount\":3}")
+    assert s.photos.items.len() == 3 && s.photos.at == 2
+}

@@ -19,6 +19,8 @@ fn State.send(mut s: State, move tag: Tag, move request: Request) {
 pub fn problem(status: i32) -> str {
     match status {
         0 => "The server's answer made no sense."
+        // From `jf_download_start`.
+        2 => "The file couldn't be saved."
         -1001 => "The server took too long to answer."
         -1003 | -1006 => "No server was found at that address."
         -1004 => "The server isn't accepting connections."
@@ -26,6 +28,7 @@ pub fn problem(status: i32) -> str {
         -1009 => "This Mac is offline."
         -1000 | -1002 => "That address isn't valid."
         -1022 => "macOS blocked an unencrypted connection."
+        400 => "The server didn't accept that. Something in it isn't valid."
         401 => "The server didn't accept your sign-in."
         403 => "Your account isn't allowed to do that."
         404 => "The server doesn't have that."
@@ -39,12 +42,13 @@ pub fn problem(status: i32) -> str {
 
 pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
     let .Some(tag) = s.tags.remove(id) else { return }
-    if status == 401 && s.session.is_some() {
+    if status == 401 && s.session.is_some() && !(tag is .Fetched) && !(tag is .Elsewhere) {
+        s.forget_session()
         s.leave("You were signed out. Please sign in again.")
         return
     }
     if status < 200 || status >= 300 {
-        s.on_failure(id, move tag, status)
+        s.on_failure(id, move tag, status, reason(status, body))
         return
     }
     match move tag {
@@ -56,25 +60,27 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
                 s.form.server_name = info.server_name.clone()
                 s.form.stage = .Account
                 s.form.error = ""
+                s.send(.People, Request.people())
+                s.send(.Greeting, Request.greeting())
             } else {
                 s.form.error = "That address isn't a Jellyfin server."
             }
         }
         .SignIn => {
             s.form.busy = false
-            let .Some(x) = decoded<Login>(body) else { s.on_failure(id, .SignIn, UNREADABLE); return }
+            let .Some(x) = decoded<Login>(body) else { s.on_failure(id, .SignIn, UNREADABLE, problem(UNREADABLE)); return }
             let next = Session {
                 server: s.form.url.clone(), server_name: s.form.server_name.clone(), user_id: x.user.id.clone(), user_name: x.user.name.clone()
                 token: x.access_token.clone()
             }
-            s.outbox.push(.KeepSession(.Some(next.clone())))
+            s.keep_session(next)
             s.prefs.server = s.form.url.clone()
             s.outbox.push(.KeepPrefs)
             s.enter(move next)
         }
         .QuickStart => {
             s.form.busy = false
-            let .Some(q) = decoded<QuickConnect>(body) else { s.on_failure(id, .QuickStart, UNREADABLE); return }
+            let .Some(q) = decoded<QuickConnect>(body) else { s.on_failure(id, .QuickStart, UNREADABLE, problem(UNREADABLE)); return }
             s.form.quick = q.clone()
             s.form.stage = .Quick
         }
@@ -85,23 +91,27 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             s.send(.SignIn, move request)
         }
         .Views => {
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Views, UNREADABLE); return }
-            s.views = [v.clone() for v in r.items if is_video_library(v)]
-            s.home.latest = [x.clone() for x in s.home.latest if holds(s.views, x.view)]
-            let uid = s.uid()
-            for v in s.views.clone() { s.send(.Latest(v.id.clone()), Request.latest(uid, v.id)) }
-        }
-        .Resume => {
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Resume, UNREADABLE); return }
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Views, UNREADABLE, problem(UNREADABLE)); return }
+            s.views = r.items.clone()
             s.home.loaded = true
-            s.home.resume = r.items.clone()
+            // Another page may show by now, or only the tabs were asked for. The home page then asks again.
+            if s.page().kind != .Home { s.home.stale = true; return }
+            let _ = s.ask_shelves(0, s.home_shelves(), true, true)
         }
-        .NextUp => if decoded<Items>(body) is .Some(r) { s.home.next_up = r.items.clone() }
-        .Latest(view) => if decoded<Vec<Item>>(body) is .Some(items) { s.put_latest(view, items) }
+        .Shelf { page, key } => if !s.on_shelf(page, key, body) { s.on_failure(id, .Shelf { page, key }, UNREADABLE, problem(UNREADABLE)) }
+        .Upcoming(page) => s.on_upcoming(page, body)
+        .Advice(page) => s.on_advice(page, body)
+        .Found(page) => if s.page_index(page) is .Some(ix) && decoded<Found>(body) is .Some(f) { s.pages[ix].found = f.clone() }
+        .Spoken(page) => if s.page_index(page) is .Some(ix) && decoded<Spoken>(body) is .Some(f) { s.pages[ix].spoken = f.clone() }
+        .Channels(page) => if !s.on_channels(page, body) { s.on_failure(id, .Channels(page), UNREADABLE, problem(UNREADABLE)) }
+        .Listings(page) => s.on_listings(id, page, body)
+        .Timers(page) => s.on_timers(page, false, body)
+        .Repeats(page) => s.on_timers(page, true, body)
+        .Defaults { series } => s.on_defaults(series, body)
         .Grid { page } => {
             let .Some(ix) = s.page_index(page) else { return }
             if s.pages[ix].asked != id { return }
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Grid { page }, UNREADABLE); return }
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Grid { page }, UNREADABLE, problem(UNREADABLE)); return }
             s.pages[ix].loading = false
             if s.pages[ix].restart { s.pages[ix].items = [] }
             s.pages[ix].restart = false
@@ -109,12 +119,9 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             // An empty part is the end, whatever the total says: titles may have been removed meanwhile.
             s.pages[ix].total = if r.items.is_empty() { s.pages[ix].items.len() } else { r.total_record_count }
         }
-        .Genres(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
-            s.pages[ix].genres = [g.name.clone() for g in r.items]
-        }
         .Item(page) => {
             let .Some(ix) = s.page_index(page) else { return }
-            let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE); return }
+            let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE, problem(UNREADABLE)); return }
             s.pages[ix].loading = false
             s.pages[ix].people = [person_item(p) for p in item.people]
             s.pages[ix].item = item.clone()
@@ -122,9 +129,9 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             // The lists it is in aren't fetched again, so they learn from here how many episodes are left.
             let seen = item.user_data
             s.each_copy(item.id) { mut d => d = seen }
-        }
-        .Similar(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
-            s.pages[ix].similar = [i.clone() for i in r.items if i.has_page()]
+            // Some are known only now, such as whether it has extras.
+            let _ = s.ask_shelves(page, s.title_shelves(item), false, false)
+            s.ask_theme(ix)
         }
         .Seasons(page) => {
             let .Some(ix) = s.page_index(page) else { return }
@@ -141,7 +148,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Episodes { page, season } => {
             let .Some(ix) = s.page_index(page) else { return }
             if s.pages[ix].season != season { return }
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Episodes { page, season }, UNREADABLE); return }
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Episodes { page, season }, UNREADABLE, problem(UNREADABLE)); return }
             s.pages[ix].loading = false
             s.pages[ix].episodes = r.items.clone()
         }
@@ -155,31 +162,71 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             s.pages[ix].next = .Some(move next)
             if first && !season.is_empty() && season != s.pages[ix].season { s.show_season(ix, season) }
         }
-        .Search(text) => {
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Search(text), UNREADABLE); return }
-            s.search.results = r.items.clone()
-            s.search.answered = move text
-            for p in mut s.pages { if p.kind == .Search { p.error = "" } }
+        .Search { text, path } => {
+            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Search { text, path }, UNREADABLE, problem(UNREADABLE)); return }
+            s.on_search(text, path, r.items.clone())
         }
         .Marked => s.refresh()
+        .Me => if decoded<User>(body) is .Some(u) { s.me = u.clone() }
+        .Wishes => if decoded<std.json.Value>(body) is .Some(v) {
+            s.home_choice = home_choice(v)
+            for late in [false, true] { let _ = s.ask_shelves(0, s.home_shelves(), late, false) }
+        }
+        .People => if decoded<Vec<User>>(body) is .Some(all) { s.form.people = all.clone() }
+        .Greeting => if decoded<std.json.Value>(body) is .Some(v) { s.form.message = word(v, "LoginDisclaimer") }
+        .PinMade => s.on_pin_made(decoded<PinMade>(body) ?? PinMade {})
+        .PinUsed(pin) => s.on_pin_used(pin, decoded<PinUsed>(body) ?? PinUsed {})
+        .Doc { page, name, text } => s.on_doc(id, page, name, text, body)
+        .Saved(page) => s.on_saved(page, "", body)
+        .Called { page, said, leave, .. } => s.on_called(page, said, leave)
+        .Folders(at) => s.on_folders(at, body)
         .Report => s.on_report(true)
         .Playback(key) => s.on_playback(key, body)
         .Place(key) => s.on_place(key, decoded<UserData>(body))
         .Around(item) => s.on_around(item, body)
         .Segments(item) => s.on_segments(item, body)
-        .Lyrics(item) => if s.player.item.id == item && decoded<Lyrics>(body) is .Some(r) { s.player.lyrics = r.lyrics.clone() }
-        .Playing(item) => s.on_playing(item, body)
-        .NextFull(item) => s.on_next_full(item, body)
-        .PlayAll { shuffled } => {
-            let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .PlayAll { shuffled }, UNREADABLE); return }
-            s.play_list(r.items.clone(), 0, shuffled, true)
+        .Lyrics(item) => if decoded<Lyrics>(body) is .Some(r) {
+            if s.player.item.id == item { s.player.lyrics = r.lyrics.clone() }
+            if s.remote.player.item.id == item { s.remote.player.lyrics = r.lyrics.clone() }
         }
-        .Ignored => {}
+        .Peers => s.on_peers(body)
+        .PeerQueue => s.on_peer_queue(body)
+        .Told => {}
+        .Ordered(o) => s.on_ordered(o, body)
+        .Photos(id) => s.on_photos(id, body)
+        .Each => s.on_each("")
+        .Theme(page) => s.on_theme(page, body)
+        .Intros { items, plain, how } => s.play_after(titles_in(body) ?? [], items, plain, how)
+        .Party => {}
+        .Circles => if decoded<Vec<Circle>>(body) is .Some(all) { s.party.circles = all.clone() }
+        .PartyTitles(ids) => s.on_party_titles(ids, body)
+        .Clock(sent) => if s.party.is_on() { s.on_clock_said(sent, body) }
+        .Playing(item) => s.on_playing(item, body)
+        .Gathered(how) => {
+            let .Some(all) = titles_in(body) else { s.on_failure(id, .Gathered(how), UNREADABLE, problem(UNREADABLE)); return }
+            s.on_gathered(move all, how)
+        }
+        .Menu(item) => if s.title_menu is .Some(m) && m.item.id == item && decoded<Item>(body) is .Some(full) { s.title_menu = .Some(TitleMenu { full: true, item: Item { playlist_item_id: m.item.playlist_item_id.clone(), ..full.clone() }, ..m.clone() }) }
+        .Lists { ids, playlist } => s.on_lists(ids, playlist, body)
+        .Playlist { id, name } => s.on_playlist(id, name, body)
+        .Fetched => s.on_fetched(id, "", (try std.num.parse_f64(std.text.from_utf8_lossy(body))).ok() ?? 0.0)
+        .Deleted(item) => {
+            s.drop_item(item)
+            s.say("Deleted.")
+            s.refresh()
+        }
+        .Elsewhere | .Ignored => {}
     }
 }
 
-fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32) {
-    let why = problem(status)
+/// What went wrong in the server's own words, when it has some worth reading.
+fn reason(status: i32, body: [u8]) -> str {
+    if status < 400 || status >= 500 || body.len == 0 || body.len > 300 || body[0] == '{' || body[0] == '<' { return problem(status) }
+    let text = std.text.from_utf8_lossy(body).replace("\"", "")
+    if text.starts_with("Error processing") { problem(status) } else { text }
+}
+
+fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why: str) {
     match move tag {
         .Server(_) => {
             s.form.busy = false
@@ -199,25 +246,51 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32) {
             s.form.stage = .Account
             s.form.error = "The code expired."
         }
-        .Views | .Resume => {
+        .Views => {
             s.home.loaded = true
             s.fail_page(.Home, 0, why)
         }
-        .Grid { page } => if s.page_index(page) is .Some(ix) && s.pages[ix].asked == id { s.fail_page(.Grid, page, why) }
+        .Shelf { page, key } => if page == 0 {
+            // One message is enough for all of them.
+            if key == "resume" { s.home.loaded = true; s.fail_page(.Home, 0, why) }
+        } else if s.page_index(page) is .Some(ix) {
+            s.pages[ix].waiting -= std.num.min<u64>(s.pages[ix].waiting, 1)
+            if s.pages[ix].kind == .Grid && s.pages[ix].waiting == 0 { s.fail_page(.Grid, page, why) }
+        }
+        .Upcoming(page) => s.fail_page(.Grid, page, why)
+        .Channels(page) => s.fail_page(.Grid, page, why)
+        .Timers(page) => s.fail_page(.Grid, page, why)
+        .Grid { page } => if s.page_index(page) is .Some(ix) && s.pages[ix].asked == id { let kind = s.pages[ix].kind; s.fail_page(kind, page, why) }
         .Item(page) => s.fail_page(.Detail, page, why)
         .Episodes { page, .. } => s.fail_page(.Detail, page, why)
-        .Search(_) => s.fail_page(.Search, 0, why)
+        .Search { path, .. } => if path == "/Items" { s.fail_page(.Search, 0, why) }
         .Marked => {
             s.toast(why)
             s.refresh()
         }
+        .Doc { page, name, .. } => s.fail_doc(page, name, why, status == 404)
+        .Saved(page) => s.on_saved(page, why, [])
+        .Called { missing, .. } => s.toast(if status == 404 && !missing.is_empty() { missing } else { why })
+        .Folders(at) => if s.folders.at == at {
+            s.folders.loading = false
+            s.folders.error = move why
+        }
         .Playback(key) => s.fail_playback(key, why)
         .Place(key) => s.on_place(key, .None)
         .Report => s.on_report(false)
-        .PlayAll { .. } => s.toast(why)
-        // Asked again, with whatever the server picks, when it is its turn.
-        .NextFull(_) => {}
+        // It knows no such PIN.
+        .PinUsed(_) => if status == 404 { s.on_pin_used("", PinUsed {}) } else { s.toast(why) }
+        .Told | .Ordered(_) | .PinMade => s.toast(why)
+        .Photos(id) => if id.is_empty() { s.toast(why) }
+        .Each => s.on_each(why)
+        .Party => { s.party.brings = false; s.toast(why) }
+        .Intros { items, plain, how } => s.play_after([], items, plain, how)
+        .PartyTitles(ids) => s.on_party_titles(ids, [])
+        .Clock(_) => if s.party.is_on() { s.party.probe_at = .Some(s.now + 5 * SECOND) }
+        .Peers => if s.remote.is_on() { s.remote.ask_at = .Some(s.now + 5 * SECOND) }
+        .Fetched => s.on_fetched(id, why, 0.0)
+        .Gathered(_) | .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) => s.toast(why)
         // Extras: the page works without them.
-        .NextUp | .Latest(_) | .Genres(_) | .Similar(_) | .Seasons(_) | .SeriesNext(_) | .Around(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Ignored => {}
+        .Theme(_) | .Circles | .PeerQueue | .Advice(_) | .Found(_) | .Spoken(_) | .Listings(_) | .Repeats(_) | .Menu(_) | .Seasons(_) | .SeriesNext(_) | .Around(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Elsewhere | .Ignored => {}
     }
 }

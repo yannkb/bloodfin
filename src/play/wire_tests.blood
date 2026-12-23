@@ -1,0 +1,144 @@
+/// The live connection, and controlling another device.
+namespace bloodfin
+
+/// What was sent to the server on the connection, and how often it was opened.
+fn opened(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .OpenWire { .. } { n += 1 } }
+    n
+}
+
+test "a lost connection is opened again, later each time" {
+    let s = signed_in()
+    assert opened(s) == 1
+    let waits: Vec<u64> = []
+    for _ in 0..8 {
+        let _ = s.on_wire(0, [])
+        let at = s.wire.open_at ?? 0
+        waits.push((at - s.now) / SECOND)
+        s.now = at
+        s.tick()
+    }
+    assert waits == [2, 4, 8, 16, 32, 60, 60, 60] && opened(s) == 9
+    // Once it is up again, what changed meanwhile is fetched, and the next loss is a first one.
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    assert s.wire.tries == 0 && s.wire.renew_at.is_some()
+    assert sent(s, "/Sessions/Capabilities/Full").contains("\"SupportsMediaControl\":true")
+}
+
+test "the server hears a sign of life twice in the time it allows" {
+    let s = signed_in()
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    let n: u64 = 0
+    for _ in 0..4 { s.tick(); s.now += 15 * SECOND }
+    for j in s.outbox { if j is .SendWire(m) && m.contains("KeepAlive") { n += 1 } }
+    assert n == 2
+}
+
+test "changes on the server are fetched once they settle, and not behind a film" {
+    let s = in_a_list()
+    let before = s.outbox.len()
+    for _ in 0..5 { hears(mut s, "{\"MessageType\":\"LibraryChanged\",\"Data\":{}}"); s.now += SECOND; s.tick() }
+    assert waiting(s, "/Items?") == 0
+    s.now += 2 * SECOND
+    s.tick()
+    assert waiting(s, "/Items?") == 1 && s.outbox.len() > before
+    let film = playing(0)
+    hears(mut film, "{\"MessageType\":\"LibraryChanged\",\"Data\":{}}")
+    film.now += 10 * SECOND
+    film.tick()
+    assert film.wire.renew_at.is_some()
+}
+
+test "what was watched elsewhere shows here" {
+    let s = in_a_list()
+    hears(mut s, "{\"MessageType\":\"UserDataChanged\",\"Data\":{\"UserId\":\"other\",\"UserDataList\":[{\"ItemId\":\"m\",\"Played\":true}]}}")
+    assert !s.page().items[0].user_data.played
+    hears(mut s, "{\"MessageType\":\"UserDataChanged\",\"Data\":{\"UserId\":\"u\",\"UserDataList\":[{\"ItemId\":\"m\",\"Played\":true,\"IsFavorite\":true}]}}")
+    assert s.page().items[0].user_data.played && s.page().items[0].user_data.is_favorite
+}
+
+test "another device controls what plays here, if it may" {
+    let s = playing(0)
+    hears(mut s, "{\"MessageType\":\"Playstate\",\"Data\":{\"Command\":\"Pause\"}}")
+    assert was_told(s, "pause=yes")
+    s.on_news(.Flag { name: "pause", value: true })
+    s.outbox = []
+    s.prefs.controllable = false
+    hears(mut s, "{\"MessageType\":\"Playstate\",\"Data\":{\"Command\":\"Unpause\"}}")
+    assert told(s).is_empty()
+    s.prefs.controllable = true
+    hears(mut s, "{\"MessageType\":\"Playstate\",\"Data\":{\"Command\":\"Seek\",\"SeekPositionTicks\":1200000000}}")
+    assert was_told(s, "seek 120.000 absolute")
+    hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"SetVolume\",\"Arguments\":{\"Volume\":\"30\"}}}")
+    assert s.prefs.volume == 30.0
+    hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"DisplayMessage\",\"Arguments\":{\"Header\":\"Dinner\",\"Text\":\"is \\\"ready\\\"\"}}}")
+    assert s.toasts[s.toasts.len() - 1].text == "Dinner: is \"ready\""
+}
+
+test "titles sent from another device play here in their order" {
+    let s = signed_in()
+    hears(mut s, "{\"MessageType\":\"Play\",\"Data\":{\"ItemIds\":[\"b\",\"a\"],\"PlayCommand\":\"PlayNow\",\"StartIndex\":1,\"StartPositionTicks\":300000000}}")
+    // The server answers in an order of its own.
+    assert answer(mut s, "ids=b%2Ca", 200, list_json([movie_json("a", ""), movie_json("b", "")], 2))
+    assert s.player.item.id == "a" && [i.id.clone() for i in s.queue.items] == ["b", "a"]
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert std.text.join(told(s), "\n").contains("start=30")
+}
+
+/// Signed in, with a television that plays `m` at `at` seconds.
+fn with_tv(at: u64) -> State {
+    let s = signed_in()
+    s.prefs.device_id = "me"
+    act(mut s, .Menu(.Peers))
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, tv_json(at, "false"))
+    s
+}
+
+fn tv_json(at: u64, paused: str) -> str {
+    "[{\"Id\":\"s0\",\"DeviceId\":\"me\",\"DeviceName\":\"Mac\"},{\"Id\":\"tv\",\"DeviceId\":\"d1\",\"DeviceName\":\"Salon\",\"SupportedCommands\":[\"SetVolume\"],\"PlayState\":{\"PositionTicks\":${at * 10000000},\"IsPaused\":$paused,\"VolumeLevel\":40},\"NowPlayingItem\":${movie_json("m", "")}}]"
+}
+
+test "a television is controlled in place of this Mac" {
+    let s = with_tv(100)
+    assert s.peers.len() == 1
+    act(mut s, .PlayOn("tv"))
+    assert s.remote.is_on() && s.deck().item.id == "m" && s.deck().position == 100.0 && s.loudness().0 == 40.0
+    // Its clock goes on without being asked.
+    s.now += 3 * SECOND
+    s.tick()
+    assert s.deck().position > 102.9 && s.deck().position < 103.1
+    press(mut s, .Toggle)
+    assert sent(s, "/Sessions/tv/Playing/PlayPause").starts_with("POST") && s.deck().paused
+    press(mut s, .SeekTo(600.0))
+    assert sent(s, "/Sessions/tv/Playing/Seek").contains("seekPositionTicks=6000000000")
+    // This Mac's own player heard nothing of it.
+    assert told(s).is_empty() && !s.player.is_open()
+    act(mut s, .PlayOn(""))
+    assert !s.remote.is_on() && !s.deck().is_open()
+}
+
+test "the volume of a television is sent once it settles" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    for v in [50.0f64, 55.0, 62.0] { press(mut s, .Volume(v)); s.tick(); s.now += SECOND / 100 }
+    assert sent(s, "/Sessions/tv/Command") == "" && s.loudness().0 == 62.0
+    s.now += SECOND / 4
+    s.tick()
+    assert sent(s, "/Sessions/tv/Command").contains("\"Volume\":\"62\"")
+}
+
+test "what plays here moves to the television, and it may go away" {
+    let s = playing(0)
+    s.prefs.device_id = "me"
+    act(mut s, .Menu(.Peers))
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, "[{\"Id\":\"tv\",\"DeviceId\":\"d1\",\"DeviceName\":\"Salon\"}]")
+    plays_at(mut s, 42.0)
+    act(mut s, .PlayOn("tv"))
+    let order = sent(s, "/Sessions/tv/Playing?")
+    assert order.contains("playCommand=PlayNow&itemIds=m") && order.contains("startPositionTicks=420000000") && !s.player.is_open()
+    s.now += 10 * SECOND
+    s.tick()
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, "[]")
+    assert !s.remote.is_on() && s.toasts[s.toasts.len() - 1].text == "Salon is no longer there."
+}

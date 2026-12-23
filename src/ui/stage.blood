@@ -14,7 +14,7 @@ fn State.sees_through(s: State) -> bool { s.player.fills() && s.player.layered &
 /// the way the eye expects.
 fn over(s: State, c: u32, alpha: f32) -> ui.Color { if s.sees_through() { ui.Color.from_rgb(c, alpha) } else { veil(c, alpha) } }
 
-fn stage(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
+fn stage(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.player
     let all = ui.Size { w: s.w, h: s.h }
     stage_keys(mut v, s)
@@ -22,7 +22,7 @@ fn stage(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
         if !p.layered && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { v.image("video", all, ui.ImageId.external(slot)) }
     } else if p.item.backdrop() is .Some(b) {
         // Something to look at while the file opens.
-        want.push(b.clone())
+        want.pictures.push(b.clone())
         if s.pictures.lookup(b.path) is .Some(t) {
             let dim = v.style(ui.Style { fade_enter: true, opacity: 0.35 })
             // Fills the window whatever its shape; what sticks out is cut off.
@@ -45,11 +45,12 @@ fn stage(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
     if p.menu != .None { menu_backdrop(mut v, .Player(.CloseMenu)) }
     if p.shows_controls(s.now) {
         top_controls(mut v, s)
-        if p.error.is_empty() { bottom_controls(mut v, s) }
+        if p.error.is_empty() && !p.asks { bottom_controls(mut v, s) }
     }
     if p.stats && p.started { playback_info(mut v, s) }
     offers(mut v, s, mut want)
     if !p.error.is_empty() { failure(mut v, s) }
+    if p.asks { still_there(mut v, s) }
 }
 
 fn stage_keys(mut v: ui.View<Msg>, s: State) {
@@ -105,6 +106,10 @@ fn top_controls(mut v: ui.View<Msg>, s: State) {
             fill_line(mut v, "title", i.card_title(), 15.0, ui.FACE_SEMIBOLD, TEXT)
             if i.is("Episode") || i.is("TvChannel") { fill_line(mut v, "detail", i.card_detail(), 12.0, ui.FACE_REGULAR, MUTED) }
         }
+        if s.in_party() {
+            icon(mut v, "party", "person.2.fill", 13.0, ACCENT)
+            line(mut v, "members", if s.waits_for_others() { "Waiting for the others" } else { std.text.join(s.party.members, ", ") }, 12.5, ui.FACE_MEDIUM, TEXT)
+        }
         let loved = i.user_data.is_favorite
         icon_button(mut v, "favorite", if loved { "heart.fill" } else { "heart" }, if loved { "Remove from favorites" } else { "Add to favorites" }, IconLook { on: loved, left: true }, .SetFavorite { id: i.id.clone(), on: !loved })
     }
@@ -134,7 +139,7 @@ fn bottom_controls(mut v: ui.View<Msg>, s: State) {
                     icon_button(mut v, "forward", jump_symbol(false, s.prefs.forward), "Forward ${s.prefs.forward.to_u64()} s (→)", up, .Player(.Forward))
                 }
                 if p.next is .Some(n) { icon_button(mut v, "next", "forward.end.fill", if n.is("Episode") { "Next Episode (N)" } else { "Next (N)" }, up, .Player(.Next)) }
-                volume(mut v, s, up)
+                volume(mut v, s, up, true)
                 v.spacer("before-time", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
                 if p.is_live() {
                     line(mut v, "time", "Live", 13.0, ui.FACE_SEMIBOLD, TEXT)
@@ -156,7 +161,7 @@ fn bottom_controls(mut v: ui.View<Msg>, s: State) {
 fn share(x: f64, of: f64, w: f32) -> f32 { if of > 0.0 { std.num.clamp<f32>((x / of).to_f32(), 0.0, 1.0) * w } else { 0.0 } }
 
 fn timeline(mut v: ui.View<Msg>, s: State, w: f32) {
-    let p = s.player
+    let p = s.deck()
     let total = p.total()
     let active = p.point.is_some() || p.scrub.is_some()
     let thick: f32 = if active { 6.0 } else { 4.0 }
@@ -175,7 +180,7 @@ fn timeline(mut v: ui.View<Msg>, s: State, w: f32) {
             }
             v.decorative()
         }
-        if active { knob(mut v, played, 14.0) }
+        if active { grip(mut v, played, 14.0) }
         v.rect("hit", ui.Box { w: .Fill, h: .Fill })
         v.on_input { move e =>
             match e.kind {
@@ -201,9 +206,9 @@ fn bar_part(mut v: ui.View<Msg>, key: str, w: f32, h: f32, color: ui.Color) {
     v.decorative()
 }
 
-fn knob(mut v: ui.View<Msg>, x: f32, side: f32) {
+fn grip(mut v: ui.View<Msg>, x: f32, side: f32) {
     let st = v.style(ui.Style { bg: .Some(ink(0xffffff)), corners: .Circle, shadow_blur: 4.0, shadow_alpha: 0.4 })
-    v.row("knob", ui.Box { h: .Fill, align: .Center }) { mut v =>
+    v.row("grip", ui.Box { h: .Fill, align: .Center }) { mut v =>
         v.spacer("lead", .Fixed { pt: std.num.max<f32>(x - side / 2.0, 0.0) }, .Fixed { pt: 1.0 })
         v.rect("disc", ui.Box { style: st, w: .Fixed { pt: side }, h: .Fixed { pt: side } })
     }
@@ -212,7 +217,7 @@ fn knob(mut v: ui.View<Msg>, x: f32, side: f32) {
 
 /// Above the timeline, what is at the point under the pointer: the time, the chapter and a small picture.
 fn time_bubble(mut v: ui.View<Msg>, s: State, x: f32, w: f32, at: f64) {
-    let p = s.player
+    let p = s.deck()
     let text = clock_text(at)
     let name = if p.item.chapter_at(at) is .Some(n) && p.item.chapters.len() > 1 { p.item.chapters[n].title(n) } else { "" }
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
@@ -242,15 +247,18 @@ fn time_bubble(mut v: ui.View<Msg>, s: State, x: f32, w: f32, at: f64) {
     v.decorative()
 }
 
-fn volume(mut v: ui.View<Msg>, s: State, o: IconLook) {
-    let level = if s.prefs.muted { 0.0 } else { s.prefs.volume }
+/// The button that mutes, and a slider where there is room for one.
+fn volume(mut v: ui.View<Msg>, s: State, o: IconLook, slider: bool) {
+    let (loud, muted) = s.loudness()
+    let level = if muted { 0.0 } else { loud }
     let symbol = if level <= 0.0 { "speaker.slash.fill" } else if level < 34.0 { "speaker.wave.1.fill" } else if level < 67.0 { "speaker.wave.2.fill" } else { "speaker.wave.3.fill" }
-    icon_button(mut v, "mute", symbol, if s.prefs.muted { "Unmute (M)" } else { "Mute (M)" }, o, .Player(.Mute))
+    icon_button(mut v, "mute", symbol, if muted { "Unmute" } else { "Mute" }, o, .Player(.Mute))
+    if !slider { return }
     v.stack("volume", ui.Box { w: .Fixed { pt: VOLUME_W }, h: .Fixed { pt: 22.0 } }) { mut v =>
         bar_part(mut v, "track", VOLUME_W, 4.0, over(s, 0xffffff, 0.22))
         let at = share(level, 100.0, VOLUME_W)
         bar_part(mut v, "level", at, 4.0, ink(TEXT))
-        knob(mut v, std.num.clamp<f32>(at, 5.0, VOLUME_W - 5.0), 10.0)
+        grip(mut v, std.num.clamp<f32>(at, 5.0, VOLUME_W - 5.0), 10.0)
         v.rect("hit", ui.Box { w: .Fill, h: .Fill })
         v.on_drag { e =>
             match e.kind {
@@ -287,7 +295,7 @@ fn leads(label: str, detail: str, to: Menu) -> Choice { choice(label, "$detail �
 fn leads_back(label: str, to: Menu) -> Choice { choice("‹  $label", "", false, .Player(.Menu(to))) }
 
 fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
-    let p = s.player
+    let p = s.deck()
     let sub = p.way.subtitle ?? -1
     match m {
         .Chapters => [choice(p.item.chapters[n].title(n), clock_text(p.item.chapters[n].starts()), p.item.chapter_at(p.position) == .Some(n), .Player(.SeekTo(p.item.chapters[n].starts()))) for n in 0..p.item.chapters.len()]
@@ -298,11 +306,11 @@ fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
         }
         .Audio => {
             let out = [choice(t.name(), "", p.way.audio == .Some(t.index), .Player(.Audio(t.index))) for t in p.way.source.streams("Audio")]
-            out.push(leads("Sound output", s.device_name(), .Device))
+            if !s.remote.is_on() { out.push(leads("Sound output", s.device_name(), .Device)) }
             out
         }
         .Device => {
-            let out = [leads_back("Sound output", .Audio)]
+            let out = [leads_back("Sound output", if p.item.is_music() { .More } else { .Audio })]
             for n in 0..s.devices.len() { out.push(choice(s.devices[n].label(), "", s.devices[n].name == s.prefs.audio_device || (s.prefs.audio_device.is_empty() && s.devices[n].name == "auto"), .Player(.Device(n)))) }
             out
         }
@@ -310,7 +318,7 @@ fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
             let all = p.way.source.streams("Subtitle")
             let out = [choice("Off", "", sub < 0, .Player(.Subtitle(-1)))]
             for t in all { out.push(choice(t.name(), "", t.index == sub, .Player(.Subtitle(t.index)))) }
-            if sub >= 0 {
+            if sub >= 0 && !s.remote.is_on() {
                 out.push(choice("Larger text", "${(s.prefs.subtitle_scale * 100.0 + 0.5).to_u64()} %", false, .Player(.SubtitleSize(0.1))))
                 out.push(choice("Smaller text", "", false, .Player(.SubtitleSize(-0.1))))
                 out.push(choice("Show later", seconds_text(p.subtitle_delay), false, .Player(.SubtitleDelay(0.1))))
@@ -324,14 +332,28 @@ fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
             for t in p.way.source.streams("Subtitle") { if t.index != sub { out.push(choice(t.name(), "", t.index == p.second, .Player(.Second(t.index)))) } }
             out
         }
+        .Party => {
+            let out = [leads_back("Watch together", .More)]
+            for c in s.party_choices() { out.push(c.clone()) }
+            out
+        }
+        .Peers => {
+            let out = [leads_back("Play on", .More)]
+            for c in s.peer_choices() { out.push(c.clone()) }
+            out
+        }
         .More => {
-            let out = [
-                leads("Speed", speed_text(p.speed), .Speed)
+            if p.item.is_music() { return [leads("Speed", speed_text(p.speed), .Speed), leads("Sound output", s.device_name(), .Device)] }
+            let out: Vec<Choice> = []
+            if !s.in_party() { out.push(leads("Speed", speed_text(p.speed), .Speed)) }
+            for c in [
                 leads("Quality", limit_text(s.prefs.bitrate), .Quality)
                 leads("Picture", s.prefs.fit.label(), .Fit)
                 leads("Repeat", s.queue.repeat.label(), .Repeat)
-            ]
-            if s.queue.is_list() { out.push(choice("Shuffle", "", !s.queue.plain.is_empty(), .Player(.Shuffle(s.queue.plain.is_empty())))) }
+                leads("Play on", "This Mac", .Peers)
+            ] { out.push(c.clone()) }
+            if s.may_party() { out.push(leads("Watch together", if s.party.is_on() { s.party.name } else { "Off" }, .Party)) }
+            if s.queue.is_list() { out.push(choice("Shuffle", "", s.is_shuffled(), .Player(.Shuffle(!s.is_shuffled())))) }
             out.push(choice("Keep the window on top", "T", s.on_top, .KeepOnTop))
             out.push(choice("Playback info", "I", p.stats, .Player(.Stats)))
             out
@@ -374,17 +396,18 @@ fn track_buttons(mut v: ui.View<Msg>, s: State, o: IconLook) {
     if p.item.chapters.len() > 1 { menu_button(mut v, s, "chapters", "book.pages", "Chapters (Page Up, Page Down)", o, [.Chapters], 300.0) }
     if !p.way.source.streams("Audio").is_empty() { menu_button(mut v, s, "audio", "waveform", "Sound", o, [.Audio, .Device], 340.0) }
     if !p.way.source.streams("Subtitle").is_empty() { menu_button(mut v, s, "subtitles", "captions.bubble", "Subtitles (G)", o, [.Subtitle, .Second], 340.0) }
-    menu_button(mut v, s, "more", "gearshape", "Settings", o, [.More, .Speed, .Quality, .Fit, .Repeat], 280.0)
+    menu_button(mut v, s, "more", "gearshape", "Settings", o, [.More, .Speed, .Quality, .Fit, .Repeat, .Peers, .Party], 300.0)
     icon_button(mut v, "fullscreen", if s.fullscreen { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, "Full Screen (F)", o, .Fullscreen)
 }
 
 /// A button for the first of `menus`, above which any of them opens.
 fn menu_button(mut v: ui.View<Msg>, s: State, key: str, symbol: str, help: str, o: IconLook, menus: Vec<Menu>, w: f32) {
+    let now = s.deck().menu
     let open = false
-    for m in menus { if m == s.player.menu { open = true } }
+    for m in menus { if m == now { open = true } }
     v.stack("$key-menu", ui.Box { w: .Fixed { pt: o.side }, h: .Fixed { pt: o.side } }) { mut v =>
         icon_button(mut v, key, symbol, help, IconLook { on: open, ..o }, if open { .Player(.CloseMenu) } else { .Player(.Menu(menus[0])) })
-        if open { menu(mut v, s.menu_choices(s.player.menu), w, s.h - 180.0, Anchor { w: o.side, h: o.side, up: true, left: true }) }
+        if open { menu(mut v, s.menu_choices(now), w, s.h - 180.0, Anchor { w: o.side, h: o.side, up: true, left: true }) }
     }
 }
 
@@ -454,7 +477,7 @@ fn playback_info(mut v: ui.View<Msg>, s: State) {
 }
 
 /// "Skip Intro", or the next episode while the credits run.
-fn offers(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
+fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.player
     let label = s.skip_label()
     let next: Option<Item> = if s.offers_next() { p.next.clone() } else { .None }
@@ -466,7 +489,7 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
             v.row("next", ui.Box { style: st, w: .Fixed { pt: 420.0 }, gap: 14.0 }) { mut v =>
                 picture_box(mut v, s, mut want, "picture", n.still(), ui.Size { w: 160.0, h: 90.0 }, 8.0, "tv")
                 v.col("words", ui.Box { gap: 2.0 }) { mut v =>
-                    line(mut v, "head", if s.goes_on() { "Up next in ${s.player.seconds_left()} s" } else if n.is("Episode") { "Next episode" } else { "Next" }, 12.0, ui.FACE_REGULAR, MUTED)
+                    line(mut v, "head", if s.goes_on() && !s.asks_first() { "Up next in ${s.player.seconds_left()} s" } else if n.is("Episode") { "Next episode" } else { "Next" }, 12.0, ui.FACE_REGULAR, MUTED)
                     fill_line(mut v, "name", if n.is("Episode") { n.card_detail() } else { n.card_title() }, 14.0, ui.FACE_SEMIBOLD, TEXT)
                     v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
                     v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
@@ -483,6 +506,21 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
                 line(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, 0x111111)
                 icon(mut v, "icon", "forward.end.fill", 12.0, 0x111111)
             }
+        }
+    }
+}
+
+/// After several episodes without a sign of anyone.
+fn still_there(mut v: ui.View<Msg>, s: State) {
+    v.col("asks", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        icon(mut v, "icon", "moon.zzz.fill", 34.0, MUTED)
+        v.col("words", ui.Box { w: .Fixed { pt: 460.0 }, gap: 6.0 }) { mut v =>
+            centered(mut v, "title", "Are you still watching?", 18.0, ui.FACE_SEMIBOLD, TEXT)
+            if s.player.next is .Some(n) { centered(mut v, "next", "Next: ${n.card_detail()}", 13.0, ui.FACE_REGULAR, MUTED) }
+        }
+        v.row("buttons", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            button(mut v, "on", .Primary, "play.fill", "Keep Watching", .Player(.Next))
+            button(mut v, "close", .Plain, "", "Stop", .Player(.Stop))
         }
     }
 }

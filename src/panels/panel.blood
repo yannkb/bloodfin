@@ -1,0 +1,799 @@
+/// Pages made of rows: settings, the server's administration and the editing of titles. `docs_of` names the
+/// documents a page needs and `rows_of` turns them into rows. What the user changes in a row goes into its
+/// document, and that is sent back whole, so whatever this app doesn't know about stays as it was.
+namespace bloodfin
+
+/// A document of the server's, by the name the rows know it by.
+@derive(Eq, Show)
+pub struct Doc {
+    name: str
+    /// Where it comes from. One without starts out as the JSON in `start`.
+    path: str = ""
+    /// What is sent to ask for it, when it has to be described.
+    body: str = ""
+    start: str = "null"
+    /// It changes by itself, so it is fetched again every few seconds.
+    live: bool = false
+    /// It isn't JSON.
+    text: bool = false
+}
+
+fn doc(name: str, path: str) -> Doc { Doc { name: name.clone(), path: path.clone() } }
+
+fn live(name: str, path: str) -> Doc { Doc { name: name.clone(), path: path.clone(), live: true } }
+
+fn draft(name: str, start: str) -> Doc { Doc { name: name.clone(), start: start.clone() } }
+
+const LIVE_EVERY: u64 = 4 * SECOND
+
+pub struct Panel {
+    /// Which page, such as `user`, and what it is about, such as that user's id.
+    name: str = ""
+    id: str = ""
+    /// Which side of it shows, where it has several, and how much of a long list.
+    side: str = ""
+    more: u64 = 0
+    /// What is being looked up.
+    query: str = ""
+
+    docs: Map<str, std.json.Value> = Map.new()
+    /// Where each document came from or is coming from, and the newest request for it.
+    paths: Map<str, str> = Map.new()
+    newest: Map<str, u64> = Map.new()
+    again_at: Option<u64> = .None
+    /// Why a document couldn't be had.
+    failed: str = ""
+
+    /// What the user changed, by path.
+    changed: Vec<str> = []
+    /// What was typed into fields, by path: `1.` is no number yet but has to stay as typed.
+    typed: Map<str, str> = Map.new()
+    /// Requests under way that save them.
+    saving: u64 = 0
+    /// The path of the row whose choices are open.
+    open: str = ""
+}
+
+// ---------------------------------------------------------------- rows
+
+pub enum Row {
+    /// A heading. The rows up to the next one belong together.
+    Head(str)
+    /// Small text that explains what is above it.
+    Note(str)
+    Fact { name: str, value: str }
+    /// Large numbers side by side, as `(number, what)`.
+    Tiles(Vec<(str, str)>)
+    Line(Line)
+    /// A value to change.
+    Edit(Edit)
+    Buttons(Vec<Knob>)
+    /// The sides of a page, as `(side, label)`.
+    Sides(Vec<(str, str)>)
+    /// Pictures to choose from.
+    Gallery(Vec<Tile>)
+    /// Text as it is, in letters of one width.
+    Text(str)
+}
+
+/// One thing among many, such as a device.
+pub struct Line {
+    title: str
+    detail: str = ""
+    symbol: str = ""
+    picture: Option<Picture> = .None
+    /// How far along it is, 0 to 1.
+    part: Option<f64> = .None
+    /// Something is wrong with it.
+    bad: bool = false
+    /// A switch at its end, on or off.
+    tick: Option<bool> = .None
+    flip: Vec<Msg> = []
+    /// What a click does, if anything.
+    open: Vec<Msg> = []
+    buttons: Vec<Knob> = []
+}
+
+pub struct Edit { path: str, label: str, note: str = "", input: Input }
+
+pub struct Tile { picture: Option<Picture> = .None, symbol: str = "photo", shape: Shape = .Poster, label: str, detail: str = "", open: Vec<Msg> = [], buttons: Vec<Knob> = [] }
+
+/// A button. Without a symbol it shows its label.
+pub struct Knob { label: str, symbol: str = "", main: bool = false, msg: Msg }
+
+fn knob(label: str, symbol: str, move msg: Msg) -> Knob { Knob { label: label.clone(), symbol: symbol.clone(), msg: move msg } }
+
+fn main_knob(label: str, symbol: str, move msg: Msg) -> Knob { Knob { main: true, ..knob(label, symbol, move msg) } }
+
+/// How a value is shown and changed.
+pub enum Input {
+    Switch { on: bool, flip: Msg }
+    Text { now: str, hint: str, how: How, secret: bool }
+    /// Several lines, in a sheet of their own.
+    Long(str)
+    /// One of several, as `(value, label)`.
+    Pick { now: str, of: Vec<(str, str)>, how: How }
+    /// A folder on the server.
+    Folder(str)
+}
+
+/// What a change does to the value at its path.
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// The text becomes the value, as whatever the value is.
+    Text
+    /// So does a number shown in units of this many.
+    Units(f64)
+    /// JSON becomes the value.
+    Json
+    /// The fields of a JSON object become fields of it.
+    Merge
+    /// A word goes into the list, or out of it.
+    Put
+    Take
+    /// JSON goes to the end of the list.
+    Add
+    /// It goes away.
+    Remove
+    /// It changes places with the one before it.
+    Up
+    /// Words separated by commas become a list of objects with these names.
+    Names
+    /// It becomes the only text of a list.
+    Single
+    /// It is what to look up, and no value at all.
+    Query
+}
+
+// ---------------------------------------------------------------- values
+
+/// The value at `path`, such as `user.Policy.IsDisabled`: a document's name and what leads through it. `Null` when
+/// there is none.
+pub fn Panel.value(p: Panel, path: str) -> std.json.Value {
+    let parts = path.split(".")
+    let .Some(v) = p.docs.get_view(parts[0]) else { return .Null }
+    dig(v, parts, 1)
+}
+
+fn dig(v: std.json.Value, parts: Vec<str>, n: u64) -> std.json.Value {
+    if n >= parts.len() { return v.clone() }
+    if v.get_view(parts[n]) is .Some(x) { return dig(x, parts, n + 1) }
+    if whole(parts[n]) is .Some(i) && i >= 0 && v.at_view(i.to_u64()) is .Some(x) { return dig(x, parts, n + 1) }
+    .Null
+}
+
+fn whole(s: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+/// The last piece of `s` cut at `sep`.
+fn last_piece(s: str, sep: str) -> str {
+    let all = s.split(sep)
+    all[all.len() - 1].clone()
+}
+
+fn among(all: [str], x: str) -> bool {
+    for a in all { if a == x { return true } }
+    false
+}
+
+/// The JSON of `v` with `x` at the place `parts` leads to from its piece `n` on, or without that place when `x` is
+/// None. What lies between is made where it is missing.
+fn json_with(v: std.json.Value, parts: Vec<str>, n: u64, x: Option<str>) -> str {
+    let last = n + 1 == parts.len()
+    let out: Vec<str> = []
+    let found = false
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if parts[n] != "$i" { out.push(std.json.encode(items[i])); continue }
+            found = true
+            if !last { out.push(json_with(items[i], parts, n + 1, x)) } else if x is .Some(new) { out.push(new.clone()) }
+        }
+        if !found && x is .Some(new) { out.push(if last { new.clone() } else { json_with(.Null, parts, n + 1, x) }) }
+        return "[${std.text.join(out, ",")}]"
+    }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = std.json.encode(keys[i])
+            if keys[i] != parts[n] { out.push("$name:${std.json.encode(values[i])}"); continue }
+            found = true
+            if !last { out.push("$name:${json_with(values[i], parts, n + 1, x)}") } else if x is .Some(new) { out.push("$name:$new") }
+        }
+    }
+    if !found && x is .Some(new) { out.push("${quoted(parts[n])}:${if last { new.clone() } else { json_with(.Null, parts, n + 1, x) }}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// `s` as JSON.
+fn quoted(s: str) -> str { std.json.encode(s.clone()) }
+
+/// Puts the JSON `x` at `path`, or takes away what is there.
+fn Panel.put(mut p: Panel, path: str, x: Option<str>) {
+    let parts = path.split(".")
+    let text = if parts.len() == 1 { (x ?? "null").clone() } else { json_with(p.docs.lookup(parts[0]) ?? std.json.Value.Null, parts, 1, x) }
+    let .Some(v) = decoded<std.json.Value>(std.bytes.of_str(text)) else { return }
+    p.docs.insert(parts[0].clone(), move v)
+    // A draft on a page that makes nothing new is only what to look for.
+    if !p.changed.contains(path) && (parts[0] != "draft" || p.name.starts_with("new-")) { p.changed.push(path.clone()) }
+}
+
+/// Whether the user changed anything at or below `path`.
+pub fn Panel.is_changed(p: Panel, path: str) -> bool {
+    for c in p.changed { if c == path || c.starts_with("$path.") { return true } }
+    false
+}
+
+pub fn Panel.has(p: Panel, name: str) -> bool { p.docs.contains(name) }
+
+/// A value as text, "" for none.
+fn as_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Number { value } => value.text.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+pub fn Panel.str(p: Panel, path: str) -> str { as_text(p.value(path)) }
+
+pub fn Panel.is_on(p: Panel, path: str) -> bool { p.str(path) == "true" }
+
+pub fn Panel.number(p: Panel, path: str) -> f64 { p.value(path).as_f64() ?? 0.0 }
+
+pub fn Panel.count(p: Panel, path: str) -> u64 { p.value(path).len() }
+
+/// The texts in a list.
+pub fn Panel.words(p: Panel, path: str) -> Vec<str> { words_in(p.value(path)) }
+
+fn words_in(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(as_text(x)) } }
+    out
+}
+
+/// The members of a list, or of the list called `Items` in an answer that counts them.
+pub fn Panel.each(p: Panel, path: str) -> Vec<std.json.Value> {
+    let v = p.value(path)
+    if v.get_view("Items") is .Some(x) { return members(x) }
+    members(v)
+}
+
+fn members(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+/// What an object says about `path`, as text, a number or yes.
+fn word(v: std.json.Value, path: str) -> str { as_text(dig(v, path.split("."), 0)) }
+
+fn amount(v: std.json.Value, path: str) -> f64 { dig(v, path.split("."), 0).as_f64() ?? 0.0 }
+
+fn is_so(v: std.json.Value, path: str) -> bool { word(v, path) == "true" }
+
+/// What the objects of a list offer to choose from, by the names of their value and label.
+fn choices(all: Vec<std.json.Value>, value: str, label: str, none: str = "") -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = if none.is_empty() { [] } else { [("", none.clone())] }
+    for x in all { out.push((word(x, value), word(x, label))) }
+    out
+}
+
+// ---------------------------------------------------------------- changing
+
+/// Numbers with a fraction, and numbers that may be missing, which their value therefore can't tell.
+const FRACTIONS: [str; 11] = ["DownMixAudioBoost", "TonemappingDesat", "TonemappingPeak", "TonemappingParam", "VppTonemappingBrightness", "VppTonemappingContrast", "CommunityRating", "CriticRating", "StartHour", "EndHour", "Number"]
+const WHOLES: [str; 12] = ["MaxParentalRating", "MaxParentalSubRating", "ProductionYear", "IndexNumber", "ParentIndexNumber", "AirsBeforeSeasonNumber", "AirsAfterSeasonNumber", "AirsBeforeEpisodeNumber", "GuideDays", "LibraryScanFanoutConcurrency", "ParallelImageEncodingLimit", "MaxRuntimeTicks"]
+
+const DAY_FIELDS: [str; 3] = ["PremiereDate", "EndDate", "DateCreated"]
+/// Lists the server leaves out while they are empty.
+const LISTS: [str; 5] = ["Genres", "Tags", "Taglines", "LockedFields", "ProductionLocations"]
+/// Lists of numbers, which an empty one can't tell.
+const NUMBER_LISTS: [str; 1] = ["WidthResolutions"]
+
+/// The words of a list in one line, separated by commas, or by semicolons when one of them has a comma in it.
+fn in_line(all: Vec<str>) -> str {
+    for w in all { if w.contains(",") { return if all.len() == 1 { "$w;" } else { std.text.join(all, "; ") } } }
+    std.text.join(all, ", ")
+}
+
+/// The words of such a line.
+fn cut_up(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.replace("\n", ",").split(if text.contains(";") { ";" } else { "," }) { let one: str = w.trim(); if !one.is_empty() { out.push(one.clone()) } }
+    out
+}
+
+/// The JSON for what was typed in place of `old`, or None while it is none.
+fn typed_json(old: std.json.Value, path: str, text: str) -> Option<str> {
+    let name = last_piece(path, ".")
+    let t: str = text.trim()
+    if among(FRACTIONS, name) {
+        if t.is_empty() { return .Some("null") }
+        let n = try std.num.parse_f64(t.replace(",", "."))
+        return if n is .Ok(x) { .Some(std.json.encode(x)) } else { .None }
+    }
+    if old.is_number() || among(WHOLES, name) {
+        if t.is_empty() { return .Some(if old.is_number() && !among(WHOLES, name) { "0" } else { "null" }) }
+        return if whole(t) is .Some(x) { .Some("$x") } else { .None }
+    }
+    if old.is_bool() { return .Some(if t == "true" { "true" } else { "false" }) }
+    // No day is no empty text to the server.
+    if among(DAY_FIELDS, name) && t.is_empty() { return .Some("null") }
+    if old.is_array() || (old.is_null() && among(LISTS, name)) {
+        let numbers = among(NUMBER_LISTS, name) || (old.len() > 0 && old.at_view(0) is .Some(x) && x.is_number())
+        let all: Vec<str> = []
+        for one in cut_up(text) {
+            if numbers && whole(one).is_none() { return .None }
+            all.push(if numbers { one.clone() } else { quoted(one) })
+        }
+        return .Some("[${std.text.join(all, ",")}]")
+    }
+    .Some(quoted(text))
+}
+
+/// Changes a value of the page's documents.
+fn Panel.edit(mut p: Panel, path: str, how: How, text: str) {
+    let old = p.value(path)
+    match how {
+        .Text => {
+            p.typed.insert(path.clone(), text.clone())
+            if typed_json(old, path, text) is .Some(x) { p.put(path, .Some(move x)) }
+        }
+        .Units(n) => {
+            p.typed.insert(path.clone(), text.clone())
+            let t: str = text.trim()
+            if t.is_empty() { p.put(path, .Some("0")); return }
+            if (try std.num.parse_f64(t.replace(",", "."))) is .Ok(x) { p.put(path, .Some("${(x * n).round().to_i64()}")) }
+        }
+        .Json => p.put(path, .Some(text.clone()))
+        .Merge => if decoded<std.json.Value>(std.bytes.of_str(text)) is .Some(new) && new is .Object { keys, values } {
+            for i in 0..keys.len() { p.put("$path.${keys[i]}", .Some(std.json.encode(values[i]))) }
+        }
+        .Put => {
+            let all = [quoted(w) for w in words_in(old) if w != text]
+            all.push(quoted(text))
+            p.put(path, .Some("[${std.text.join(all, ",")}]"))
+        }
+        .Take => p.put(path, .Some("[${std.text.join([quoted(w) for w in words_in(old) if w != text], ",")}]"))
+        .Add => p.put("$path.${old.len()}", .Some(text.clone()))
+        .Remove => p.put(path, .None)
+        .Up => {
+            let n = whole(last_piece(path, ".")) ?? 0
+            if n <= 0 { return }
+            let list = path[0..path.len() - "$n".len() - 1]
+            let above = p.value("$list.${n - 1}")
+            p.put("$list.${n - 1}", .Some(std.json.encode(old)))
+            p.put(path, .Some(std.json.encode(above)))
+        }
+        .Single => {
+            p.typed.insert(path.clone(), text.clone())
+            p.put(path, .Some(if text.trim().is_empty() { "[]" } else { "[${quoted(text.trim())}]" }))
+        }
+        .Names => {
+            p.typed.insert(path.clone(), text.clone())
+            let all: Vec<str> = []
+            for one in cut_up(text) { all.push("{\"Name\":${quoted(one)}}") }
+            p.put(path, .Some("[${std.text.join(all, ",")}]"))
+        }
+        .Query => {}
+    }
+}
+
+// ---------------------------------------------------------------- making rows
+
+fn field_row(path: str, label: str, note: str, move input: Input) -> Row { Row.Edit(Edit { path: path.clone(), label: label.clone(), note: note.clone(), input: move input }) }
+
+fn change(path: str, how: How, text: str) -> Msg { Msg.Edit { path: path.clone(), how, text: text.clone() } }
+
+fn Panel.switch(p: Panel, path: str, label: str, note: str = "") -> Row {
+    let on = p.is_on(path)
+    field_row(path, label, note, .Switch { on, flip: change(path, .Json, if on { "false" } else { "true" }) })
+}
+
+/// The opposite of a value: on where that is off.
+fn Panel.switch_off(p: Panel, path: str, label: str, note: str = "") -> Row {
+    let on = !p.is_on(path)
+    field_row(path, label, note, .Switch { on, flip: change(path, .Json, if on { "true" } else { "false" }) })
+}
+
+/// A switch for a word being in a list, or for its not being there.
+fn Panel.member(p: Panel, path: str, word: str, label: str, inside: bool = true) -> Row {
+    let there = p.words(path).contains(word)
+    field_row("$path#$word", label, "", .Switch { on: there == inside, flip: change(path, if there { .Take } else { .Put }, word) })
+}
+
+/// What a field shows: what is being typed, or else the value. One in units of `unit` is empty for 0.
+fn Panel.shown(p: Panel, path: str, unit: f64 = 0.0) -> str {
+    if p.typed.lookup(path) is .Some(t) { return t.clone() }
+    let v = p.value(path)
+    if v.is_array() { return in_line(words_in(v)) }
+    if unit == 0.0 { return as_text(v) }
+    let n = (v.as_f64() ?? 0.0) / unit
+    if n == 0.0 { "" } else if n == n.round() { "${n.to_i64()}" } else { "$n" }
+}
+
+fn Panel.text(p: Panel, path: str, label: str, note: str = "", hint: str = "") -> Row { field_row(path, label, note, .Text { now: p.shown(path), hint: hint.clone(), how: .Text, secret: false }) }
+
+fn Panel.secret(p: Panel, path: str, label: str, note: str = "") -> Row { field_row(path, label, note, .Text { now: p.shown(path), hint: "", how: .Text, secret: true }) }
+
+/// A number shown in units of `unit`, such as megabits. None is 0, for which the field shows `hint`.
+fn Panel.units(p: Panel, path: str, unit: f64, label: str, note: str = "", hint: str = "") -> Row { field_row(path, label, note, .Text { now: p.shown(path, unit), hint: hint.clone(), how: .Units(unit), secret: false }) }
+
+fn Panel.long(p: Panel, path: str, label: str, note: str = "") -> Row { field_row(path, label, note, .Long(p.shown(path))) }
+
+fn Panel.folder(p: Panel, path: str, label: str, note: str = "") -> Row { field_row(path, label, note, .Folder(p.str(path))) }
+
+fn Panel.pick(p: Panel, path: str, label: str, of: Vec<(str, str)>, note: str = "") -> Row { field_row(path, label, note, .Pick { now: p.str(path), of: of.clone(), how: .Text }) }
+
+/// Choices called what they are.
+fn plain(all: Vec<str>) -> Vec<(str, str)> { [(a.clone(), a.clone()) for a in all] }
+
+// ---------------------------------------------------------------- questions
+
+/// Something the user has to say yes to, with or without filling something in.
+pub struct Question {
+    title: str
+    text: str = ""
+    /// What the button that goes ahead says.
+    label: str
+    /// It takes something away for good.
+    bad: bool = false
+    blanks: Vec<Blank> = []
+    /// What happens then. `{0}` in a request or a change stands for what the first blank holds.
+    then: Vec<Msg>
+}
+
+/// `only` shows it while the first blank holds that.
+pub struct Blank { label: str, hint: str = "", value: str = "", kind: BlankKind = .Text, only: str = "" }
+
+pub enum BlankKind {
+    Text
+    Secret
+    /// A folder on the server; its list is in `State.folders`.
+    Folder
+    Pick(Vec<(str, str)>)
+}
+
+/// The folders in one on the server.
+pub struct Folders { at: str = "", list: Vec<str> = [], loading: bool = false, error: str = "" }
+
+fn ask(title: str, text: str, label: str, move then: Msg) -> Msg { Msg.Ask(Question { title: title.clone(), text: text.clone(), label: label.clone(), then: [move then] }) }
+
+/// Asks before something is taken away.
+fn warn(title: str, text: str, label: str, move then: Msg) -> Msg { Msg.Ask(Question { title: title.clone(), text: text.clone(), label: label.clone(), bad: true, then: [move then] }) }
+
+/// Asks for one line of text.
+fn ask_text(title: str, text: str, label: str, blank: str, value: str, move then: Msg) -> Msg {
+    Msg.Ask(Question { title: title.clone(), text: text.clone(), label: label.clone(), blanks: [Blank { label: blank.clone(), value: value.clone() }], then: [move then] })
+}
+
+/// `m` with what the blanks hold in place of `{0}`, `{1}` and so on.
+fn filled(m: Msg, blanks: Vec<Blank>) -> Msg {
+    match m {
+        .Call(c) => {
+            let all: Vec<Request> = []
+            for r in c.requests {
+                let (path, body) = (r.path.clone(), r.body.clone())
+                for i in 0..blanks.len() {
+                    // Choices are the app's own words and may be several parameters.
+                    path = path.replace("{$i}", if blanks[i].kind is .Pick(_) { blanks[i].value.clone() } else { escaped(blanks[i].value) })
+                    let json = quoted(blanks[i].value)
+                    body = body.replace("{$i}", json[1..json.len() - 1])
+                }
+                all.push(Request { method: r.method.clone(), path: move path, body: move body, kind: r.kind.clone() })
+            }
+            .Call(Call { requests: move all, ..c.clone() })
+        }
+        .Edit { path, how, text } => {
+            let json = how == .Json || how == .Add || how == .Merge
+            let t = text.clone()
+            for i in 0..blanks.len() {
+                let q = quoted(blanks[i].value)
+                t = t.replace("{$i}", if json { q[1..q.len() - 1].clone() } else { blanks[i].value.clone() })
+            }
+            .Edit { path: path.clone(), how, text: move t }
+        }
+        .Each { method, paths, said } => {
+            let all = [p.clone() for p in paths]
+            for i in 0..blanks.len() { for p in mut all { p = p.replace("{$i}", blanks[i].value) } }
+            .Each { method: method.clone(), paths: move all, said: said.clone() }
+        }
+        .PickFile(c) => if filled(.Call(c.clone()), blanks) is .Call(d) { .PickFile(d.clone()) } else { m.clone() }
+        .MakePin(_) => .MakePin(blanks[0].value.trim().clone())
+        .UsePin(_) => .UsePin(blanks[0].value.trim().clone())
+        _ => m.clone()
+    }
+}
+
+/// Something for the server to do. Afterwards the page is fetched again, or left. `missing` is what to say when it
+/// answers that there is no such thing.
+pub struct Call { requests: Vec<Request>, said: str = "", missing: str = "", leave: bool = false }
+
+fn call(method: str, path: str, said: str, body: str = "") -> Msg {
+    Msg.Call(Call { requests: [Request { method: method.clone(), path: path.clone(), body: body.clone() }], said: said.clone() })
+}
+
+/// `call` for something after which its page has nothing left to show.
+fn call_and_leave(method: str, path: str, said: str, body: str = "") -> Msg {
+    Msg.Call(Call { requests: [Request { method: method.clone(), path: path.clone(), body: body.clone() }], said: said.clone(), leave: true })
+}
+
+/// `c` with a file in its requests: `{0}` is all of it in base64, as is `{file}`, `{text}` its text, `{name}` its
+/// name and `{end}` what the name ends in, such as `srt`.
+pub fn with_file(c: Call, path: str, bytes: [u8]) -> Call {
+    let name = last_piece(path, "/")
+    let end = last_piece(name, ".").lower()
+    let kind = match end { "png" => "image/png", "webp" => "image/webp", "gif" => "image/gif", "svg" => "image/svg+xml", _ => "image/jpeg" }
+    let out: Vec<Request> = []
+    for r in c.requests {
+        let body = r.body.clone()
+        if body == "{text}" { body = std.text.from_utf8_lossy(bytes) } else {
+            let data = std.enc.base64_str(bytes, .Standard)
+            body = body.replace("{end}", end).replace("{0}", data).replace("{file}", data)
+        }
+        out.push(Request { method: r.method.clone(), path: r.path.replace("{name}", escaped(name)), body: move body, kind: if r.kind == "image" { kind.clone() } else { r.kind.clone() } })
+    }
+    Call { requests: move out, ..c.clone() }
+}
+
+fn show(name: str, id: str = "") -> Msg { Msg.Show { name: name.clone(), id: id.clone() } }
+
+// ---------------------------------------------------------------- the page's life
+
+/// Opens a page of rows. Going from one section to another replaces the page, so Back leads out of them all.
+fn State.show(mut s: State, name: str, id: str) {
+    let next = Page { kind: .Panel, panel: Panel { name: name.clone(), id: id.clone() } }
+    if !s.pages.is_empty() && s.page().kind == .Panel && is_section(name) && is_section(s.page().panel.name) {
+        let ix = s.top()
+        next.key = s.new_id()
+        s.pages[ix] = move next
+    } else {
+        let _ = s.push_page(move next)
+    }
+    s.fetch_docs(s.top(), false)
+}
+
+/// Fetches what a page needs and doesn't have, or everything again.
+fn State.fetch_docs(mut s: State, ix: u64, again: bool) {
+    let all = s.docs_of(s.pages[ix].panel)
+    let any_live = false
+    for d in all {
+        if d.live { any_live = true }
+        if d.path.is_empty() {
+            if !s.pages[ix].panel.has(d.name) && decoded<std.json.Value>(std.bytes.of_str(d.start)) is .Some(v) { s.pages[ix].panel.docs.insert(d.name.clone(), v.clone()) }
+            continue
+        }
+        if !again && s.pages[ix].panel.paths.lookup(d.name) == .Some("${d.path}${d.body}") { continue }
+        s.fetch_doc(ix, d)
+    }
+    s.pages[ix].panel.again_at = if any_live { .Some(s.now + LIVE_EVERY) } else { .None }
+}
+
+fn State.fetch_doc(mut s: State, ix: u64, d: Doc) {
+    let key = s.pages[ix].key
+    s.send(.Doc { page: key, name: d.name.clone(), text: d.text }, Request { method: if d.body.is_empty() { "GET" } else { "POST" }, path: d.path.clone(), body: d.body.clone() })
+    s.pages[ix].panel.paths.insert(d.name.clone(), "${d.path}${d.body}")
+    s.pages[ix].panel.newest.insert(d.name.clone(), s.last_id)
+}
+
+/// Fetches the shown page's live documents again when it is time.
+fn State.tick_panel(mut s: State) {
+    if s.pages.is_empty() || s.player.fills() { return }
+    let ix = s.top()
+    let .Some(at) = s.pages[ix].panel.again_at else { return }
+    if s.now < at { return }
+    s.pages[ix].panel.again_at = .Some(s.now + LIVE_EVERY)
+    for d in s.docs_of(s.pages[ix].panel) { if d.live && !s.is_asked(ix, d.name) { s.fetch_doc(ix, d) } }
+}
+
+/// Whether an answer about the document is still on its way.
+fn State.is_asked(s: State, ix: u64, name: str) -> bool {
+    if s.pages[ix].panel.newest.lookup(name) is .Some(id) { s.tags.contains(id) } else { false }
+}
+
+fn State.on_doc(mut s: State, id: u64, page: u64, name: str, text: bool, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    if s.pages[ix].panel.newest.lookup(name) != .Some(id) { return }
+    let v = if text { Option.Some(std.json.Value.Str { value: std.text.from_utf8_lossy(body) }) } else { decoded<std.json.Value>(body) }
+    let .Some(new) = v else { s.fail_doc(page, name, problem(UNREADABLE)); return }
+    s.pages[ix].panel.failed = ""
+    // What the user is changing right now stays.
+    if s.pages[ix].panel.is_changed(name) { return }
+    s.pages[ix].panel.docs.insert(name.clone(), new.clone())
+    // Some documents are known only once others are here.
+    s.fetch_docs(ix, false)
+}
+
+fn State.fail_doc(mut s: State, page: u64, name: str, why: str, gone: bool = false) {
+    let .Some(ix) = s.page_index(page) else { return }
+    if name.ends_with("?") {
+        // Such as lyrics that were just deleted.
+        if gone && !s.pages[ix].panel.is_changed(name) { let _ = s.pages[ix].panel.docs.remove(name) }
+        return
+    }
+    // It may be asked for again.
+    if !s.pages[ix].panel.has(name) { let _ = s.pages[ix].panel.paths.remove(name) }
+    s.pages[ix].panel.failed = why.clone()
+}
+
+/// Whether everything the page needs is here.
+pub fn State.has_docs(s: State, p: Panel) -> bool {
+    for d in s.docs_of(p) { if !p.has(d.name) && !d.extra() { return false } }
+    true
+}
+
+/// Documents a page does without when the server won't give them.
+fn Doc.extra(d: Doc) -> bool { d.name.ends_with("?") }
+
+// ---------------------------------------------------------------- saving and calling
+
+/// Sends what was changed.
+fn State.save(mut s: State) {
+    let ix = s.top()
+    if s.pages[ix].panel.saving > 0 { return }
+    let why = s.pages[ix].panel.missing()
+    if !why.is_empty() { s.toast(why); return }
+    let all = s.saves_of(s.pages[ix].panel)
+    s.pages[ix].panel.saving = all.len()
+    let key = s.pages[ix].key
+    for r in all { s.send(.Saved(key), r.clone()) }
+}
+
+fn State.on_saved(mut s: State, page: u64, why: str, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    s.pages[ix].panel.saving -= std.num.min<u64>(s.pages[ix].panel.saving, 1)
+    if !why.is_empty() { s.toast(why); return }
+    if s.pages[ix].panel.name == "new-user" && decoded<std.json.Value>(body) is .Some(made) && first_policy(s.pages[ix].panel, made) is .Some(r) {
+        s.pages[ix].panel.saving += 1
+        s.send(.Saved(page), r.clone())
+        return
+    }
+    if s.pages[ix].panel.saving > 0 { return }
+    s.pages[ix].panel.changed = []
+    s.pages[ix].panel.typed = Map.new()
+    s.say("Saved.")
+    if s.pages[ix].panel.name.starts_with("new-") {
+        if ix == s.top() { s.back() }
+        s.refresh()
+    } else {
+        s.home.stale = true
+        for n in 0..s.pages.len() { if n != ix { s.pages[n].stale = true; s.pages[n].outdated = true } }
+        s.fetch_docs(ix, true)
+    }
+    s.renew()
+}
+
+/// Asks again who the user is, what they chose and which libraries they see: any of it may just have changed.
+fn State.renew(mut s: State) {
+    let uid = s.uid()
+    s.send(.Me, Request.me())
+    s.send(.Wishes, Request.wishes(uid))
+    s.send(.Views, Request.views(uid))
+}
+
+/// Forgets what was changed.
+fn State.discard(mut s: State) {
+    let ix = s.top()
+    s.pages[ix].panel.changed = []
+    s.pages[ix].panel.typed = Map.new()
+    s.pages[ix].panel.open = ""
+    for d in s.docs_of(s.pages[ix].panel) { if d.path.is_empty() { let _ = s.pages[ix].panel.docs.remove(d.name) } }
+    s.fetch_docs(ix, true)
+}
+
+fn State.call(mut s: State, c: Call) {
+    let page = if s.pages.is_empty() { 0 } else { s.page().key }
+    for i in 0..c.requests.len() {
+        // Several requests are one thing to the user.
+        let last = i + 1 == c.requests.len()
+        s.send(.Called { page, said: if last { c.said.clone() } else { "" }, missing: c.missing.clone(), leave: c.leave && last }, c.requests[i].clone())
+    }
+}
+
+fn State.on_called(mut s: State, page: u64, said: str, leave: bool) {
+    if !said.is_empty() { s.say(said) }
+    if s.pages.is_empty() { return }
+    if leave && s.page().key == page { s.back() }
+    s.refresh_lists()
+    if s.page().kind == .Panel { s.renew() } else if s.page().kind != .Home { s.send(.Views, Request.views(s.uid())) }
+}
+
+/// Shows another side of the page, or looks something up on it.
+fn State.turn_to(mut s: State, side: str, query: str) {
+    let ix = s.top()
+    s.pages[ix].panel.side = side.clone()
+    s.pages[ix].panel.query = query.clone()
+    s.pages[ix].panel.open = ""
+    s.pages[ix].panel.more = 0
+    // The answer to another question is no answer to this one.
+    let _ = s.pages[ix].panel.docs.remove("found")
+    let _ = s.pages[ix].panel.paths.remove("found")
+    s.fetch_docs(ix, false)
+}
+
+fn State.edit(mut s: State, path: str, how: How, text: str) {
+    let ix = s.top()
+    s.pages[ix].panel.open = ""
+    if how == .Query { let side = s.pages[ix].panel.side.clone(); s.turn_to(side, text); return }
+    s.pages[ix].panel.edit(path, how, text)
+    if path.starts_with("app.") { s.take_prefs() }
+    // Which documents are needed may depend on it.
+    s.fetch_docs(ix, false)
+}
+
+/// Puts the user's libraries into the order `order`, a JSON list of their ids.
+fn State.reorder(mut s: State, order: str) {
+    let ix = s.top()
+    s.pages[ix].panel.put("user.Configuration.OrderedViews", .Some(order.clone()))
+    let all = s.pages[ix].panel.each("views")
+    let next: Vec<str> = []
+    for id in s.pages[ix].panel.words("user.Configuration.OrderedViews") { for v in all { if word(v, "Id") == id { next.push(std.json.encode(v)) } } }
+    s.pages[ix].panel.put("views.Items", .Some("[${std.text.join(next, ",")}]"))
+}
+
+/// Whether carrying out `m` would throw away what the user changed on this page.
+fn State.would_lose_changes(s: State, m: Msg) -> bool {
+    if s.pages.is_empty() || s.page().kind != .Panel || s.page().panel.changed.is_empty() || s.question.is_some() { return false }
+    match m { .Show { .. } | .Back | .GoHome | .GoSearch | .Open(_) | .SwitchTo(_) | .AddAccount | .SignOut => true, .Typed { field, .. } => field == .Search, _ => false }
+}
+
+fn State.would_lose_changes_to(s: State, all: Vec<Msg>) -> bool {
+    for m in all { if s.would_lose_changes(m) { return true } }
+    false
+}
+
+/// A moment in the past in few words, such as `5 min ago` or `23 Dec 2026`.
+pub fn State.when(s: State, iso: str) -> str {
+    let at = unix(iso)
+    if at <= 0 { return "never" }
+    let gone = s.wall - at
+    if gone < 60 { "just now" } else if gone < 3600 { "${gone / 60} min ago" } else if gone < 86400 { "${gone / 3600} h ago" } else if gone < 172800 { "yesterday" } else { date_text(iso) }
+}
+
+// ---------------------------------------------------------------- answering
+
+fn State.ask(mut s: State, move q: Question) {
+    s.question = .Some(move q)
+    s.blank = .None
+    s.want_focus = s.question_field()
+    if s.question is .Some(x) { for b in x.blanks { if b.kind is .Folder { s.list_folders(b.value.clone()); break } } }
+}
+
+/// Shows the folders in `at`, or the disks.
+fn State.list_folders(mut s: State, at: str) {
+    s.folders = Folders { at: at.clone(), loading: true }
+    let request = if at.is_empty() { Request { path: "/Environment/Drives" } } else { Request.get("/Environment/DirectoryContents", [("path", at.clone()), ("includeDirectories", "true")]) }
+    s.send(.Folders(at.clone()), move request)
+}
+
+fn State.on_folders(mut s: State, at: str, body: [u8]) {
+    if s.folders.at != at { return }
+    s.folders.loading = false
+    let .Some(v) = decoded<std.json.Value>(body) else { return }
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(word(x, "Path")) } }
+    out.sort()
+    s.folders.list = move out
+}
+
+/// The folder a folder is in, "" above the topmost ones.
+fn folder_above(at: str) -> str {
+    let sep = if at.contains("\\") { "\\" } else { "/" }
+    let parts = [p.clone() for p in at.split(sep) if !p.is_empty()]
+    if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+    if parts.is_empty() { return if at.starts_with("/") && at.len() > 1 { "/" } else { "" } }
+    if at.starts_with("/") { "/${std.text.join(parts, "/")}" } else { std.text.join(parts, sep) }
+}
+
+fn State.on_blank(mut s: State, n: u64, text: str) {
+    let .Some(q) = s.question else { return }
+    if n >= q.blanks.len() { return }
+    let next = q.clone()
+    next.blanks[n].value = text.clone()
+    let into = next.blanks[n].kind is .Folder
+    s.question = .Some(move next)
+    s.blank = .None
+    if into { s.list_folders(text) }
+}

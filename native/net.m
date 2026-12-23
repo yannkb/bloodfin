@@ -54,13 +54,14 @@ static void finish_error(uint64_t ident, NSError *err) { finish(ident, (int32_t)
     int32_t status = (int32_t)((NSHTTPURLResponse *)t.response).statusCode;
     NSString *to;
     @synchronized(replies) { to = self.to[@(ident)]; }
+    NSString *size = [NSString stringWithFormat:@"%lld", t.countOfBytesReceived];
     // The file is gone when this returns, so it is moved here.
     if (status >= 200 && status < 300) {
         NSError *err;
         [NSFileManager.defaultManager removeItemAtPath:to error:nil];
         if (![NSFileManager.defaultManager moveItemAtURL:at toURL:[NSURL fileURLWithPath:to] error:&err]) status = JF_DISK_ERROR;
     }
-    finish(ident, status, nil, 0, 0);
+    finish(ident, status, [size dataUsingEncoding:NSUTF8StringEncoding], 0, 0);
 }
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)err {
     uint64_t ident = (uint64_t)t.taskDescription.longLongValue;
@@ -196,7 +197,9 @@ static NSData *decoded(NSData *data, bool whole, uint32_t *w, uint32_t *h) {
 
 static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
     if (!r) { finish(ident, (int32_t)NSURLErrorBadURL, nil, 0, 0); return; }
-    start(ident, [pictures dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+    // The cache keeps a request's headers beside its picture, in clear.
+    NSURLSession *by = [r valueForHTTPHeaderField:@"Authorization"] ? api : pictures;
+    start(ident, [by dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         if (err.code == NSURLErrorCancelled) {
             @synchronized(replies) { [live removeObjectForKey:@(ident)]; }
             return;
@@ -243,13 +246,15 @@ void jf_sheet_start(uint64_t ident, const uint8_t *url, size_t url_len, const ui
                 s.h = CGImageGetHeight(img);
                 s.px = drawn(img, s.w, s.h, CGRectMake(0, 0, s.w, s.h));
                 CGImageRelease(img);
+            }
+            if (s.px) {
                 @synchronized(replies) {
                     if (!sheets) sheets = [NSMutableArray array];
                     [sheets addObject:s];
                     if (sheets.count > 2) [sheets removeObjectAtIndex:0];
                 }
             }
-            finish(ident, img ? 200 : JF_BAD_PICTURE, nil, 0, 0);
+            finish(ident, s.px ? 200 : JF_BAD_PICTURE, nil, 0, 0);
         });
     }
 }

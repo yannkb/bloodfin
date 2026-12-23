@@ -6,7 +6,7 @@ fn clip(id: str) -> Item { Item { id: id.clone(), name: "Clip $id", kind: "Video
 /// Four clips, the second of which plays.
 fn four() -> State {
     let s = signed_in()
-    s.play_list([clip("a"), clip("b"), clip("c"), clip("d")], 1, false, true)
+    s.play_list([clip("a"), clip("b"), clip("c"), clip("d")], 1, false, .None)
     opens(mut s)
     s
 }
@@ -113,13 +113,79 @@ test "a title removed from the list is no longer opened early" {
 
 test "playing a series plays what is in it" {
     let s = signed_in()
-    s.home.resume = [Item { id: "s", name: "Show", kind: "Series" }]
+    s.home.shelves = [Shelf { key: "resume", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
     act(mut s, .Play { id: "s", resume: true })
     assert sent(s, "/Items?").contains("parentId=s") && sent(s, "/Items?").contains("sortBy=ParentIndexNumber")
     assert answer(mut s, "/Items?", 200, list_json([episode_json(1, 0), episode_json(2, 0)], 2))
     assert s.player.item.id == "e1" && s.queue.is_list() && s.player.next.is_some()
     let empty = signed_in()
-    empty.home.resume = [Item { id: "s", name: "Show", kind: "Series" }]
+    empty.home.shelves = [Shelf { key: "resume", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
     act(mut empty, .Play { id: "s", resume: true })
     assert answer(mut empty, "/Items?", 200, list_json([], 0)) && !empty.player.is_open() && empty.toasts.len() == 1
+}
+
+/// Episode 2 of 3 plays by itself, with nobody touching anything.
+fn left_alone(most: u64) -> State {
+    let s = episode_two()
+    s.prefs.still_there = most
+    start_film(mut s, 1800.0)
+    s
+}
+
+test "after several episodes on their own it asks if anyone is there" {
+    let s = left_alone(2)
+    s.unattended = 1
+    plays_at(mut s, 1799.9)
+    ends(mut s)
+    assert s.player.asks && s.player.item.id == "e2" && s.unattended == 1
+    // The server knows at once that this one was seen.
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+    assert !s.player.shows_spinner(s.now)
+    press(mut s, .Toggle)
+    assert s.player.item.id == "e3" && !s.player.asks && s.unattended == 0
+}
+
+test "a sign of someone starts the count anew" {
+    let s = left_alone(2)
+    s.unattended = 1
+    press(mut s, .VolumeBy(5.0))
+    plays_at(mut s, 1799.9)
+    ends(mut s)
+    assert !s.player.asks && s.player.item.id == "e3" && s.unattended == 1
+}
+
+fn trailer(id: str) -> str { "{\"Id\":\"$id\",\"Name\":\"Trailer $id\",\"Type\":\"Trailer\",\"RunTimeTicks\":600000000}" }
+
+test "trailers come before a film that starts from its beginning" {
+    let s = in_a_list()
+    s.prefs.trailers = true
+    act(mut s, .Play { id: "m", resume: true })
+    assert !s.player.is_open()
+    assert answer(mut s, "/Items/m/Intros", 200, list_json([trailer("t1"), trailer("t2")], 2))
+    assert s.player.item.id == "t1" && s.queue.is_before()
+    assert answer(mut s, "/Items/t1/PlaybackInfo", 200, FILE)
+    start_film(mut s, 60.0)
+    assert s.skip_label() == "Skip Trailer" && !s.offers_next()
+    press(mut s, .Skip)
+    assert s.player.item.id == "t2"
+    assert answer(mut s, "/Items/t2/PlaybackInfo", 200, FILE)
+    start_film(mut s, 60.0)
+    plays_at(mut s, 59.9)
+    ends(mut s)
+    // The film is alone from here on, as if there had been none.
+    assert s.player.item.id == "m" && s.player.position == 0.0 && !s.queue.is_list() && !s.queue.is_before()
+}
+
+test "without any trailers the film starts at once" {
+    let s = in_a_list()
+    s.prefs.trailers = true
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/Items/m/Intros", 404, "")
+    assert s.player.item.id == "m" && s.queue.items.is_empty()
+    act(mut s, .Escape)
+    // Going on with one that was begun needs no show before it.
+    s.marks = Map.new()
+    s.each_copy("m") { mut d => d.playback_position_ticks = 9000000000 }
+    act(mut s, .Play { id: "m", resume: true })
+    assert waiting(s, "/Intros") == 0 && s.player.item.id == "m"
 }

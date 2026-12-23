@@ -1,0 +1,303 @@
+/// Which pages of rows there are: what each needs from the server, what it shows and what saving it sends.
+namespace bloodfin
+
+/// A page listed at the side of the settings.
+pub struct Section { name: str, label: str, symbol: str }
+
+fn section(name: str, label: str, symbol: str) -> Section { Section { name: name.clone(), label: label.clone(), symbol: symbol.clone() } }
+
+/// The pages at the side, in groups under a heading.
+pub fn State.sections(s: State) -> Vec<(str, Vec<Section>)> {
+    let out: Vec<(str, Vec<Section>)> = [
+        ("You", [
+            section("profile", "Profile", "person.crop.circle"), section("home-screen", "Home Screen", "house"), section("playing", "Playback", "play.rectangle"),
+            section("subtitles", "Subtitles", "captions.bubble"), section("app", "This App", "macwindow"),
+        ])
+    ]
+    if !s.me.policy.is_administrator { return out }
+    out.push(("Server", [
+        section("overview", "Overview", "gauge.with.dots.needle.33percent"), section("general", "General", "gearshape"), section("branding", "Branding", "paintbrush"),
+        section("users", "Users", "person.2"), section("devices", "Devices", "laptopcomputer.and.iphone"), section("activity", "Activity", "list.bullet.rectangle"),
+    ]))
+    out.push(("Libraries", [
+        section("libraries", "Libraries", "folder"), section("display", "Display", "rectangle.grid.2x2"), section("metadata", "Metadata", "tag"), section("nfo", "NFO Files", "doc.text"),
+    ]))
+    out.push(("Playback", [
+        section("transcoding", "Transcoding", "cpu"), section("resuming", "Resuming", "playpause"), section("streaming", "Streaming", "antenna.radiowaves.left.and.right"),
+        section("trickplay", "Trickplay", "photo.stack"),
+    ]))
+    out.push(("Live TV", [section("tuners", "Tuners & Guide", "tv"), section("recording", "Recording", "record.circle")]))
+    out.push(("Advanced", [
+        section("plugins", "Plugins", "puzzlepiece.extension"), section("tasks", "Scheduled Tasks", "clock.arrow.2.circlepath"), section("networking", "Networking", "network"),
+        section("keys", "API Keys", "key"), section("backups", "Backups", "externaldrive.badge.timemachine"), section("logs", "Logs", "doc.plaintext"),
+    ]))
+    out
+}
+
+const SECTIONS: [str; 27] = [
+    "profile", "home-screen", "playing", "subtitles", "app", "overview", "general", "branding", "users", "devices", "activity", "libraries", "display", "metadata", "nfo", "transcoding", "resuming",
+    "streaming", "trickplay", "tuners", "recording", "plugins", "tasks", "networking", "keys", "backups", "logs",
+]
+
+fn is_section(name: str) -> bool { among(SECTIONS, name) }
+
+/// The section a page belongs to, so the list at the side can show where the user is.
+pub fn section_of(name: str) -> str {
+    match name {
+        "user" | "new-user" => "users"
+        "library" | "new-library" => "libraries"
+        "tuner" | "new-tuner" | "guide" | "new-guide" | "channels" => "tuners"
+        "plugin" | "plugin-settings" => "plugins"
+        "task" | "new-trigger" => "tasks"
+        "log" => "logs"
+        "new-backup" => "backups"
+        _ => name.clone()
+    }
+}
+
+/// How many entries of a long list a page asks for.
+fn Panel.most(p: Panel) -> u64 { 60 * (p.more + 1) }
+
+/// The documents a page needs. A name with a `?` is of one it can do without.
+fn State.docs_of(s: State, p: Panel) -> Vec<Doc> {
+    let uid = s.uid()
+    let config = doc("config", "/System/Configuration")
+    match p.name {
+        // The user's own
+        "profile" => [doc("user", "/Users/$uid")]
+        "home-screen" => [s.app_doc(), doc("user", "/Users/$uid"), doc("prefs", "/DisplayPreferences/usersettings?userId=$uid&client=emby"), doc("views", "/UserViews?userId=$uid&includeHidden=true")]
+        "playing" => [s.app_doc(), doc("user", "/Users/$uid"), doc("cultures", "/Localization/Cultures")]
+        "subtitles" => [s.app_doc(), doc("user", "/Users/$uid"), doc("cultures", "/Localization/Cultures")]
+        "app" => [s.app_doc()]
+
+        // The server
+        "overview" => [
+            live("info", "/System/Info"), live("tasks", "/ScheduledTasks?isHidden=false"), live("sessions", "/Sessions?activeWithinSeconds=960"), doc("counts", "/Items/Counts")
+            doc("storage?", "/System/Info/Storage"), doc("log?", "/System/ActivityLog/Entries?limit=8"),
+        ]
+        "general" => [config, doc("languages", "/Localization/Options")]
+        "branding" => [doc("branding", "/System/Configuration/branding")]
+        "users" => [doc("users", "/Users")]
+        "user" => [
+            doc("user", "/Users/${p.id}"), doc("folders", "/Library/MediaFolders?isHidden=false"), doc("channels?", "/Channels"), doc("devices?", "/Devices")
+            doc("ratings", "/Localization/ParentalRatings"), doc("logins?", "/Auth/Providers"), doc("resets?", "/Auth/PasswordResetProviders"),
+        ]
+        "new-user" => [draft("draft", "{\"Name\":\"\",\"Password\":\"\",\"All\":true,\"Folders\":[]}"), doc("folders", "/Library/MediaFolders?isHidden=false"), doc("users", "/Users")]
+        "devices" => [doc("devices", "/Devices")]
+        "activity" => {
+            let whose = match p.side { "users" => "&hasUserId=true", "server" => "&hasUserId=false", _ => "" }
+            [doc("log", "/System/ActivityLog/Entries?limit=${p.most()}$whose")]
+        }
+
+        "libraries" => [live("folders", "/Library/VirtualFolders")]
+        "library" => {
+            let out = [live("folders", "/Library/VirtualFolders"), doc("cultures", "/Localization/Cultures"), doc("countries", "/Localization/Countries")]
+            if p.library() is .Some(at) { out.push(doc("options", "/Libraries/AvailableOptions?isNewLibrary=false${of_type(p.str("$at.CollectionType"))}")) }
+            out
+        }
+        "new-library" => {
+            let kind = p.str("draft.Type")
+            [doc("folders", "/Library/VirtualFolders"), draft("draft", "{\"Type\":\"movies\",\"Name\":\"\",\"Paths\":[]}"), doc("options", "/Libraries/AvailableOptions?isNewLibrary=true${of_type(if p.has("draft") { kind } else { "movies" })}")]
+        }
+        "display" => [config, doc("metadata", "/System/Configuration/metadata")]
+        "metadata" => [config, doc("cultures", "/Localization/Cultures"), doc("countries", "/Localization/Countries")]
+        "nfo" => [doc("xbmcmetadata", "/System/Configuration/xbmcmetadata"), doc("users", "/Users")]
+
+        "transcoding" => [doc("encoding", "/System/Configuration/encoding")]
+        "resuming" | "streaming" | "trickplay" => [config]
+
+        "tuners" => [doc("livetv", "/System/Configuration/livetv"), live("tasks", "/ScheduledTasks?isHidden=false")]
+        "tuner" => [doc("livetv", "/System/Configuration/livetv")]
+        "new-tuner" => [
+            draft("draft", "{\"Type\":\"m3u\",\"Url\":\"\",\"FriendlyName\":\"\",\"UserAgent\":\"\",\"TunerCount\":0,\"FallbackMaxStreamingBitrate\":30000000,\"ImportFavoritesOnly\":false,\"AllowHWTranscoding\":true,\"AllowFmp4TranscodingContainer\":false,\"AllowStreamSharing\":true,\"EnableStreamLooping\":false,\"IgnoreDts\":true,\"ReadAtNativeFramerate\":false}")
+            doc("found?", "/LiveTv/Tuners/Discover?newDevicesOnly=true"),
+        ]
+        "guide" => [doc("livetv", "/System/Configuration/livetv"), doc("countries?", "/LiveTv/ListingProviders/SchedulesDirect/Countries")]
+        "new-guide" => [draft("draft", "{\"Type\":\"xmltv\",\"Path\":\"\",\"EnableAllTuners\":true,\"EnabledTuners\":[],\"KidsCategories\":[\"kids\",\"family\",\"children\"],\"NewsCategories\":[\"news\",\"journalism\",\"documentary\"],\"SportsCategories\":[\"sports\",\"football\",\"basketball\",\"baseball\"],\"MovieCategories\":[\"movie\"]}"), doc("livetv", "/System/Configuration/livetv")]
+        "channels" => [doc("mapping", "/LiveTv/ChannelMappingOptions?providerId=${p.id}")]
+        "recording" => [doc("livetv", "/System/Configuration/livetv")]
+        "timer" => [doc("timer", "/LiveTv/Timers/${p.id}")]
+        "series-timer" => [doc("timer", "/LiveTv/SeriesTimers/${p.id}")]
+
+        "plugins" => match p.side {
+            "catalog" => [doc("plugins", "/Plugins"), doc("packages", "/Packages")]
+            "sources" => [doc("repos", "/Repositories")]
+            _ => [doc("plugins", "/Plugins"), doc("info", "/System/Info")]
+        }
+        "plugin" => [doc("plugins", "/Plugins"), doc("packages?", "/Packages"), doc("info", "/System/Info"), doc("pages?", "/web/ConfigurationPages")]
+        "plugin-settings" => [doc("settings", "/Plugins/${p.id}/Configuration"), doc("plugins", "/Plugins")]
+        "tasks" => [live("tasks", "/ScheduledTasks?isHidden=false")]
+        "task" => [live("task", "/ScheduledTasks/${p.id}")]
+        "new-trigger" => [doc("task", "/ScheduledTasks/${p.id}"), draft("draft", "{\"Type\":\"DailyTrigger\",\"DayOfWeek\":\"Sunday\",\"TimeOfDayTicks\":0,\"IntervalTicks\":864000000000,\"MaxRuntimeTicks\":0}")]
+        "networking" => [doc("network", "/System/Configuration/network")]
+        "keys" => [doc("keys", "/Auth/Keys")]
+        "backups" => [doc("backups", "/Backup")]
+        "new-backup" => [draft("draft", "{\"Database\":true,\"Metadata\":false,\"Subtitles\":false,\"Trickplay\":false}")]
+        "logs" => [doc("logs", "/System/Logs"), config]
+        "log" => [Doc { text: true, ..live("log", "/System/Logs/Log?name=${escaped(p.id)}") }]
+        _ => s.title_docs(p)
+    }
+}
+
+fn of_type(kind: str) -> str { if kind.is_empty() || kind == "mixed" { "" } else { "&libraryContentType=$kind" } }
+
+/// What a page shows once its documents are here.
+pub fn State.rows_of(s: State, p: Panel) -> Vec<Row> {
+    match p.name {
+        "profile" => s.profile_rows(p)
+        "home-screen" => s.home_screen_rows(p)
+        "playing" => s.playing_rows(p)
+        "subtitles" => s.subtitle_rows(p)
+        "app" => s.app_rows(p)
+
+        "overview" => s.overview_rows(p)
+        "general" => general_rows(p)
+        "branding" => branding_rows(p)
+        "users" => s.users_rows(p)
+        "user" => s.user_rows(p)
+        "new-user" => new_user_rows(p)
+        "devices" => s.devices_rows(p)
+        "activity" => s.activity_rows(p)
+
+        "libraries" => libraries_rows(p)
+        "library" => library_rows(p)
+        "new-library" => new_library_rows(p)
+        "display" => display_rows(p)
+        "metadata" => metadata_rows(p)
+        "nfo" => nfo_rows(p)
+
+        "transcoding" => transcoding_rows(p)
+        "resuming" => resuming_rows(p)
+        "streaming" => streaming_rows(p)
+        "trickplay" => trickplay_rows(p)
+
+        "tuners" => tuners_rows(p)
+        "tuner" => tuner_rows(p, "livetv.TunerHosts.${p.id}")
+        "new-tuner" => tuner_rows(p, "draft")
+        "guide" => guide_rows(p, "livetv.ListingProviders.${p.id}")
+        "new-guide" => guide_rows(p, "draft")
+        "channels" => channels_rows(p)
+        "recording" => recording_rows(p)
+        "timer" => s.timer_rows(p)
+        "series-timer" => s.series_timer_rows(p)
+
+        "plugins" => plugins_rows(p)
+        "plugin" => s.plugin_rows(p)
+        "plugin-settings" => plugin_settings_rows(p)
+        "tasks" => s.tasks_rows(p)
+        "task" => s.task_rows(p)
+        "new-trigger" => new_trigger_rows(p)
+        "networking" => networking_rows(p)
+        "keys" => s.keys_rows(p)
+        "backups" => s.backups_rows(p)
+        "new-backup" => new_backup_rows(p)
+        "logs" => s.logs_rows(p)
+        "log" => log_rows(p)
+        _ => s.title_rows(p)
+    }
+}
+
+pub fn State.title_of(s: State, p: Panel) -> str {
+    match p.name {
+        "user" => p.str("user.Name")
+        "library" => p.id.clone()
+        "tuner" => "Tuner"
+        "guide" => "Guide Source"
+        "timer" | "series-timer" => p.str("timer.Name")
+        "channels" => "Channels"
+        "plugin" | "plugin-settings" => p.plugin_name()
+        "task" => p.str("task.Name")
+        "log" => p.id.clone()
+        "new-user" => "New User"
+        "new-library" => "New Library"
+        "new-tuner" => "New Tuner"
+        "new-guide" => "New Guide Source"
+        "new-trigger" => "New Trigger"
+        "new-backup" => "New Backup"
+        _ => {
+            for (_, all) in s.sections() { for x in all { if x.name == p.name { return x.label.clone() } } }
+            s.title_title(p)
+        }
+    }
+}
+
+/// What the button at the bottom of a page that makes something says.
+pub fn Panel.save_label(p: Panel) -> str { match p.name { "new-user" | "new-library" | "new-backup" => "Create", "new-tuner" | "new-guide" | "new-trigger" => "Add", _ => "Save" } }
+
+// ---------------------------------------------------------------- saving
+
+/// What still has to be put right before the page can be saved, or "". The server refuses without saying why.
+fn Panel.missing(p: Panel) -> str {
+    let name: str = p.str(if p.name == "user" { "user.Name" } else { "draft.Name" }).trim()
+    match p.name {
+        "new-user" | "user" => {
+            if name.is_empty() { return "Give the user a name." }
+            for c in name.chars() { if !is_name_sign(c) { return "A name may only have letters, digits, spaces and - _ . @ + '" } }
+            if p.name == "new-user" { for u in p.each("users") { if word(u, "Name").lower() == name.lower() { return "There is already a user called ${word(u, "Name")}." } } }
+        }
+        "new-library" => {
+            if name.is_empty() { return "Give the library a name." }
+            for f in p.each("folders") { if word(f, "Name").lower() == name.lower() { return "There is already a library called ${word(f, "Name")}." } }
+            if p.count("draft.Paths") == 0 { return "Add at least one folder." }
+        }
+        "new-tuner" => if p.str("draft.Url").trim().is_empty() { return "Say where the tuner or its channel list is." }
+        "new-guide" => if p.str("draft.Type") == "xmltv" && p.str("draft.Path").trim().is_empty() { return "Say where the guide is." }
+        _ => {}
+    }
+    ""
+}
+
+/// Signs the server allows in the names of users. It counts letters of every language.
+fn is_name_sign(c: u32) -> bool { c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '-' || c == '_' || c == '.' || c == '@' || c == '+' || c == '\'' }
+
+fn posted(path: str, p: Panel, value: str) -> Request { Request { method: "POST", path: path.clone(), body: std.json.encode(p.value(value)) } }
+
+/// The requests that bring what was changed to the server.
+fn State.saves_of(s: State, p: Panel) -> Vec<Request> {
+    let made = s.saves_of_new(p)
+    if !made.is_empty() { return made }
+    let out: Vec<Request> = []
+    if p.is_changed("config") { out.push(posted("/System/Configuration", p, "config")) }
+    for name in ["encoding", "network", "xbmcmetadata", "livetv", "metadata"] { if p.is_changed(name) { out.push(posted("/System/Configuration/$name", p, name)) } }
+    if p.is_changed("branding") { out.push(posted("/System/Configuration/Branding", p, "branding")) }
+    let user = p.str("user.Id")
+    if p.is_changed("user.Policy") { out.push(posted("/Users/$user/Policy", p, "user.Policy")) }
+    if p.is_changed("user.Configuration") { out.push(posted("/Users/Configuration?userId=$user", p, "user.Configuration")) }
+    if p.is_changed("user.Name") { out.push(posted("/Users?userId=$user", p, "user")) }
+    if p.is_changed("prefs") { out.push(posted("/DisplayPreferences/usersettings?userId=${s.uid()}&client=emby", p, "prefs")) }
+    if p.is_changed("repos") { out.push(posted("/Repositories", p, "repos")) }
+    if p.is_changed("settings") { out.push(posted("/Plugins/${p.id}/Configuration", p, "settings")) }
+    if p.is_changed("task.Triggers") { out.push(posted("/ScheduledTasks/${p.id}/Triggers", p, "task.Triggers")) }
+    if p.is_changed("timer") { out.push(posted(if p.name == "timer" { "/LiveTv/Timers/${p.id}" } else { "/LiveTv/SeriesTimers/${p.id}" }, p, "timer")) }
+    if p.is_changed("item") { out.push(edited_title(p)) }
+    if p.is_changed("folders") && p.library() is .Some(at) {
+        out.push(Request { method: "POST", path: "/Library/VirtualFolders/LibraryOptions", body: "{\"Id\":${quoted(p.str("$at.ItemId"))},\"LibraryOptions\":${std.json.encode(p.value("$at.LibraryOptions"))}}" })
+    }
+    out
+}
+
+fn State.saves_of_new(s: State, p: Panel) -> Vec<Request> {
+    match p.name {
+        "new-user" => [Request { method: "POST", path: "/Users/New", body: "{\"Name\":${quoted(p.str("draft.Name").trim())},\"Password\":${quoted(p.str("draft.Password"))}}" }]
+        "new-library" => [new_library(p)]
+        "tuner" => [posted("/LiveTv/TunerHosts", p, "livetv.TunerHosts.${p.id}")]
+        "new-tuner" => [posted("/LiveTv/TunerHosts", p, "draft")]
+        "guide" => [posted("/LiveTv/ListingProviders?validateListings=true", p, "livetv.ListingProviders.${p.id}")]
+        "new-guide" => [posted("/LiveTv/ListingProviders?validateListings=true${if p.str("draft.Type") == "SchedulesDirect" { "&validateLogin=true" } else { "" }}", p, "draft")]
+        "new-trigger" => [new_trigger(p)]
+        "new-backup" => [posted("/Backup/Create", p, "draft")]
+        "channels" => [Request { method: "POST", path: "/LiveTv/ChannelMappings", body: "{\"ProviderId\":${quoted(p.id)},\"TunerChannelId\":${quoted(tuner)},\"ProviderChannelId\":${quoted(guide)}}" } for (tuner, guide) in p.new_mappings()]
+        _ => []
+    }
+}
+
+/// The policy a user just made should have, for the libraries picked: the server lets a new one see none.
+fn first_policy(p: Panel, made: std.json.Value) -> Option<Request> {
+    let id = word(made, "Id")
+    if id.is_empty() { return .None }
+    let q = Panel { docs: Map.new() }
+    q.docs.insert("policy", dig(made, ["Policy"], 0))
+    q.put("policy.EnableAllFolders", .Some(if p.is_on("draft.All") { "true" } else { "false" }))
+    q.put("policy.EnabledFolders", .Some(std.json.encode(if p.is_on("draft.All") { [] } else { p.words("draft.Folders") })))
+    .Some(posted("/Users/$id/Policy", q, "policy"))
+}

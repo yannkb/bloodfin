@@ -1,0 +1,365 @@
+/// The server itself: how it is doing, who uses it, its network, keys, backups, logs and tasks.
+namespace bloodfin
+
+// ---------------------------------------------------------------- overview
+
+fn State.overview_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Fact { name: "Version", value: "${p.str("info.ProductName")} ${p.str("info.Version")}" }, Row.Fact { name: "Address", value: p.str("info.LocalAddress") }]
+    if p.is_on("info.HasPendingRestart") { out.push(.Note("Something was changed that needs a restart of the server.")) }
+    out.push(.Buttons([
+        main_knob("Scan All Libraries", "arrow.triangle.2.circlepath", call("POST", "/Library/Refresh", "The scan has started."))
+        knob("Restart", "arrow.clockwise", warn("Restart the server?", "Whatever is playing stops, on every device.", "Restart", call("POST", "/System/Restart", "The server is restarting.")))
+        knob("Shut Down", "power", warn("Shut the server down?", "It can only be started again on the machine it runs on.", "Shut Down", call("POST", "/System/Shutdown", "The server is shutting down.")))
+    ]))
+    out.push(.Tiles([(p.str("counts.$key"), label.clone()) for (key, label) in [
+        ("MovieCount", "Movies"), ("SeriesCount", "Shows"), ("EpisodeCount", "Episodes"), ("AlbumCount", "Albums"), ("SongCount", "Songs"), ("MusicVideoCount", "Music videos"), ("BookCount", "Books")
+    ] if p.number("counts.$key") > 0.0]))
+
+    let sessions = p.each("sessions")
+    out.push(.Head("Active Devices"))
+    if sessions.is_empty() { out.push(.Note("Nobody is using the server right now.")) }
+    for x in sessions { out.push(.Line(s.session_line(x))) }
+
+    let running = [t.clone() for t in p.each("tasks") if word(t, "State") != "Idle"]
+    if !running.is_empty() { out.push(.Head("Running Tasks")) }
+    for t in running { out.push(.Line(s.task_line(t))) }
+
+    let log = p.each("log?")
+    if !log.is_empty() {
+        out.push(.Head("Latest Activity"))
+        for e in log { out.push(.Line(s.log_line(e))) }
+        out.push(.Buttons([knob("All Activity", "", show("activity"))]))
+    }
+
+    out.push(.Head("Storage"))
+    let seen: Vec<str> = []
+    for l in p.each("storage?.Libraries") { for i in 0..dig(l, ["Folders"], 0).len() { storage_line(mut out, mut seen, dig(l, ["Folders", "$i"], 0), word(l, "Name")) } }
+    for (key, label) in [("ProgramDataFolder", "Server data"), ("CacheFolder", "Cache"), ("InternalMetadataFolder", "Metadata"), ("TranscodingTempFolder", "Converted video"), ("LogFolder", "Logs")] {
+        storage_line(mut out, mut seen, p.value("storage?.$key"), label)
+    }
+    out
+}
+
+/// One line for each disk, named after the first thing found on it.
+fn storage_line(mut out: Vec<Row>, mut seen: Vec<str>, f: std.json.Value, label: str) {
+    let (free, used) = (amount(f, "FreeSpace"), amount(f, "UsedSpace"))
+    if free + used <= 0.0 { return }
+    let disk = word(f, "DeviceId")
+    if disk.is_empty() { disk = "$free$used" }
+    if seen.contains(disk) { return }
+    seen.push(move disk)
+    out.push(.Line(Line { title: label.clone(), detail: "${size_text(free.to_i64())} free of ${size_text((free + used).to_i64())} · ${word(f, "Path")}", symbol: "internaldrive", part: .Some(used / (free + used)), bad: free / (free + used) < 0.05 }))
+}
+
+/// A device that is connected, what it plays, and what can be done about that.
+fn State.session_line(s: State, x: std.json.Value) -> Line {
+    let id = word(x, "Id")
+    let who = word(x, "UserName")
+    let what = "${word(x, "Client")} ${word(x, "ApplicationVersion")}"
+    let title = if who.is_empty() { word(x, "DeviceName") } else { "$who on ${word(x, "DeviceName")}" }
+    let out = Line { title: move title, detail: "$what · ${s.when(word(x, "LastActivityDate"))}", symbol: "laptopcomputer" }
+    let mine = word(x, "DeviceId") == s.prefs.device_id
+    if dig(x, ["NowPlayingItem"], 0) is .Object { .. } && decoded<Item>(std.bytes.of_str(std.json.encode(dig(x, ["NowPlayingItem"], 0)))) is .Some(i) {
+        let at = amount(x, "PlayState.PositionTicks") / TICKS
+        let paused = is_so(x, "PlayState.IsPaused")
+        let how = match word(x, "PlayState.PlayMethod") { "Transcode" => " · ${converting(x)}", "DirectStream" => " · repackaged", _ => " · as it is" }
+        let name = if i.is("Episode") { "${i.card_title()} ${i.card_detail()}" } else { i.name.clone() }
+        out.detail = "$name · ${if paused { "paused at " } else { "" }}${clock_text(at)} of ${clock_text(i.seconds())}$how"
+        out.symbol = i.symbol()
+        out.picture = i.still()
+        if i.seconds() > 0.0 { out.part = .Some(at / i.seconds()) }
+        if !mine {
+            out.buttons.push(knob(if paused { "Resume" } else { "Pause" }, if paused { "play.fill" } else { "pause.fill" }, call("POST", "/Sessions/$id/Playing/PlayPause", "")))
+            out.buttons.push(knob("Stop", "stop.fill", call("POST", "/Sessions/$id/Playing/Stop", "")))
+        }
+    }
+    if !mine && dig(x, ["SupportedCommands"], 0).len() > 0 && words_in(dig(x, ["SupportedCommands"], 0)).contains("DisplayMessage") {
+        out.buttons.push(knob("Send a message", "text.bubble", ask_text("Send a message", "It shows on that device's screen.", "Send", "Message", "", call("POST", "/Sessions/$id/Message", "Sent.", "{\"Header\":\"Message\",\"Text\":\"{0}\",\"TimeoutMs\":8000}"))))
+    }
+    out
+}
+
+/// What the server converts for a device, and why.
+fn converting(x: std.json.Value) -> str {
+    let t = dig(x, ["TranscodingInfo"], 0)
+    let out: Vec<str> = []
+    if !is_so(t, "IsVideoDirect") && !word(t, "VideoCodec").is_empty() { out.push("video to ${word(t, "VideoCodec").upper()}") }
+    if !is_so(t, "IsAudioDirect") && !word(t, "AudioCodec").is_empty() { out.push("sound to ${word(t, "AudioCodec").upper()}") }
+    let why = [spaced(w) for w in words_in(dig(t, ["TranscodeReasons"], 0))]
+    "converting ${if out.is_empty() { "the file" } else { std.text.join(out, " and ") }}${if why.is_empty() { "" } else { " (${std.text.join(why, ", ")})" }}"
+}
+
+/// `VideoCodecNotSupported` as `video codec not supported`.
+pub fn spaced(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let upper = b >= 'A' && b <= 'Z'
+        if upper && i > 0 && !(s.byte(i - 1) >= 'A' && s.byte(i - 1) <= 'Z') { out.push(" ") }
+        out.push(if upper { s[i..i + 1].lower() } else if s.is_char_boundary(i) { char_at(s, i) } else { "" })
+    }
+    out
+}
+
+fn char_at(s: str, i: u64) -> str {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+    s[i..end].clone()
+}
+
+// ---------------------------------------------------------------- activity
+
+fn State.activity_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Sides([("", "Everything"), ("users", "By Users"), ("server", "By the Server")])]
+    let all = p.each("log")
+    if all.is_empty() { out.push(.Note("Nothing has happened yet.")) }
+    for e in all { out.push(.Line(s.log_line(e))) }
+    more_button(mut out, p, "log")
+    out
+}
+
+/// A button for the rest of a list that is longer than what was asked for.
+fn more_button(mut out: Vec<Row>, p: Panel, name: str) {
+    if p.number("$name.TotalRecordCount") > p.each(name).len().to_f64() { out.push(.Buttons([knob("Show More", "", .More)])) }
+}
+
+fn State.log_line(s: State, e: std.json.Value) -> Line {
+    let bad = match word(e, "Severity") { "Error" | "Critical" => true, _ => false }
+    let about = word(e, "ShortOverview")
+    if about.is_empty() { about = word(e, "Overview") }
+    let kind = word(e, "Type")
+    let symbol = if bad { "exclamationmark.triangle" } else if kind.starts_with("VideoPlayback") || kind.starts_with("AudioPlayback") { "play" } else if kind.starts_with("Session") || kind.starts_with("Authentication") { "person" }
+        else if kind.starts_with("User") { "person.badge.plus" } else if kind.starts_with("Plugin") { "puzzlepiece.extension" } else { "info.circle" }
+    Line { title: word(e, "Name"), detail: if about.is_empty() { s.when(word(e, "Date")) } else { "${s.when(word(e, "Date"))} · ${about.replace("\n", " ")}" }, symbol, bad }
+}
+
+// ---------------------------------------------------------------- general, branding, networking
+
+fn general_rows(p: Panel) -> Vec<Row> { [
+    Row.Head("Server"), p.text("config.ServerName", "Name", "What the server calls itself on other devices. Its host name when empty.")
+    p.pick("config.UICulture", "Language", choices(p.each("languages"), "Value", "Name"), "For what the server writes itself, such as the names of tasks.")
+    Row.Head("Folders"), p.folder("config.CachePath", "Cache", "Pictures made smaller and the like. The server's own choice when empty.")
+    p.folder("config.MetadataPath", "Metadata", "Downloaded artwork and descriptions.")
+    Row.Head("Signing In"), p.switch("config.QuickConnectAvailable", "Quick Connect", "A device shows a code, and someone signed in elsewhere approves it.")
+    Row.Head("Performance"), p.units("config.LibraryScanFanoutConcurrency", 1.0, "Parallel scan tasks", "More can overload a slow disk.", "Automatic")
+    p.units("config.ParallelImageEncodingLimit", 1.0, "Pictures encoded at once", "", "Automatic")
+] }
+
+fn branding_rows(p: Panel) -> Vec<Row> { [
+    Row.Head("Sign-in Page"), p.long("branding.LoginDisclaimer", "Message", "Shown at the bottom of the sign-in page.")
+    p.switch("branding.SplashscreenEnabled", "Splash screen", "A picture shown while the web client starts.")
+    Row.Buttons([
+        knob("Upload a Picture", "square.and.arrow.up", Msg.PickFile(Call { requests: [Request { method: "POST", path: "/Branding/Splashscreen", body: "{0}", kind: "image" }], said: "The picture was replaced." }))
+        knob("Use the Built-in One", "", call("DELETE", "/Branding/Splashscreen", "The picture was removed.")),
+    ])
+    Row.Head("Web Client"), p.long("branding.CustomCss", "Custom CSS", "Changes the look of the web client. This app doesn't use it.")
+] }
+
+fn networking_rows(p: Panel) -> Vec<Row> { [
+    Row.Note("Most of these need a restart of the server.")
+    Row.Head("Addresses"), p.text("network.InternalHttpPort", "HTTP port"), p.switch("network.EnableHttps", "HTTPS", "Needs a certificate, below."), p.text("network.InternalHttpsPort", "HTTPS port")
+    p.text("network.BaseUrl", "Base URL", "A path in front of everything, such as /jellyfin."), p.text("network.LocalNetworkAddresses", "Listen on", "Addresses of this machine, separated by commas. All when empty.")
+    p.text("network.LocalNetworkSubnets", "Local networks", "Addresses or ranges such as 192.168.1.0/24 that count as being at home.")
+    p.text("network.KnownProxies", "Trusted proxies", "Addresses of reverse proxies in front of the server.")
+    Row.Head("Certificate"), p.switch("network.RequireHttps", "Send HTTP visitors to HTTPS"), p.text("network.CertificatePath", "Certificate file", "A PKCS #12 file on the server."), p.secret("network.CertificatePassword", "Its password")
+    Row.Head("From Outside"), p.switch("network.EnableRemoteAccess", "Allow connections from outside your network"), p.text("network.RemoteIPFilter", "Address filter", "Addresses or ranges, separated by commas.")
+    p.pick("network.IsRemoteIPFilterBlacklist", "Filter works as", [("false", "Only these may connect"), ("true", "These may not connect")])
+    p.text("network.PublicHttpPort", "Public HTTP port"), p.text("network.PublicHttpsPort", "Public HTTPS port")
+    Row.Head("Protocols"), p.switch("network.EnableIPv4", "IPv4"), p.switch("network.EnableIPv6", "IPv6")
+    p.switch("network.AutoDiscovery", "Let apps find the server", "Answers apps that look for a server on your network, over UDP port 7359.")
+    Row.Head("Advanced"), p.switch("network.EnablePublishedServerUriByRequest", "Tell each device the address it used")
+    p.text("network.PublishedServerUriBySubnet", "Addresses to announce", "Such as 192.168.1.0/24=http://192.168.1.10:8096, separated by commas.")
+    p.switch("network.IgnoreVirtualInterfaces", "Ignore virtual network interfaces"), p.text("network.VirtualInterfaceNames", "Their names begin with")
+] }
+
+// ---------------------------------------------------------------- devices and keys
+
+fn State.devices_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Note("Removing a device signs it out. It comes back when someone signs in on it again.")]
+    let others: Vec<Request> = []
+    let seen: Vec<str> = []
+    for d in p.each("devices") {
+        let id = word(d, "Id")
+        let mine = id == s.prefs.device_id
+        let gone = "/Devices?id=${escaped(id)}"
+        // It is there once for each user who signed in on it, and goes for all of them.
+        if !mine && !seen.contains(id) { others.push(Request { method: "DELETE", path: gone.clone() }) }
+        seen.push(id.clone())
+        let name = word(d, "CustomName")
+        if name.is_empty() { name = word(d, "Name") }
+        let buttons: Vec<Knob> = [knob("Rename", "pencil", ask_text("Rename the device", "", "Rename", "Name", name, call("POST", "/Devices/Options?id=${escaped(id)}", "Renamed.", "{\"CustomName\":\"{0}\"}")))]
+        if !mine { buttons.push(knob("Remove", "trash", warn("Remove $name?", "It is signed out.", "Remove", call("DELETE", gone, "Removed.")))) }
+        out.push(.Line(Line { title: if mine { "$name (this Mac)" } else { name }, detail: "${word(d, "LastUserName")} · ${word(d, "AppName")} ${word(d, "AppVersion")} · ${s.when(word(d, "DateLastActivity"))}", symbol: "laptopcomputer", buttons: move buttons }))
+    }
+    if others.len() > 1 { out.push(.Buttons([knob("Remove All Others", "trash", warn("Remove all other devices?", "Everyone has to sign in again, except on this Mac.", "Remove All", Msg.Call(Call { requests: move others, said: "Removed." })))])) }
+    out
+}
+
+fn State.keys_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Note("Other programs use a key to talk to the server. Whoever has one can do everything an administrator can.")
+        Row.Buttons([main_knob("New Key", "plus", ask_text("New API key", "A name helps you tell your keys apart.", "Create", "Name", "", call("POST", "/Auth/Keys?app={0}", "The key was made.")))])]
+    for k in p.each("keys") {
+        let (key, name) = (word(k, "AccessToken"), word(k, "AppName"))
+        out.push(.Line(Line { title: name.clone(), detail: "$key · made ${s.when(word(k, "DateCreated"))}", symbol: "key", buttons: [
+            knob("Copy", "doc.on.doc", Msg.Copy(key.clone())), knob("Revoke", "trash", warn("Revoke the key of $name?", "The program that uses it loses its connection.", "Revoke", call("DELETE", "/Auth/Keys/$key", "Revoked.")))
+        ] }))
+    }
+    out
+}
+
+// ---------------------------------------------------------------- backups
+
+fn State.backups_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Note("A backup holds the server's settings and users, and what you choose besides. It stays on the server's disk."), Row.Buttons([main_knob("New Backup", "plus", show("new-backup"))])]
+    let all = p.each("backups")
+    if all.is_empty() { out.push(.Note("There is no backup yet.")) }
+    for b in all {
+        let path = word(b, "Path")
+        let file = last_piece(path.replace("\\", "/"), "/")
+        let what: Vec<str> = []
+        for (key, label) in [("Database", "database"), ("Metadata", "metadata"), ("Subtitles", "subtitles"), ("Trickplay", "previews")] { if is_so(b, "Options.$key") { what.push(label.clone()) } }
+        out.push(.Line(Line { title: s.when(word(b, "DateCreated")), detail: "Server ${word(b, "ServerVersion")} · ${std.text.join(what, ", ")} · $path", symbol: "externaldrive", buttons: [
+            knob("Restore", "arrow.uturn.backward", warn("Go back to this backup?", "The server restarts, and what changed since the backup is lost.", "Restore", call("POST", "/Backup/Restore", "The server is restoring the backup.", "{\"ArchiveFileName\":${quoted(file)}}")))
+        ] }))
+    }
+    out
+}
+
+fn new_backup_rows(p: Panel) -> Vec<Row> { [
+    p.switch("draft.Database", "Database", "Users, what they watched, and all titles."), p.switch("draft.Metadata", "Metadata", "Artwork and descriptions. This can be large.")
+    p.switch("draft.Subtitles", "Subtitles", "Those the server took out of files or downloaded."), p.switch("draft.Trickplay", "Trickplay", "The previews on the timeline. This can be very large.")
+    Row.Note("Making a backup can take minutes. Wait for running tasks to end first."),
+] }
+
+// ---------------------------------------------------------------- logs
+
+fn State.logs_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Head("Files")]
+    for f in p.each("logs") {
+        let name = word(f, "Name")
+        out.push(.Line(Line { title: name.clone(), detail: "${size_text(amount(f, "Size").to_i64())} · ${s.when(word(f, "DateModified"))}", symbol: "doc.plaintext", open: [show("log", name)] }))
+    }
+    out.push(.Head("Keeping"))
+    out.push(p.text("config.LogFileRetentionDays", "Days to keep files"))
+    out.push(p.text("config.ActivityLogRetentionDays", "Days to keep activity"))
+    out.push(p.switch("config.EnableSlowResponseWarning", "Note slow answers"))
+    out.push(p.text("config.SlowResponseThresholdMs", "Slow from, in milliseconds"))
+    out
+}
+
+/// So much of the end of a log is shown.
+const LOG_LINES: u64 = 1500
+
+fn log_rows(p: Panel) -> Vec<Row> {
+    let text = p.str("log")
+    let all = text.lines()
+    let from = if all.len() > LOG_LINES { all.len() - LOG_LINES } else { 0 }
+    let out: Vec<Row> = [Row.Buttons([knob("Copy All", "doc.on.doc", Msg.Copy(text.clone()))])]
+    if from > 0 { out.push(.Note("The last $LOG_LINES of ${all.len()} lines.")) }
+    for i in from..all.len() { out.push(.Text(all[i].clone())) }
+    out
+}
+
+// ---------------------------------------------------------------- tasks
+
+fn State.tasks_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let groups: Vec<str> = []
+    let all = p.each("tasks")
+    for t in all { let g = word(t, "Category"); if !groups.contains(g) { groups.push(move g) } }
+    groups.sort()
+    for g in groups {
+        out.push(.Head(g.clone()))
+        for t in all { if word(t, "Category") == g { out.push(.Line(s.task_line(t))) } }
+    }
+    out
+}
+
+fn State.task_line(s: State, t: std.json.Value) -> Line {
+    let id = word(t, "Id")
+    let state = word(t, "State")
+    let out = Line { title: word(t, "Name"), symbol: "clock", open: [show("task", id)] }
+    if state == "Idle" {
+        out.detail = s.last_run(t)
+        out.bad = word(t, "LastExecutionResult.Status") == "Failed"
+        out.buttons = [knob("Run now", "play.fill", call("POST", "/ScheduledTasks/Running/$id", ""))]
+    } else {
+        let part = amount(t, "CurrentProgressPercentage")
+        out.detail = if state == "Cancelling" { "Stopping" } else { "Running · ${part.round().to_u64()}%" }
+        out.part = .Some(part / 100.0)
+        out.buttons = [knob("Stop", "stop.fill", call("DELETE", "/ScheduledTasks/Running/$id", ""))]
+    }
+    out
+}
+
+fn State.last_run(s: State, t: std.json.Value) -> str {
+    let end = word(t, "LastExecutionResult.EndTimeUtc")
+    if end.is_empty() { return "Never ran" }
+    let took = (unix(end) - unix(word(t, "LastExecutionResult.StartTimeUtc"))).to_f64()
+    let how = match word(t, "LastExecutionResult.Status") { "Failed" => "Failed", "Cancelled" => "Was stopped", "Aborted" => "Was cut short", _ => "Ran" }
+    "$how ${s.when(end)}, took ${took_text(took)}"
+}
+
+fn took_text(seconds: f64) -> str { if seconds < 1.0 { "less than a second" } else if seconds < 60.0 { "${seconds.round().to_u64()} s" } else { runtime_text(seconds) } }
+
+fn State.task_rows(s: State, p: Panel) -> Vec<Row> {
+    let t = p.value("task")
+    let line = s.task_line(t)
+    line.open = []
+    let out: Vec<Row> = [Row.Note(word(t, "Description")), Row.Line(move line)]
+    let why = word(t, "LastExecutionResult.ErrorMessage")
+    if !why.is_empty() { out.push(.Note(move why)) }
+    out.push(.Head("When It Runs"))
+    let all = p.each("task.Triggers")
+    if all.is_empty() { out.push(.Note("Only when someone starts it.")) }
+    for i in 0..all.len() {
+        let most = amount(all[i], "MaxRuntimeTicks") / TICKS
+        out.push(.Line(Line { title: trigger_text(all[i]), detail: if most > 0.0 { "For ${runtime_text(most)} at most" } else { "" }, symbol: "calendar", buttons: [knob("Remove", "trash", change("task.Triggers.$i", .Remove, ""))] }))
+    }
+    out.push(.Buttons([knob("Add a Trigger", "plus", show("new-trigger", p.id))]))
+    out
+}
+
+pub fn trigger_text(t: std.json.Value) -> str {
+    let at = clock_of(amount(t, "TimeOfDayTicks") / TICKS)
+    match word(t, "Type") {
+        "DailyTrigger" => "Every day at $at"
+        "WeeklyTrigger" => "Every ${word(t, "DayOfWeek")} at $at"
+        "IntervalTrigger" => "Every ${interval_text(amount(t, "IntervalTicks") / TICKS)}"
+        "StartupTrigger" => "When the server starts"
+        _ => word(t, "Type")
+    }
+}
+
+/// A time of day from its seconds, such as `03:15`.
+fn clock_of(seconds: f64) -> str { "${two_digits((seconds / 3600.0).to_u64())}:${two_digits((seconds / 60.0).to_u64() % 60)}" }
+
+fn interval_text(seconds: f64) -> str {
+    let m = (seconds / 60.0).round().to_u64()
+    if m % 60 != 0 { "$m minutes" } else if m == 60 { "hour" } else if m % 1440 == 0 && m > 1440 { "${m / 1440} days" } else { "${m / 60} hours" }
+}
+
+const DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+fn new_trigger_rows(p: Panel) -> Vec<Row> {
+    let kind = p.str("draft.Type")
+    let out: Vec<Row> = [p.pick("draft.Type", "Run", [("DailyTrigger", "Every day"), ("WeeklyTrigger", "Every week"), ("IntervalTrigger", "At intervals"), ("StartupTrigger", "When the server starts")])]
+    if kind == "WeeklyTrigger" { out.push(p.pick("draft.DayOfWeek", "Day", [(d.clone(), d.clone()) for d in DAYS])) }
+    if kind == "DailyTrigger" || kind == "WeeklyTrigger" { out.push(p.pick("draft.TimeOfDayTicks", "Time", [("${n * 9000000000}", clock_of(n.to_f64() * 900.0)) for n in 0..96u64])) }
+    if kind == "IntervalTrigger" { out.push(p.pick("draft.IntervalTicks", "Every", [("${m * 600000000}", interval_text(m.to_f64() * 60.0)) for m in [15u64, 30, 45, 60, 120, 180, 240, 360, 480, 720, 1440]])) }
+    out.push(p.units("draft.MaxRuntimeTicks", 36000000000.0, "Stop after, in hours", "", "Never"))
+    out
+}
+
+/// All of the task's triggers, with the new one.
+fn new_trigger(p: Panel) -> Request {
+    let kind = p.str("draft.Type")
+    let mine = "{\"Type\":${quoted(kind)}"
+    if kind == "WeeklyTrigger" { mine.push(",\"DayOfWeek\":${quoted(p.str("draft.DayOfWeek"))}") }
+    if kind == "DailyTrigger" || kind == "WeeklyTrigger" { mine.push(",\"TimeOfDayTicks\":${p.str("draft.TimeOfDayTicks")}") }
+    if kind == "IntervalTrigger" { mine.push(",\"IntervalTicks\":${p.str("draft.IntervalTicks")}") }
+    if p.number("draft.MaxRuntimeTicks") > 0.0 { mine.push(",\"MaxRuntimeTicks\":${p.str("draft.MaxRuntimeTicks")}") }
+    let all = [std.json.encode(t) for t in p.each("task.Triggers")]
+    all.push("$mine}")
+    Request { method: "POST", path: "/ScheduledTasks/${p.id}/Triggers", body: "[${std.text.join(all, ",")}]" }
+}

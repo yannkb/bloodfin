@@ -1,0 +1,155 @@
+/// The user's own settings: some kept by the server for all their devices, and those of this app.
+namespace bloodfin
+
+/// The settings that belong to this app, as the document `app`.
+fn State.app_doc(s: State) -> Doc { draft("app", std.json.encode(s.prefs)) }
+
+/// Takes over a change to the document `app` at once: the app's own settings need no saving.
+fn State.take_prefs(mut s: State) {
+    let ix = s.top()
+    let text = std.json.encode(s.pages[ix].panel.value("app"))
+    if decoded<Prefs>(std.bytes.of_str(text)) is .Some(p) {
+        // What isn't on these pages stays as it is now.
+        let next = Prefs { device_id: s.prefs.device_id.clone(), server: s.prefs.server.clone(), volume: s.prefs.volume, muted: s.prefs.muted, width: s.prefs.width, height: s.prefs.height, ..p.clone() }
+        s.change_prefs { mut old => old = next.clone() }
+    }
+    s.pages[ix].panel.changed = [c.clone() for c in s.pages[ix].panel.changed if !c.starts_with("app")]
+}
+
+// ---------------------------------------------------------------- profile
+
+fn State.profile_rows(s: State, p: Panel) -> Vec<Row> {
+    let id = s.uid()
+    let has = p.is_on("user.HasPassword")
+    let out: Vec<Row> = [
+        Row.Line(Line { title: p.str("user.Name"), detail: if s.me.policy.is_administrator { "Administrator of ${s.server_name()}" } else { "On ${s.server_name()}" }, symbol: "person.fill", picture: portrait(id, p.str("user.PrimaryImageTag"), 160) })
+        Row.Buttons(picture_buttons(id, !p.str("user.PrimaryImageTag").is_empty()))
+        Row.Head("Password")
+        Row.Buttons([knob(if has { "Change the Password" } else { "Set a Password" }, "key", Msg.Ask(Question {
+            title: if has { "Change your password" } else { "Set a password" }, label: "Change"
+            blanks: if has { [Blank { label: "Current password", kind: .Secret }, Blank { label: "New password", kind: .Secret }] } else { [Blank { label: "New password", kind: .Secret }] }
+            then: [call("POST", "/Users/Password?userId=$id", "Your password was changed.", if has { "{\"CurrentPw\":\"{0}\",\"NewPw\":\"{1}\"}" } else { "{\"CurrentPw\":\"\",\"NewPw\":\"{0}\"}" })]
+        }))])
+        Row.Head("Quick Connect"), Row.Note("Another device shows a code when it wants to sign in as you. Type that code here.")
+        Row.Buttons([knob("Approve a Device", "checkmark.shield", ask_text("Approve a device", "Only approve a code you see on a device of yours.", "Approve", "Code", "", Msg.Call(Call { requests: [Request { method: "POST", path: "/QuickConnect/Authorize?userId=$id&code={0}" }], said: "The device is signed in.", missing: "No device shows this code." })))])
+        Row.Head("Accounts"),
+    ]
+    for i in 0..s.accounts.len() {
+        let a = s.accounts[i]
+        let here = s.session is .Some(x) && x.server == a.server && x.user_id == a.user_id
+        out.push(.Line(Line { title: a.user_name.clone(), detail: "${a.server_name} · ${a.server}", symbol: if here { "checkmark.circle.fill" } else { "person.crop.circle" }, open: if here { [] } else { [.SwitchTo(i)] }
+            buttons: [knob("Sign out", "rectangle.portrait.and.arrow.right", warn("Sign ${a.user_name} out of ${a.server_name}?", "", "Sign Out", .SignOutOf(i)))] }))
+    }
+    out.push(.Buttons([knob("Add an Account", "plus", .AddAccount)]))
+    out
+}
+
+// ---------------------------------------------------------------- home screen
+
+const HOME_PARTS: [(str, str); 9] = [
+    ("none", "Nothing"), ("resume", "Continue Watching"), ("resumeaudio", "Continue Listening"), ("nextup", "Next Up"), ("latestmedia", "Latest in each library"), ("smalllibrarytiles", "Libraries"), ("livetv", "Live TV")
+    ("resumebook", "Continue Reading"), ("activerecordings", "Recordings under way"),
+]
+
+/// What the home screen shows in which order: the user's choice from any Jellyfin app, else this app's.
+pub fn State.home_parts(s: State) -> Vec<str> {
+    if s.home_choice.is_empty() { return ["resume", "resumeaudio", "nextup", "livetv", "latestmedia", "smalllibrarytiles"] }
+    s.home_choice.clone()
+}
+
+/// The same from the user's preferences on the server, "" standing for a place left to the default.
+fn home_choice(prefs: std.json.Value) -> Vec<str> {
+    let usual = ["smalllibrarytiles", "resume", "resumeaudio", "resumebook", "livetv", "nextup", "latestmedia", "none", "none", "none"]
+    let any = false
+    let out: Vec<str> = []
+    for i in 0..usual.len() {
+        let x = word(prefs, "CustomPrefs.homesection$i")
+        if !x.is_empty() { any = true }
+        out.push(if x.is_empty() { usual[i].clone() } else if x == "librarybuttons" { "smalllibrarytiles" } else { x })
+    }
+    if any { out } else { [] }
+}
+
+fn State.home_screen_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Head("Order"), Row.Note("Other Jellyfin apps follow this order too.")]
+    let now = s.home_parts()
+    for i in 0..7u64 {
+        let path = "prefs.CustomPrefs.homesection$i"
+        let v = p.str(path)
+        out.push(field_row(path, "Part ${i + 1}", "", .Pick { now: if v.is_empty() { if i < now.len() { now[i].clone() } else { "none" } } else { v }, of: [(a.clone(), b.clone()) for (a, b) in HOME_PARTS], how: .Text }))
+    }
+    out.push(.Head("Next Up"))
+    out.push(p.text("app.next_up_days", "Forget shows after … days", "0 never does."))
+    out.push(p.switch("app.rewatching", "Shows being watched again"))
+    out.push(p.switch("app.show_pictures", "Pictures of the show, not of the episode", "Also under Continue Watching. The picture of an episode may give something away."))
+    out.push(.Head("Latest"))
+    out.push(p.switch("user.Configuration.HidePlayedInLatest", "Hide what was watched"))
+    out.push(p.switch("user.Configuration.DisplayMissingEpisodes", "Show episodes the server doesn't have"))
+    out.push(.Head("Libraries"))
+    out.push(.Note("The switch shows a library on the home screen. The arrow moves it up."))
+    let views = p.each("views")
+    let order = [word(v, "Id") for v in views]
+    for i in 0..views.len() {
+        let id = order[i].clone()
+        let hidden = p.words("user.Configuration.MyMediaExcludes").contains(id)
+        let buttons: Vec<Knob> = []
+        if i > 0 {
+            let next = [quoted(x) for x in order]
+            let above = next[i - 1].clone()
+            next[i - 1] = next[i].clone()
+            next[i] = move above
+            buttons.push(knob("Move up", "arrow.up", .Reorder("[${std.text.join(next, ",")}]")))
+        }
+        let quiet = p.words("user.Configuration.LatestItemsExcludes").contains(id)
+        buttons.push(knob(if quiet { "Show its latest titles" } else { "Hide its latest titles" }, if quiet { "sparkles.rectangle.stack" } else { "sparkles.rectangle.stack.fill" }, change("user.Configuration.LatestItemsExcludes", if quiet { .Take } else { .Put }, id)))
+        out.push(.Line(Line { title: word(views[i], "Name"), detail: if quiet { "Its latest titles are hidden" } else { "" }, symbol: "folder", tick: .Some(!hidden), flip: [change("user.Configuration.MyMediaExcludes", if hidden { .Take } else { .Put }, id)], buttons: move buttons }))
+    }
+    out
+}
+
+// ---------------------------------------------------------------- playback
+
+fn languages(p: Panel) -> Vec<(str, str)> { choices(p.each("cultures"), "ThreeLetterISOLanguageName", "DisplayName", "Any") }
+
+const SKIPS: [(str, str); 3] = [("Ask", "Offer to skip"), ("Skip", "Skip by itself"), ("Nothing", "Leave alone")]
+
+fn State.playing_rows(s: State, p: Panel) -> Vec<Row> {
+    let of = [(a.clone(), b.clone()) for (a, b) in SKIPS]
+    let limits = [("$n", limit_text(n)) for n in LIMITS]
+    [
+        Row.Head("Quality"), p.pick("app.bitrate", "Limit", limits, "What needs more is converted by the server. Leave it at Original at home.")
+        Row.Head("Sound"), p.pick("user.Configuration.AudioLanguagePreference", "Preferred language", languages(p)), p.switch("user.Configuration.PlayDefaultAudioTrack", "Use the file's default track", "Whatever its language.")
+        p.switch("user.Configuration.RememberAudioSelections", "Keep the track chosen before")
+        p.switch("app.same_loudness", "Songs play equally loud"), p.switch("app.passthrough", "Send surround sound on as it is", "For a receiver on HDMI or optical that decodes it.")
+        p.switch("app.audio_exclusive", "Keep other apps silent", "The app takes the sound device for itself.")
+        Row.Head("Skipping"), p.pick("app.back", "Back by", [("$n.0", "$n seconds") for n in [5u64, 10, 15, 20, 30]]), p.pick("app.forward", "Forward by", [("$n.0", "$n seconds") for n in [5u64, 10, 15, 20, 30, 45, 60, 90]])
+        p.pick("app.intro", "Intros", of), p.pick("app.recap", "Recaps", of), p.pick("app.outro", "Credits", of), p.pick("app.preview", "Previews of what comes next", of), p.pick("app.commercial", "Ads", of)
+        Row.Note("The server has to know where these parts are. A plugin such as Intro Skipper finds them.")
+        Row.Head("Afterwards"), p.switch("app.autoplay", "Play the next episode by itself"), p.switch("app.offer_next", "Show the next episode over the end of this one")
+        p.pick("app.still_there", "Ask if you are still there", [("0", "Never"), ("3", "After 3 episodes"), ("5", "After 5 episodes")], "When nothing was touched meanwhile.")
+        p.switch("app.trailers", "Trailers before films", "Only when a plugin on the server chooses some, and only from the start of a film.")
+    ]
+}
+
+fn State.subtitle_rows(s: State, p: Panel) -> Vec<Row> { [
+    Row.Head("Which"), p.pick("user.Configuration.SubtitleLanguagePreference", "Preferred language", languages(p))
+    p.pick("user.Configuration.SubtitleMode", "Show them", [
+        ("Default", "As the file says"), ("Smart", "When the sound is in another language"), ("OnlyForced", "Only for foreign parts"), ("Always", "Always"), ("None", "Never")
+    ])
+    p.switch("user.Configuration.RememberSubtitleSelections", "Keep the track chosen before")
+    Row.Head("Look"), p.pick("app.subtitle_scale", "Size", [("0.6", "Smaller"), ("0.8", "Small"), ("1.0", "Normal"), ("1.25", "Large"), ("1.5", "Larger"), ("2.0", "Largest")])
+    p.text("app.subtitle_font", "Font", "The name of a font on this Mac.", "The system's"), p.switch("app.subtitle_bold", "Bold")
+    p.pick("app.subtitle_color", "Colour", [("#FFFFFF", "White"), ("#D3D3D3", "Grey"), ("#FFFF00", "Yellow"), ("#00FF00", "Green"), ("#00FFFF", "Cyan"), ("#FF8080", "Red"), ("#8080FF", "Blue")])
+    p.pick("app.subtitle_edge", "Edge", [("Outline", "Outline"), ("Shadow", "Shadow"), ("Box", "Dark box"), ("Plain", "None")])
+    p.pick("app.subtitle_height", "Height", [("100", "At the bottom"), ("95", "A little higher"), ("90", "Higher"), ("80", "Much higher"), ("10", "At the top")])
+    p.switch("app.subtitle_force", "Also for styled subtitles", "Some bring their own look, such as those of anime.")
+] }
+
+fn State.app_rows(s: State, p: Panel) -> Vec<Row> { [
+    Row.Head("Playback"), p.switch("app.read_ahead", "Read far ahead", "Up to 20 minutes, into a file, when the disk has room. A weak connection then has time to recover.")
+    p.switch("app.own_layer", "Video on a layer of its own", "Turn it off only if the picture is wrong. Without it playing takes more power.")
+    Row.Head("Library"), p.switch("app.theme_songs", "Theme songs on a show's page"), p.pick("app.slide_seconds", "Slideshow, each photo for", [("$n.0", "$n seconds") for n in [3u64, 5, 8, 10, 15, 30, 60]])
+    Row.Head("Remote Control"), p.switch("app.controllable", "Let other devices play to this Mac", "It then shows under “Play On” in other Jellyfin apps.")
+    Row.Head("About"), Row.Fact { name: "Version", value: VERSION }, Row.Fact { name: "This Mac's name on the server", value: s.device.clone() }
+    Row.Buttons([knob("Source Code", "chevron.left.forwardslash.chevron.right", .Visit("https://github.com/yannkb/bloodfin"))])
+] }

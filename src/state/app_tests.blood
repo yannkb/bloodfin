@@ -56,6 +56,8 @@ const SESSION: str = "{\"User\":{\"Id\":\"u\",\"Name\":\"Ann\"},\"AccessToken\":
 fn signed_in() -> State {
     let s = State { now: 1000 * SECOND }
     s.enter(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+    // The live connection is opened at once, and nothing else is due.
+    s.tick()
     s
 }
 
@@ -101,7 +103,10 @@ fn in_a_list() -> State {
 /// What mpv says when it knows no position.
 const NOWHERE: f64 = 0.0 / 0.0
 
-fn plays_at(mut s: State, seconds: f64) { s.on_clock(seconds, NOWHERE) }
+fn plays_at(mut s: State, seconds: f64) {
+    s.now += SECOND / 2
+    s.on_clock(seconds, NOWHERE)
+}
 
 fn ends(mut s: State) { s.on_news(.Ended { reason: .Finished, message: "", at: NOWHERE }) }
 
@@ -148,10 +153,10 @@ test "signing in keeps the session and loads the home page" {
     assert x.server == "http://nas:8096" && x.token == "tok" && x.user_name == "Ann"
     assert s.form.password.is_empty() && s.prefs.server == "http://nas:8096"
     let kept = false
-    for j in s.outbox { if j is .KeepSession(.Some(k)) { kept = k.token == "tok" } }
+    for j in s.outbox { if j is .KeepAccounts { kept = s.accounts.len() == 1 && s.accounts[0].token == "tok" } }
     assert kept
     assert s.page().kind == .Home
-    assert waiting(s, "/UserViews?userId=u") == 1 && waiting(s, "/UserItems/Resume") == 1 && waiting(s, "/Shows/NextUp") == 1
+    assert waiting(s, "/UserViews?userId=u") == 1 && waiting(s, "mediaTypes=Video") == 1 && waiting(s, "/Shows/NextUp") == 1
 }
 
 test "quick connect waits for approval" {
@@ -187,7 +192,7 @@ test "a refused token leads back to signing in" {
     assert s.form.stage == .Account && s.form.server_name == "Srv" && s.form.user == "Ann" && !s.form.error.is_empty()
     assert was_told(s, "close")
     let forgotten = false
-    for j in s.outbox { if j is .KeepSession(.None) { forgotten = true } }
+    for j in s.outbox { if j is .KeepAccounts { forgotten = s.accounts.is_empty() } }
     assert forgotten
 }
 
@@ -195,10 +200,13 @@ test "home shelves follow the order of the libraries" {
     let s = signed_in()
     let views = "{\"Items\":[{\"Id\":\"a\",\"Name\":\"Films\",\"Type\":\"CollectionFolder\",\"CollectionType\":\"movies\"},{\"Id\":\"m\",\"Name\":\"Songs\",\"Type\":\"CollectionFolder\",\"CollectionType\":\"music\"},{\"Id\":\"b\",\"Name\":\"Shows\",\"Type\":\"CollectionFolder\",\"CollectionType\":\"tvshows\"}],\"TotalRecordCount\":3}"
     assert answer(mut s, "/UserViews", 200, views)
-    assert s.views.len() == 2
+    assert s.views.len() == 3
     assert answer(mut s, "parentId=b", 200, "[${movie_json("2", "")}]")
     assert answer(mut s, "parentId=a", 200, "[${movie_json("1", "")}]")
-    assert [s.home.latest[i].title.clone() for i in s.latest_in_order()] == ["Latest in Films", "Latest in Shows"]
+    assert [w.title.clone() for w in s.home_shelves() if w.key.starts_with("latest-")] == ["Latest in Films", "Latest in Songs", "Latest in Shows"]
+    // The user's own order, from any of their apps, goes first.
+    assert answer(mut s, "/DisplayPreferences/usersettings", 200, "{\"CustomPrefs\":{\"homesection0\":\"nextup\",\"homesection1\":\"latestmedia\",\"homesection2\":\"none\",\"homesection3\":\"none\",\"homesection4\":\"none\",\"homesection5\":\"none\",\"homesection6\":\"none\"}}")
+    assert [w.key.clone() for w in s.home_shelves()] == ["nextup", "latest-a", "latest-m", "latest-b"]
 }
 
 fn hundred(from: u64) -> str { list_json([movie_json("${from + i}", "") for i in 0u64..100], 250) }
@@ -245,13 +253,13 @@ test "a failed page says why and tries again on request" {
 test "watched and favourite show at once and come back when the server refuses" {
     let s = signed_in()
     assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
-    assert s.home.resume[0].progress() > 0.09
+    assert s.home.shelves[0].items[0].progress() > 0.09
     act(mut s, .SetPlayed { id: "m", on: true })
-    assert s.home.resume[0].user_data.played && s.home.resume[0].progress() == 0.0
+    assert s.home.shelves[0].items[0].user_data.played && s.home.shelves[0].items[0].progress() == 0.0
     assert sent(s, "UserPlayedItems") == "POST http://srv/UserPlayedItems/m?userId=u "
     assert answer(mut s, "UserPlayedItems", 500, "")
     assert s.toasts.len() == 1
-    assert waiting(s, "/UserItems/Resume") == 1
+    assert waiting(s, "mediaTypes=Video") == 1
     act(mut s, .SetFavorite { id: "m", on: false })
     assert sent(s, "UserFavoriteItems") == "DELETE http://srv/UserFavoriteItems/m?userId=u "
 
@@ -264,7 +272,7 @@ test "watched and favourite show at once and come back when the server refuses" 
 
 test "a series opens at the season being watched" {
     let s = signed_in()
-    s.home.latest = [Shelf { view: "v", title: "x", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
     act(mut s, .Open("s"))
     let seasons = "{\"Items\":[{\"Id\":\"s0\",\"Name\":\"Specials\",\"Type\":\"Season\",\"IndexNumber\":0},{\"Id\":\"s1\",\"Name\":\"Season 1\",\"Type\":\"Season\",\"IndexNumber\":1},{\"Id\":\"s2\",\"Name\":\"Season 2\",\"Type\":\"Season\",\"IndexNumber\":2}],\"TotalRecordCount\":3}"
     assert answer(mut s, "/Seasons", 200, seasons)
@@ -290,17 +298,19 @@ test "search asks once typing pauses, and only the newest question counts" {
     assert waiting(s, "searchTerm") == 0
     s.now += SECOND
     s.tick()
-    assert waiting(s, "searchTerm=ma&") == 1
+    assert waiting(s, "/Items?userId=u&searchTerm=ma&") == 1
     act(mut s, .Typed { field: .Search, text: "mat" })
     s.now += SECOND
     s.tick()
-    assert waiting(s, "searchTerm") == 1
-    assert answer(mut s, "searchTerm=mat&", 200, list_json([movie_json("1", "")], 1))
-    assert s.search.results.len() == 1 && s.search.answered == "mat"
+    assert waiting(s, "searchTerm") == 3 && waiting(s, "searchTerm=mat&") == 3
+    // Artists and people wait for the titles, or the old titles would stand among them.
+    assert answer(mut s, "/Artists?userId=u&searchTerm=mat&", 200, list_json(["{\"Id\":\"ar\",\"Name\":\"Mats\",\"Type\":\"MusicArtist\"}"], 1)) && !s.has_shelves(s.search.shelves)
+    assert answer(mut s, "/Items?userId=u&searchTerm=mat&", 200, list_json([movie_json("1", "")], 1))
+    assert s.search.found("Movie").len() == 1 && s.search.found("MusicArtist").len() == 1 && s.search.answered == "mat"
     act(mut s, .Typed { field: .Search, text: "" })
     s.now += SECOND
     s.tick()
-    assert s.search.results.is_empty() && s.search.answered.is_empty()
+    assert !s.has_shelves(s.search.shelves) && s.search.answered.is_empty()
 }
 
 test "back returns to the page as it was, and refreshes a home page that has changed" {
@@ -318,9 +328,9 @@ test "back returns to the page as it was, and refreshes a home page that has cha
     act(mut s, .Escape)
     assert s.page().kind == .Grid && s.page().items.len() == 100
     s.home.stale = true
-    let before = waiting(s, "/UserItems/Resume")
+    let before = waiting(s, "mediaTypes=Video")
     act(mut s, .Back)
-    assert s.page().kind == .Home && waiting(s, "/UserItems/Resume") == before + 1
+    assert s.page().kind == .Home && waiting(s, "mediaTypes=Video") == before + 1
     assert s.page().strips.lookup("resume") == .Some(200.0)
     act(mut s, .Back)
     assert s.pages.len() == 1
@@ -369,13 +379,13 @@ test "a failed search says so and can be asked again" {
     assert answer(mut s, "searchTerm", -1001, "")
     assert s.page().error == "The server took too long to answer."
     act(mut s, .Reload)
-    assert s.page().error.is_empty() && waiting(s, "searchTerm=ma&") == 1
+    assert s.page().error.is_empty() && waiting(s, "/Items?userId=u&searchTerm=ma&") == 1
     assert answer(mut s, "searchTerm", 200, list_json([movie_json("1", "")], 1))
-    assert s.search.results.len() == 1 && s.page().error.is_empty()
+    assert s.search.found("Movie").len() == 1 && s.page().error.is_empty()
     // With something to show the page stays, and a notice says why it is old.
     act(mut s, .Reload)
     assert answer(mut s, "searchTerm", 200, "<html>")
-    assert s.search.results.len() == 1 && s.toasts.len() == 1
+    assert s.search.found("Movie").len() == 1 && s.toasts.len() == 1
 }
 
 test "a list ends where the server has no more" {
@@ -417,10 +427,10 @@ test "an answer that can't be read is a failure like any other" {
     assert answer(mut s, "/UserViews", 200, "<html>")
     assert s.page().error == "The server's answer made no sense."
     act(mut s, .Reload)
-    assert s.page().error.is_empty() && answer(mut s, "/UserItems/Resume", 200, "[]")
+    assert s.page().error.is_empty() && answer(mut s, "/UserItems/Resume", 200, "<html>")
     assert !s.page().error.is_empty()
 
-    s.home.latest = [Shelf { view: "v", title: "x", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
     act(mut s, .Open("s"))
     assert answer(mut s, "/Items/s?", 200, "")
     assert !s.page().loading && !s.page().error.is_empty()
@@ -432,7 +442,7 @@ test "an answer that can't be read is a failure like any other" {
 
 test "a series shown again asks what comes next" {
     let s = signed_in()
-    s.home.latest = [Shelf { view: "v", title: "x", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
     act(mut s, .Open("s"))
     assert answer(mut s, "seriesId=s", 200, list_json([episode_json(2, 0)], 1))
     act(mut s, .PickSeason("s1"))
@@ -459,7 +469,7 @@ test "rows outside the window are left out" {
     s.pages[0].list_y = -99900.0
     assert s.rows(1000, 100.0) == (991, 1000)
     assert s.rows(0, 100.0) == (0, 0)
-    let c = posters_across(1240.0)
+    let c = cells_across(1240.0, .Poster)
     assert c.cols == 6 && c.rows(13) == 3 && c.w * 6.0 + 18.0 * 5.0 <= 1240.0 - 2.0 * PAD
 }
 

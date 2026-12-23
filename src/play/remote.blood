@@ -1,0 +1,331 @@
+/// Playing on another device: which ones there are, what the chosen one plays, and what to tell it.
+namespace bloodfin
+
+/// How often the chosen device is asked what it plays.
+const ASK_DEVICE: u64 = SECOND
+/// So many titles are sent to it at most: their ids are a part of the address.
+const SENT_MOST: u64 = 180
+
+/// Where a playback stands, as its device last told the server.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Standing {
+    position_ticks: Option<i64> = .None
+    is_paused: bool = false
+    is_muted: bool = false
+    volume_level: Option<i64> = .None
+    audio_stream_index: Option<i64> = .None
+    subtitle_stream_index: Option<i64> = .None
+    repeat_mode: str = "RepeatNone"
+    playback_order: str = "Default"
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Entry { id: str = "", playlist_item_id: Option<str> = .None }
+
+/// An app on some device that is signed in to the server.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Peer {
+    id: str = ""
+    device_id: str = ""
+    device_name: str = ""
+    client: str = ""
+    user_name: Option<str> = .None
+    play_state: Option<Standing> = .None
+    now_playing_item: Option<Item> = .None
+    now_playing_queue: Vec<Entry> = []
+    playlist_item_id: Option<str> = .None
+    supported_commands: Vec<str> = []
+}
+
+/// The device this app controls instead of playing by itself.
+pub struct Remote {
+    /// Its session, "" for none.
+    id: str = ""
+    name: str = ""
+    /// What it plays, in the shape of a playback of this app, so that the same controls show it.
+    player: Player = Player {}
+    queue: Queue = Queue {}
+    shuffled: bool = false
+    /// What its queue was made of.
+    entries: Vec<Entry> = []
+    volume: f64 = 100.0
+    muted: bool = false
+    /// When to tell it a new volume: not at each move of the pointer.
+    volume_at: Option<u64> = .None
+    commands: Vec<str> = []
+    /// Where it said it was, and when that was news.
+    told_at: f64 = -1.0
+    told: u64 = 0
+    ask_at: Option<u64> = .None
+    /// Pages opened here show there too.
+    mirrors: bool = false
+}
+
+pub fn Remote.is_on(r: Remote) -> bool { !r.id.is_empty() }
+
+pub fn Remote.can(r: Remote, command: str) -> bool { among(r.commands, command) }
+
+/// What the bar at the bottom controls.
+pub fn State.deck(s: State) -> view Player from { s } { if s.remote.is_on() { s.remote.player } else { s.player } }
+
+pub fn State.line_up(s: State) -> view Queue from { s } { if s.remote.is_on() { s.remote.queue } else { s.queue } }
+
+pub fn State.is_shuffled(s: State) -> bool { if s.remote.is_on() { s.remote.shuffled } else if s.in_party() { s.party.shuffled } else { !s.queue.plain.is_empty() } }
+
+/// The volume in percent, and whether it is muted.
+pub fn State.loudness(s: State) -> (f64, bool) { if s.remote.is_on() { (s.remote.volume, s.remote.muted) } else { (s.prefs.volume, s.prefs.muted) } }
+
+// ---------------------------------------------------------------- choosing one
+
+fn State.ask_peers(mut s: State) { s.send(.Peers, Request.get("/Sessions", [("controllableByUserId", s.uid())])) }
+
+fn State.on_peers(mut s: State, body: [u8]) {
+    let .Some(all) = decoded<Vec<Peer>>(body) else { return }
+    s.peers = [p.clone() for p in all if p.device_id != s.prefs.device_id]
+    if !s.remote.is_on() { return }
+    s.remote.ask_at = .Some(s.now + ASK_DEVICE)
+    for n in 0..s.peers.len() { if s.peers[n].id == s.remote.id { let p = s.peers[n].clone(); s.follow_peer(p); return } }
+    s.say("${s.remote.name} is no longer there.")
+    s.play_here()
+}
+
+/// Plays on this Mac again. The other device goes on with what it plays.
+fn State.play_here(mut s: State) {
+    s.remote = Remote {}
+    if !s.has_deck() { s.close_playing() }
+}
+
+/// Plays on another device from now on. What plays here moves over.
+fn State.play_on(mut s: State, id: str) {
+    s.close_menus()
+    s.player.menu = .None
+    if id.is_empty() { s.play_here(); return }
+    s.leave_party()
+    for n in 0..s.peers.len() {
+        if s.peers[n].id != id { continue }
+        let p = s.peers[n].clone()
+        let moves = s.player.is_open()
+        let all: Vec<Item> = if s.queue.is_list() { s.queue.items.clone() } else { [s.player.item.clone()] }
+        let first = if s.queue.is_list() { s.queue.at } else { 0 }
+        let (at, how) = (s.player.position, Choices { version: s.player.way.source.id.clone(), audio: s.player.way.audio, subtitle: s.player.way.subtitle })
+        // The page about what plays stays, and shows the other device's from now on.
+        s.end_playback()
+        s.remote = Remote { id: p.id.clone(), name: p.device_name.clone(), commands: p.supported_commands.clone(), ask_at: .Some(s.now + ASK_DEVICE) }
+        s.follow_peer(p)
+        if moves { s.play_there(all, first, at, "PlayNow", how) }
+        return
+    }
+}
+
+// ---------------------------------------------------------------- what it does
+
+/// Takes over what the device last said.
+fn State.follow_peer(mut s: State, p: Peer) {
+    let said = p.play_state ?? Standing {}
+    s.remote.commands = p.supported_commands.clone()
+    if s.remote.volume_at.is_none() && said.volume_level is .Some(v) { s.remote.volume = v.to_f64() }
+    s.remote.muted = said.is_muted
+    s.remote.shuffled = said.playback_order == "Shuffle"
+    s.remote.queue.repeat = repeat_of(said.repeat_mode)
+    let .Some(i) = p.now_playing_item else {
+        s.remote.player = Player { menu: s.remote.player.menu }
+        s.remote.entries = []
+        s.remote.told_at = -1.0
+        return
+    }
+    if s.remote.player.item.id != i.id {
+        let menu = s.remote.player.menu
+        let key = s.new_id()
+        s.remote.player = Player { key, item: i.clone(), started: true, loaded: true, ready: true, duration: i.seconds(), menu }
+        s.remote.told_at = -1.0
+        if i.is_music() { s.send(.Lyrics(i.id.clone()), Request.lyrics(i.id)) }
+    }
+    s.remote.player.way = Way { source: Source { media_streams: i.media_streams.clone() }, audio: said.audio_stream_index, subtitle: said.subtitle_stream_index }
+    s.remote.player.paused = said.is_paused
+    // It speaks up every few seconds. In between, the clock goes on by itself.
+    let at = (said.position_ticks ?? 0).to_f64() / TICKS
+    if at != s.remote.told_at {
+        s.remote.told_at = at
+        s.remote.told = s.now
+    }
+    s.remote.clock(s.now)
+    // The server often doesn't know the queue. What this app sent there does as well, as long as it plays that.
+    if p.now_playing_queue.len() > 1 && p.now_playing_queue != s.remote.entries {
+        s.remote.entries = p.now_playing_queue.clone()
+        if in_list(s.remote.queue.items, i.id).is_none() { s.send(.PeerQueue, Request.titles(s.uid(), [e.id.clone() for e in p.now_playing_queue])) }
+    } else if in_list(s.remote.queue.items, i.id).is_none() { s.remote.queue.items = [] }
+    s.remote.find_place(p.playlist_item_id ?? "")
+}
+
+/// Works out where it is by now.
+fn Remote.clock(mut r: Remote, now: u64) {
+    let gone = if r.player.paused || now < r.told { 0.0 } else { (now - r.told).to_f64() / SECOND.to_f64() }
+    let at = r.told_at + gone
+    if now < r.player.held { return }
+    r.player.position = if r.player.total() > 0.0 { std.num.min<f64>(at, r.player.total()) } else { at }
+}
+
+/// Which of its titles plays, by its entry in the queue or else by its id.
+fn Remote.find_place(mut r: Remote, entry: str) {
+    let found: Option<u64> = .None
+    for n in 0..r.queue.items.len() {
+        if r.queue.items[n].id != r.player.item.id { continue }
+        // A song can be in it twice. The server may still name the entry before.
+        if found.is_none() || r.queue.items[n].playlist_item_id == .Some(entry.clone()) { found = .Some(n) }
+    }
+    if found is .Some(n) { r.queue.at = n }
+    let (n, at) = (r.queue.items.len(), r.queue.at)
+    let around = r.queue.repeat == .All && n > 1
+    r.player.next = if at + 1 < n { .Some(r.queue.items[at + 1].clone()) } else if around { .Some(r.queue.items[0].clone()) } else { .None }
+    r.player.previous = if at > 0 && at < n { .Some(r.queue.items[at - 1].clone()) } else { .None }
+}
+
+/// The titles of its queue, in the order it named them.
+fn State.on_peer_queue(mut s: State, body: [u8]) {
+    let all = titles_in(body) ?? []
+    let list: Vec<Item> = []
+    for e in s.remote.entries { if in_list(all, e.id) is .Some(i) { list.push(Item { playlist_item_id: e.playlist_item_id.clone(), ..i.clone() }) } }
+    s.remote.queue.items = move list
+    s.remote.find_place("")
+}
+
+fn repeat_of(mode: str) -> Repeat { match mode { "RepeatAll" => .All, "RepeatOne" => .One, _ => .Off } }
+
+fn Repeat.mode(r: Repeat) -> str { match r { .Off => "RepeatNone", .All => "RepeatAll", .One => "RepeatOne" } }
+
+/// Titles by their ids, in any order.
+fn Request.titles(uid: str, ids: Vec<str>) -> Request {
+    Request.get("/Items", [("userId", uid.clone()), ("ids", std.text.join(ids.slice(0, std.num.min<u64>(ids.len(), SENT_MOST)), ",")), ("enableTotalRecordCount", "false")])
+}
+
+// ---------------------------------------------------------------- telling it
+
+/// Has it play titles from the one at `n` on, `at` seconds into that, or take them into its queue.
+fn State.play_there(mut s: State, items: Vec<Item>, n: u64, at: f64, command: str, how: Choices) {
+    if items.is_empty() { return }
+    // Of a long list those from there on.
+    let from = if items.len() > SENT_MOST { n } else { 0 }
+    let some = [i.clone() for i in items.slice(from, std.num.min<u64>(from + SENT_MOST, items.len()))]
+    let ids = [i.id.clone() for i in some]
+    let list = s.remote.queue.items.clone()
+    if command == "PlayNow" { s.remote.queue.at = n - from; list = move some } else if !list.is_empty() {
+        let to = if command == "PlayNext" { std.num.min<u64>(s.remote.queue.at + 1, list.len()) } else { list.len() }
+        let rest = list.slice(to, list.len())
+        list.truncate(to)
+        for i in some { list.push(i.clone()) }
+        for i in rest { list.push(i.clone()) }
+    }
+    s.remote.queue.items = move list
+    s.send(.Told, Request { method: "POST", path: with_query("/Sessions/${s.remote.id}/Playing", [
+        ("playCommand", command.clone()), ("itemIds", std.text.join(ids, ",")), ("startIndex", if n > from { "${n - from}" } else { "" }), ("startPositionTicks", if at > 0.0 { "${(at * TICKS).to_i64()}" } else { "" })
+        ("mediaSourceId", how.version.clone()), ("audioStreamIndex", track_text(how.audio)), ("subtitleStreamIndex", track_text(how.subtitle))
+    ]) })
+    let what = if items.len() == 1 { "“${items[0].name}”" } else { "${items.len()} titles" }
+    s.say(if command == "PlayNow" { "Playing on ${s.remote.name}" } else { "Added $what on ${s.remote.name}" })
+    s.look_soon()
+}
+
+fn track_text(x: Option<i64>) -> str { if x is .Some(ix) { "$ix" } else { "" } }
+
+/// One of the server's words for the state of a playback, such as `Pause`.
+fn State.tell(mut s: State, command: str, at: f64 = -1.0) {
+    s.send(.Told, Request { method: "POST", path: with_query("/Sessions/${s.remote.id}/Playing/$command", [("seekPositionTicks", if at >= 0.0 { "${(at * TICKS).to_i64()}" } else { "" })]) })
+    s.look_soon()
+}
+
+/// Any other command, with what belongs to it.
+fn State.command_there(mut s: State, name: str, args: Vec<(str, str)>) {
+    let all = std.text.join(["${std.json.encode(k)}:${std.json.encode(x)}" for (k, x) in args], ",")
+    s.send(.Told, Request { method: "POST", path: "/Sessions/${s.remote.id}/Command", body: "{\"Name\":\"$name\",\"Arguments\":{$all}}" })
+    s.look_soon()
+}
+
+/// Looks soon at what came of it.
+fn State.look_soon(mut s: State) { s.remote.ask_at = .Some(s.now + SECOND / 3) }
+
+fn State.steer_to(mut s: State, to: f64) {
+    let at = std.num.clamp<f64>(to, 0.0, std.num.max<f64>(s.remote.player.total() - 1.0, 0.0))
+    s.tell("Seek", at)
+    s.remote.player.position = at
+    s.remote.told_at = at
+    s.remote.told = s.now
+    s.remote.player.held = s.now + SECOND
+}
+
+/// Carries out on the other device what the controls ask for, and shows it as done until it answers.
+fn State.steer(mut s: State, c: Control) {
+    let at = s.remote.player.position
+    match c {
+        .Toggle => { s.remote.player.paused = !s.remote.player.paused; s.tell("PlayPause") }
+        .Play => s.tell("Unpause")
+        .Pause => s.tell("Pause")
+        .Next => s.tell("NextTrack")
+        .Previous => s.tell("PreviousTrack")
+        .Stop => s.tell("Stop")
+        .SeekTo(to) => s.steer_to(to)
+        .SeekBy(by) => s.steer_to(at + by)
+        .Back => s.steer_to(at - s.prefs.back)
+        .Forward => s.steer_to(at + s.prefs.forward)
+        .Scrub(r) => s.remote.player.scrub = .Some(std.num.clamp<f32>(r, 0.0, 1.0))
+        .Drop => if s.remote.player.scrub is .Some(r) {
+            s.remote.player.scrub = .None
+            s.steer_to(r.to_f64() * s.remote.player.total())
+        }
+        .CancelScrub => s.remote.player.scrub = .None
+        .Point(x) => s.remote.player.point = x
+        .Volume(to) => s.turn_there(to)
+        .VolumeBy(by) => s.turn_there(s.remote.volume + by)
+        .Mute => { s.remote.muted = !s.remote.muted; s.command_there("ToggleMute", []) }
+        .Audio(ix) => { s.remote.player.menu = .None; s.command_there("SetAudioStreamIndex", [("Index", "$ix")]) }
+        .Subtitle(ix) => { s.remote.player.menu = .None; s.command_there("SetSubtitleStreamIndex", [("Index", "$ix")]) }
+        .Repeat(how) => { s.remote.player.menu = .None; s.remote.queue.repeat = how; s.command_there("SetRepeatMode", [("RepeatMode", how.mode())]) }
+        .Shuffle(on) => { s.remote.shuffled = on; s.command_there("SetShuffleQueue", [("ShuffleMode", if on { "Shuffle" } else { "Sorted" })]) }
+        .Jump(n) => { let all = s.remote.queue.items.clone(); s.play_there(all, n, 0.0, "PlayNow", Choices {}) }
+        .Menu(m) => s.remote.player.menu = if s.remote.player.menu == m { .None } else { m }
+        .CloseMenu => s.remote.player.menu = .None
+        _ => {}
+    }
+}
+
+fn State.turn_there(mut s: State, to: f64) {
+    s.remote.volume = std.num.clamp<f64>(to, 0.0, 100.0)
+    if s.remote.volume_at.is_none() { s.remote.volume_at = .Some(s.now + SECOND / 5) }
+}
+
+/// Sends what is due, and moves its clock on.
+fn State.tick_remote(mut s: State) {
+    if !s.remote.is_on() { return }
+    s.remote.clock(s.now)
+    if s.remote.volume_at is .Some(at) && at <= s.now {
+        s.remote.volume_at = .None
+        s.command_there("SetVolume", [("Volume", "${(s.remote.volume + 0.5).to_i64()}")])
+    }
+    if s.remote.ask_at is .Some(at) && at <= s.now {
+        s.remote.ask_at = .None
+        s.ask_peers()
+    }
+}
+
+/// The next moment `tick_remote` has something to do.
+fn Remote.next_tick(r: Remote, now: u64) -> Option<u64> {
+    if !r.is_on() { return .None }
+    let at = r.ask_at
+    if r.volume_at is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
+    if r.player.is_open() && !r.player.paused { let soon = now + SECOND / 4; at = .Some(std.num.min<u64>(at ?? soon, soon)) }
+    at
+}
+
+/// The devices to play on, this one first.
+fn State.peer_choices(s: State) -> Vec<Choice> {
+    let out = [choice("This Mac", "", !s.remote.is_on(), .PlayOn(""))]
+    for p in s.peers {
+        let who = if p.user_name is .Some(u) && s.session is .Some(x) && u != x.user_name { u.clone() } else { "" }
+        out.push(choice(p.device_name, together([p.client.clone(), who]), p.id == s.remote.id, .PlayOn(p.id.clone())))
+    }
+    if s.peers.is_empty() { out.push(heading("No other device is ready to play.")) }
+    if s.remote.can("DisplayContent") {
+        out.push(rule())
+        out.push(choice("Show there what I open here", "", s.remote.mirrors, .Mirror))
+    }
+    out
+}

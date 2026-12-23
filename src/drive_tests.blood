@@ -2,7 +2,8 @@
 /// `JF_STEPS=steps.txt blood test -k drive`. Skipped when that isn't set.
 ///
 /// A step is a word and its arguments. `a/b/#3` names a view by the keys on the way to it, and `@page` is the
-/// shown page. `=Next Up` names the topmost view with that text or description, `~Next` one that contains it.
+/// shown page. `=Next Up` names the topmost view with that text or description, `~Next` one that contains it, and
+/// `^Next Up` the undermost, which is on the page and not in what lies over it.
 namespace bloodfin
 
 fn view_id(path: str) -> ui.Id {
@@ -17,13 +18,17 @@ fn view_id(path: str) -> ui.Id {
 
 fn number(s: str) -> f64 { (try std.num.parse_f64(s)).ok() ?? 0.0 }
 
+fn set_pref(mut p: Prefs, name: str, value: str) needs { std.sys.Stdio } {
+    match name { "theme_songs" => p.theme_songs = value == "yes", "trailers" => p.trailers = value == "yes", "still_there" => p.still_there = number(value).to_u64(), "autoplay" => p.autoplay = value == "yes", "show_pictures" => p.show_pictures = value == "yes", _ => { std.sys.Stdio.eprintln("gave up on: no setting $name"); assert false } }
+}
+
 fn sixteenths(x: f64) -> i32 { (x * 16.0).to_i32() }
 
 fn text_in(w: ui.Scene<Msg>, at: u32, len: u32, name: str) -> bool {
     let (from, to) = (at.to_u64(), at.to_u64() + len.to_u64())
     if len == 0 || to > w.slab.v.decl.bytes.len() { return false }
     let text = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()[from..to])
-    if name.starts_with("=") { text == name[1..name.len()] } else { text.contains(name[1..name.len()]) }
+    if name.starts_with("=") || name.starts_with("^") { text == name[1..name.len()] } else { text.contains(name[1..name.len()]) }
 }
 
 /// Its middle has to be in the window, or a click there would go elsewhere.
@@ -41,18 +46,45 @@ fn where_is(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, name: str) -> Opti
     let leased = r.take_slot(ix)
     if move leased is .Some(lease) {
         let slot = move lease
-        if name.starts_with("=") || name.starts_with("~") {
+        let lowest = name.starts_with("^")
+        if name.starts_with("=") || name.starts_with("~") || lowest {
             // Texts and descriptions, by the number of their view. Later ones are on top.
             let found: Option<u64> = .None
             let many = slot.session.scene.node_count()
-            for n in 0..many { if text_in(slot.session.scene, slot.session.scene.slab.v.decl.text_at[n], slot.session.scene.slab.v.decl.text_len[n], name) && is_in_sight(slot.session.scene, n) { found = .Some(n) } }
+            for n in 0..many { if text_in(slot.session.scene, slot.session.scene.slab.v.decl.text_at[n], slot.session.scene.slab.v.decl.text_len[n], name) && is_in_sight(slot.session.scene, n) && (!lowest || found.is_none()) { found = .Some(n) } }
             for m in 0..slot.session.scene.slab.v.decl.marks.len() {
                 let node = slot.session.scene.slab.v.decl.marks[m].node.to_u64()
-                if text_in(slot.session.scene, slot.session.scene.slab.v.decl.marks[m].value_at, slot.session.scene.slab.v.decl.marks[m].value_len, name) && is_in_sight(slot.session.scene, node) && node >= (found ?? 0) { found = .Some(node) }
+                if text_in(slot.session.scene, slot.session.scene.slab.v.decl.marks[m].value_at, slot.session.scene.slab.v.decl.marks[m].value_len, name) && is_in_sight(slot.session.scene, node) && (if lowest { node <= (found ?? node) } else { node >= (found ?? 0) }) { found = .Some(node) }
+            }
+            // A field goes by its label, whatever is in it.
+            for m in 0..slot.session.scene.slab.v.decl.marks.len() {
+                let node = slot.session.scene.slab.v.decl.marks[m].node.to_u64()
+                if slot.session.scene.slab.v.decl.marks[m].field_label is .Some(l) && text_in(slot.session.scene, l.0, l.1, name) && is_in_sight(slot.session.scene, node) { found = .Some(node) }
             }
             if found is .Some(n) { out = .Some(slot.session.scene.slab.shown.presented[n]) }
         } else {
             out = slot.session.scene.rect_of(view_id(path))
+        }
+        r.restore_slot(ix, move slot)
+    }
+    out
+}
+
+/// Of the views described as `name` the one closest to the height `y`: a button of one row among many.
+fn where_beside(mut r: ui.app.Runner<ui.app.Main, Msg>, name: str, y: f32) -> Option<ui.Rect> {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
+    let out: Option<ui.Rect> = .None
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lease) {
+        let slot = move lease
+        let nodes: Vec<u64> = []
+        for n in 0..slot.session.scene.node_count() { if text_in(slot.session.scene, slot.session.scene.slab.v.decl.text_at[n], slot.session.scene.slab.v.decl.text_len[n], name) { nodes.push(n) } }
+        for m in 0..slot.session.scene.slab.v.decl.marks.len() { if text_in(slot.session.scene, slot.session.scene.slab.v.decl.marks[m].value_at, slot.session.scene.slab.v.decl.marks[m].value_len, name) { nodes.push(slot.session.scene.slab.v.decl.marks[m].node.to_u64()) } }
+        for n in nodes {
+            if !is_in_sight(slot.session.scene, n) { continue }
+            let b = slot.session.scene.slab.shown.presented[n]
+            if out is .Some(o) && (o.y + o.h / 2.0 - y).abs() <= (b.y + b.h / 2.0 - y).abs() { continue }
+            out = .Some(b)
         }
         r.restore_slot(ix, move slot)
     }
@@ -85,17 +117,23 @@ fn press_key(mut r: ui.app.Runner<ui.app.Main, Msg>, spec: str) needs { ui.Windo
 fn summary(s: State) -> str {
     if s.session.is_none() { return "form ${s.form.stage} code=${s.form.quick.code} busy=${s.form.busy} error=${s.form.error}" }
     let p = s.page()
-    let page = "${p.kind} depth=${s.pages.len()} items=${p.items.len()}/${p.total} list_y=${p.list_y.to_i64()} loading=${p.loading} error=${p.error} episodes=${p.episodes.len()} pictures=${s.pictures.len()} title=${p.title}${p.item.name} toasts=${s.toasts.len()}"
+    let page = "${p.kind} depth=${s.pages.len()} items=${p.items.len()}/${p.total} list_y=${p.list_y.to_i64()} loading=${p.loading} error=${p.error} episodes=${p.episodes.len()} pictures=${s.pictures.len()} title=${p.title}${p.item.name} toasts=${std.text.join([t.text.clone() for t in s.toasts], " / ")}"
     let q = s.player
     if !q.is_open() { return page }
     "playing ${q.item.name} started=${q.started} at=${decimal(q.position)}/${decimal(q.duration)} cached=${decimal(q.cached)} paused=${q.paused} transcoding=${q.way.transcoding} decoder=${q.decoder} audio=${q.way.audio ?? -9} subtitle=${q.way.subtitle ?? -9} tracks=${q.tracks.len()} volume=${decimal(s.prefs.volume)} muted=${s.prefs.muted} speed=${decimal(q.speed)} menu=${q.menu} error=${q.error}"
 }
 
 /// Whether what a waiting step waits for has come true.
-fn holds_now(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, o: Outside, words: Vec<str>) -> bool needs { ui.WindowHost } {
+fn holds_now(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, o: Outside, words: Vec<str>) -> bool needs { ui.WindowHost, std.sys.Fs } {
     match words[0] {
         "see" | "click" | "double" | "hover" => where_is(mut r, s, words[1]).is_some()
+        "by" => where_is(mut r, s, words[2]) is .Some(b) && where_beside(mut r, words[1], b.y + b.h / 2.0).is_some()
         "gone" => where_is(mut r, s, words[1]).is_none()
+        // What is played, here or on the device this one controls.
+        "plays" => s.deck().is_open() && s.deck().item.name == words[1]
+        "silent" => !s.deck().is_open()
+        // What another program or the other app has written.
+        "file" => (try std.sys.Fs.exists(words[1])).ok() ?? false
         "reveal" => {
             if where_is(mut r, s, words[1]).is_some() { return true }
             post(mut r, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, sixteenths(-120.0))
@@ -111,11 +149,11 @@ fn holds_now(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, o: Outside, words
     }
 }
 
-fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.WindowHost, Native, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.WindowHost, Native, ui.desktop.CredentialHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
     defer r.close()
     r.set_idle_wait_ms(1)
-    let want: Vec<Picture> = []
+    let want = Wants {}
     let at: u64 = 0
     let since = std.perf.now_ns()
     let began = since
@@ -146,7 +184,13 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
         if line.is_empty() || line.starts_with("//") { at += 1; continue }
         let words = [w.clone() for w in line.split(" ")]
         // A text has spaces.
-        if words.len() > 2 && (words[1].starts_with("=") || words[1].starts_with("~")) { words = [words[0].clone(), line[words[0].len() + 1..line.len()].clone()] }
+        if words.len() > 2 && (words[0] == "plays" || words[1].starts_with("=") || words[1].starts_with("~") || words[1].starts_with("^")) { words = [words[0].clone(), line[words[0].len() + 1..line.len()].clone()] }
+        // `by =Rename @ =Phone`: the button of that name in the row where the other text is.
+        if words[0] == "by" {
+            let names = line[3..line.len()].clone()
+            let two = [x.clone() for x in names.split(" @ ")]
+            words = ["by", two[0].clone(), two[1].clone()]
+        }
         if words[0] == "wait" && now - since < (number(words[1]) * 1000000.0).to_u64() { continue }
         if !holds_now(mut r, s, o, words) {
             if now - since > 20 * SECOND { return "gave up on: $line\n${summary(s)}" }
@@ -164,7 +208,14 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
                     point(mut r, ui.engine.EV_UP, x, y)
                 }
             }
+            "by" => {
+                let .Some(t) = where_is(mut r, s, words[2]) else { continue }
+                let .Some(b) = where_beside(mut r, words[1], t.y + t.h / 2.0) else { continue }
+                for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { point(mut r, kind, (b.x + b.w / 2.0).to_f64(), (b.y + b.h / 2.0).to_f64()) }
+            }
             "move" => point(mut r, ui.engine.EV_MOVE, number(words[1]), number(words[2]))
+            // What `Outside.turn` does when the system tells of a right click; no window without a screen gets one.
+            "menu" => s.right_click(want.pointed)
             "press" => {
                 point(mut r, ui.engine.EV_MOVE, number(words[1]), number(words[2]))
                 point(mut r, ui.engine.EV_DOWN, number(words[1]), number(words[2]))
@@ -176,6 +227,13 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
             // Wire deltas say how the content moves, so they point the other way.
             "wheel" => post(mut r, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, sixteenths(-number(words[1])), sixteenths(-number(words[2])))
             "type" => for c in rest.chars() { post(mut r, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+            // Types what another program has written.
+            "enter" => for c in ((try std.sys.Fs.read_text(words[1])).ok() ?? "").trim().chars() { post(mut r, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+            // The file the next file dialog gives.
+            // What the window for long texts would send.
+            "edits" => { let text = rest[words[1].len() + 1..rest.len()].clone(); s.edit(words[1].clone(), .Text, text) }
+            "opened" => std.sys.Stdio.eprintln("opened: ${std.text.join(ui.desktop.MemoryDesktopCtrl.opened_urls(), " ")}")
+            "choose" => ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([rest.clone()]))
             "key" => press_key(mut r, words[1])
             // Quits after a while in which nothing happened: the loop slept, and the state's clock stood still.
             "quit" => {
@@ -194,6 +252,22 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
             "tell" => { let _ = try std.sys.write_text(words[1], summary(s)) }
             "write" => { let _ = try std.sys.write_text(words[1], rest[words[1].len() + 1..rest.len()]) }
             "say" => std.sys.Stdio.eprintln("[${(now - began) / 1000000} ms, $turns turns] ${summary(s)}")
+            "queue" => {
+                let q = s.line_up()
+                std.sys.Stdio.eprintln("queue at ${q.at}: ${std.text.join([i.name.clone() for i in q.items], ", ")}; repeat ${q.repeat} mixed ${s.is_shuffled()} lyrics ${s.deck().lyrics.len()} sung ${s.deck().lyric_at() ?? 99} remote '${s.remote.name}' playing '${s.deck().item.name}' at ${decimal(s.deck().position)} paused ${s.deck().paused} volume ${decimal(s.loudness().0)}")
+            }
+            "photo" => std.sys.Stdio.eprintln(if s.photos.is_open() { "photo ${s.photos.at + 1} of ${s.photos.items.len()}: ${s.photos.items[s.photos.at].name} loved ${s.photos.items[s.photos.at].user_data.is_favorite} runs ${s.photos.runs} close ${s.photos.close} buttons ${s.photos.buttons} pictures ${s.pictures.len()}" } else { "photo: none" })
+            "party" => std.sys.Stdio.eprintln("party '${s.party.name}' of ${std.text.join(s.party.members, ", ")} is ${s.party.state} step ${s.party.step} follows ${s.party.follows}; ${s.queue.items.len()} titles at ${s.queue.at} repeat ${s.queue.repeat} mixed ${s.is_shuffled()}; '${s.player.item.name}' started ${s.player.started} paused ${s.player.paused} at ${decimal(s.player.position)} gap ${decimal(s.party.expected(s.now) - s.player.position)} evened ${decimal(s.party.behind)} speed ${decimal(s.player.speed)} clock ${s.party.ahead.is_some()} probes ${s.party.probes.len()} toasts ${std.text.join([t.text.clone() for t in s.toasts], " / ")}")
+            "theme" => std.sys.Stdio.eprintln("theme of '${s.theme.owner}' song '${o.song}' open ${o.singer.is_open()} heard ${o.sings} unattended ${s.unattended} asks ${s.player.asks}")
+            // Changes one of the app's own settings, as its page does.
+            "pref" => s.change_prefs { mut p => set_pref(mut p, words[1], words[2]) }
+            "picks" => std.sys.Stdio.eprintln("picks ${s.picks.len()}: ${std.text.join([i.name.clone() for i in s.picks], ", ")}")
+            // Holds these keys down until told otherwise.
+            "hold" => { s.cmd_down = rest.contains("cmd"); s.shift_down = rest.contains("shift") }
+            "files" => {
+                for d in s.downloads { std.sys.Stdio.eprintln("${d.how} ${d.percent()} % ${d.path} ${d.detail()}") }
+                std.sys.Stdio.eprintln("opened last: ${o.opened}")
+            }
             _ => {}
         }
         at += 1
@@ -204,13 +278,15 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
 }
 
 test "drive" {
-    provide { ui.WindowHost, Native, ui.desktop.CredentialHost.Memory, std.sys.Host } {
+    provide { ui.WindowHost, Native, ui.desktop.CredentialHost.Memory, ui.desktop.Host.Memory, std.sys.Host } {
         let path = std.sys.Env.var("JF_STEPS") ?? ""
         if !path.is_empty() {
             let text = (try std.sys.Fs.read_text(path)).ok() ?? "no steps"
-            let s = State { device: "Test Mac" }
-            s.prefs.device_id = "drive"
-            let problem = follow(text.trim().split("\n"), move s, Outside { mpv_options: ["ao=null"], dir: std.sys.Env.var("JF_DIR") ?? "" })
+            // Two of them at once can control each other.
+            let device = std.sys.Env.var("JF_DEVICE") ?? "Test Mac"
+            let s = State { device: device.clone() }
+            s.prefs.device_id = "drive ${device}"
+            let problem = follow(text.trim().split("\n"), move s, Outside { mpv_options: ["ao=null"], dir: std.sys.Env.var("JF_DIR") ?? "", downloads: std.sys.Env.var("JF_DOWNLOADS") ?? "/dev/null", pretends: true })
             if !problem.is_empty() { std.sys.Stdio.eprintln(problem) }
             assert problem.is_empty()
         }

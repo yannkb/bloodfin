@@ -31,6 +31,8 @@ pub struct Prefs {
     intro: Skip = .Ask
     recap: Skip = .Ask
     outro: Skip = .Ask
+    /// The next episode shows over the end of this one.
+    offer_next: bool = true
     preview: Skip = .Ask
     commercial: Skip = .Ask
     fit: Fit = .Whole
@@ -41,6 +43,8 @@ pub struct Prefs {
     subtitle_bold: bool = false
     subtitle_color: str = "#FFFFFF"
     subtitle_edge: Edge = .Outline
+    /// In hundredths of the picture's height, 100 being the usual place.
+    subtitle_height: u64 = 100
     /// Subtitles that bring their own look get this one too.
     subtitle_force: bool = false
 
@@ -52,10 +56,29 @@ pub struct Prefs {
     /// Songs play equally loud.
     same_loudness: bool = true
 
+    /// Shows whose last episode was seen this many days ago leave Next Up; 0 keeps them.
+    next_up_days: u64 = 365
+    /// Next Up also has shows being watched again.
+    rewatching: bool = false
+    /// On the home page episodes show the picture of their show.
+    show_pictures: bool = false
+    /// Asks whether someone is still there after so many episodes in a row; 0 never does.
+    still_there: u64 = 0
+    trailers: bool = false
+    theme_songs: bool = false
+    /// How long a slideshow shows each photo.
+    slide_seconds: f64 = 5.0
+    /// Other devices may play to this Mac.
+    controllable: bool = true
+
     /// Reads far ahead, into a file while there is room for one.
     read_ahead: bool = true
     /// The picture has a layer of its own. Drawn with the rest of the window it costs more.
     own_layer: bool = true
+
+    /// Which side each library was left at, and how each side was looked at.
+    sides: Map<str, str> = Map.new()
+    looks: Map<str, Look> = Map.new()
 
     width: f32 = 1240.0
     height: f32 = 800.0
@@ -78,6 +101,11 @@ pub struct Form {
     url: str = ""
     server_name: str = ""
     quick: QuickConnect = QuickConnect {}
+    /// The file on the server that holds the PIN for a new password.
+    pin_file: str = ""
+    /// Who may be shown on the sign-in page, and what the server says there.
+    people: Vec<User> = []
+    message: str = ""
     busy: bool = false
     error: str = ""
 }
@@ -85,12 +113,8 @@ pub struct Form {
 @derive(Copy, Eq)
 pub enum Field { Server, User, Password, Search }
 
-pub struct Shelf { view: str, title: str, items: Vec<Item> }
-
 pub struct Home {
-    resume: Vec<Item> = []
-    next_up: Vec<Item> = []
-    latest: Vec<Shelf> = []
+    shelves: Vec<Shelf> = []
     /// Something it shows has changed since it was fetched.
     stale: bool = true
     loaded: bool = false
@@ -98,17 +122,28 @@ pub struct Home {
 
 pub struct Search {
     text: str = ""
-    results: Vec<Item> = []
-    /// The text `results` answers, and when to ask about a newer one.
+    /// What was found, by where the server looked, and what came in for a newer text before its titles did.
+    shelves: Vec<Shelf> = []
+    fresh: Vec<Shelf> = []
+    /// The text `shelves` answers, and when to ask about a newer one.
     answered: str = ""
     ask_at: Option<u64> = .None
 }
 
 @derive(Copy, Eq, Show)
-pub enum PageKind { Home, Search, Grid, Detail }
+pub enum PageKind {
+    Home
+    Search
+    Grid
+    Detail
+    /// Settings and the like, made of rows; see `panels/`.
+    Panel
+    /// What plays, with its queue and its lyrics.
+    Playing
+}
 
 @derive(Copy, Eq, Show)
-pub enum Menu { None, User, Genre, Sort, Source, Audio, Subtitle, Second, Speed, Quality, Chapters, Queue, More, Fit, Repeat, Device }
+pub enum Menu { None, User, Peers, Party, Downloads, Filter, Sort, Days, Source, Audio, Subtitle, Second, Speed, Quality, Chapters, Queue, More, Fit, Repeat, Device }
 
 /// One visited page with everything it shows, so Back returns to it as it was.
 pub struct Page {
@@ -124,15 +159,31 @@ pub struct Page {
     menu: Menu = .None
     loading: bool = false
     error: str = ""
-    /// Something it shows may have changed since it was fetched.
+    /// Something it shows may have changed since it was fetched, or something may have joined or left its list.
     stale: bool = false
+    outdated: bool = false
 
-    // Grid
+    /// Its shelves, by their keys, and those the server put together, such as suggestions by reason.
+    shelves: Vec<Shelf> = []
+    groups: Vec<Shelf> = []
+    /// Shelves on their way.
+    waiting: u64 = 0
+
+    // Grid, and the list on a page about one title
     title: str = ""
+    /// The library it is of, and which side of it shows.
+    library: Item = Item {}
+    side: str = ""
     filter: Filter = Filter {}
     items: Vec<Item> = []
     total: u64 = 0
-    genres: Vec<str> = []
+    /// What there is to narrow the list down by.
+    found: Found = Found {}
+    spoken: Spoken = Spoken {}
+    asked_found: bool = false
+    guide: Guide = Guide {}
+    timers: Vec<Timer> = []
+    repeats: Vec<Timer> = []
     /// The newest request for `items`. Answers to older ones, for another order or filter, don't count.
     asked: u64 = 0
     /// That request starts the list over. What it replaces stays on screen until the answer is here.
@@ -148,11 +199,14 @@ pub struct Page {
     /// The episode to continue a series with.
     next: Option<Item> = .None
     people: Vec<Item> = []
-    similar: Vec<Item> = []
     /// Chosen before playing; None leaves it to the server.
     source: u64 = 0
     audio: Option<i64> = .None
     subtitle: Option<i64> = .None
+
+    panel: Panel = Panel {}
+    /// Its song, once the server has said.
+    theme: Option<Theme> = .None
 }
 
 pub struct Toast {
@@ -170,17 +224,26 @@ pub enum Tag {
     QuickStart
     QuickCheck
     Views
-    Resume
-    NextUp
-    Latest(str)
+    /// A shelf of a page, or of the home page with 0.
+    Shelf { page: u64, key: str }
+    Upcoming(u64)
+    Advice(u64)
     Grid { page: u64 }
-    Genres(u64)
+    /// What a list can be narrowed down by.
+    Found(u64)
+    Spoken(u64)
+    Channels(u64)
+    Listings(u64)
+    Timers(u64)
+    Repeats(u64)
+    /// How something is usually recorded.
+    Defaults { series: bool }
     Item(u64)
-    Similar(u64)
     Seasons(u64)
     Episodes { page: u64, season: str }
     SeriesNext(u64)
-    Search(str)
+    /// What was found for a text at one of the places to look.
+    Search { text: str, path: str }
     /// Played or favourite was set.
     Marked
     Playback(u64)
@@ -192,12 +255,56 @@ pub enum Tag {
     Lyrics(str)
     /// All about the title that plays, by its id.
     Playing(str)
-    /// The next episode with its tracks.
-    NextFull(str)
     /// What is in a list, to play it.
-    PlayAll { shuffled: bool }
+    Gathered(Purpose)
+    /// All about the title whose menu is open.
+    Menu(str)
+    /// The lists some titles can go into.
+    Lists { ids: str, playlist: bool }
+    /// Who may see a playlist.
+    Playlist { id: str, name: str }
+    Deleted(str)
+    /// A file, saved as it came.
+    Fetched
     /// Where a playback stands; see `State.reports`.
     Report
+    /// The devices that can be controlled, the queue of the one that is, and a command to it.
+    Peers
+    PeerQueue
+    Told
+    /// The titles another device wants played here.
+    Ordered(PlayOrder)
+    /// The photos beside this one, or those of a slideshow with "".
+    Photos(str)
+    /// One of several titles; see `Batch`.
+    Each
+    /// The song of a page, and what is to be shown before these titles.
+    Theme(u64)
+    Intros { items: Vec<Item>, plain: Vec<Item>, how: Choices }
+    /// Something for the group, the groups there are, titles of its list, and the server's time, asked at this one.
+    Party
+    Circles
+    PartyTitles(Vec<str>)
+    Clock(u64)
+    /// The user as the server knows them, and what they chose for all their devices.
+    Me
+    Wishes
+    /// Who may be shown on the sign-in page, and what it says.
+    People
+    Greeting
+    /// A PIN was made for someone who forgot their password, and this one was used.
+    PinMade
+    PinUsed(str)
+    /// A document of a page of rows.
+    Doc { page: u64, name: str, text: bool }
+    /// Changed documents were sent back.
+    Saved(u64)
+    /// The server was told to do something.
+    Called { page: u64, said: str, missing: str, leave: bool }
+    /// The folders in one on the server.
+    Folders(str)
+    /// An answer to an account that isn't the one in use.
+    Elsewhere
     Ignored
 }
 
@@ -205,8 +312,8 @@ pub enum Tag {
 pub enum Job {
     Http { id: u64, url: str, request: Request, token: str }
     Cancel(u64)
-    /// Save the session in the Keychain, or remove it.
-    KeepSession(Option<Session>)
+    /// Save who is signed in, and where, in the Keychain.
+    KeepAccounts
     KeepPrefs
     /// Start the player core if it isn't running and play this.
     Load(Load)
@@ -215,6 +322,21 @@ pub enum Job {
     /// Tell the system's media controls what plays and where it stands.
     NowPlaying
     ClosePlayer
+    /// Ask for text of several lines in a sheet; it goes to the value at `path`.
+    Write { path: str, title: str, text: str }
+    /// Have a file chosen and put it into the requests of the call.
+    PickFile(Call)
+    Copy(str)
+    /// Open an address in the browser.
+    Visit(str)
+    /// Save what is there as a file called `name` in the Downloads folder.
+    Fetch { id: u64, url: str, token: str, name: str }
+    /// Open a file in the app the Mac opens such files with, or show it in the Finder.
+    OpenFile { path: str, in_finder: bool }
+    /// The live connection to the server; see `wire.blood`.
+    OpenWire { url: str, token: str }
+    SendWire(str)
+    CloseWire
 }
 
 pub enum Msg {
@@ -229,14 +351,26 @@ pub enum Msg {
     UsePassword
     ChangeServer
     SignOut
+    /// Uses another account of those signed in, by its place among them.
+    SwitchTo(u64)
+    SignOutOf(u64)
+    AddAccount
+    /// Fills in one of the names the sign-in page shows.
+    PickUser(str)
+    /// Asks for a user's name, has the server make a PIN for them, and trades that in for a new password.
+    ForgotPassword
+    MakePin(str)
+    UsePin(str)
     Autoplay(bool)
 
     GoHome
     GoSearch
     /// Opens any item the app knows, by id.
     Open(str)
-    /// The show the current episode belongs to.
-    OpenSeries
+    /// Opens a title of which only this is known, such as the show of an episode.
+    OpenNamed { id: str, name: str, kind: str }
+    OpenSide { id: str, side: str }
+    OpenList { title: str, filter: Filter }
     Genre(str)
     Back
     Reload
@@ -245,10 +379,15 @@ pub enum Msg {
     Strip { key: str, dx: f32, most: f32, glide: bool }
 
     Menu(Menu)
+    /// Another order, or the same one the other way round.
     Sort(SortBy)
-    Unplayed(bool)
-    Favorites(bool)
-    PickGenre(str)
+    Arrange(Layout)
+    Condition { name: str, value: str }
+    NoConditions
+    Letter(str)
+    GuideTo(i64)
+    WatchChannel { id: str, name: str }
+    Record { id: str, series: bool }
     PickSeason(str)
     PickSource(u64)
     PickAudio(i64)
@@ -257,8 +396,92 @@ pub enum Msg {
     SetFavorite { id: str, on: bool }
     DismissToast(u64)
 
+    /// Opens a page of rows.
+    Show { name: str, id: str }
+    /// Another side of it.
+    Side(str)
+    /// Something to look up on it.
+    Query(str)
+    /// More of its list.
+    More
+    /// Opens or closes the choices of a row.
+    Choose(str)
+    /// Narrows down open choices.
+    Filter(str)
+    Edit { path: str, how: How, text: str }
+    /// The libraries in a new order, as JSON.
+    Reorder(str)
+    /// Asks for text of several lines.
+    Write { path: str, title: str }
+    Save
+    Discard
+    Call(Call)
+    PickFile(Call)
+    Ask(Question)
+    Blank { n: u64, text: str }
+    /// Opens or closes the choices of a blank.
+    ChooseBlank(u64)
+    /// Yes to the question, or no.
+    Answer
+    Dismiss
+    Copy(str)
+    /// Copies where another player finds the file of a title.
+    CopyAddress(str)
+    Visit(str)
+
     Play { id: str, resume: bool }
+    /// Plays a title from a point, in seconds.
+    PlayAt { id: str, at: f64 }
+    /// Plays the page's list from this one on.
+    PlayHere(u64)
+    /// Plays all of the page's list, or shuffles it.
+    PlayList(bool)
+    PlayAs { id: str, how: Purpose }
     Player(Control)
+    /// Opens the page about what plays at one of its sides, or closes it; or only turns to a side of it.
+    ShowPlaying(str)
+    TurnPlaying(str)
+    /// Changes to the titles waiting in the queue.
+    MoveInQueue { n: u64, up: bool }
+    DropFromQueue(u64)
+    ClearQueue
+    /// Plays on the device with this session from now on, or with "" here again.
+    PlayOn(str)
+    /// Watching together with others.
+    Party(PartyAct)
+    /// Pages opened here show on the other device too, or no longer.
+    Mirror
+    /// A key of the other device's remote control.
+    SendKey(str)
+    /// The menu of a title, at a point of the window.
+    TitleMenu { id: str, x: f32, y: f32 }
+    NoTitleMenu
+    /// Asks for a playlist or a collection the titles go into, their ids separated by commas.
+    AddTo { ids: str, playlist: bool }
+    /// Chooses the title, for something to be done with several.
+    Pick(str)
+    PickAll
+    PickNone
+    PlayPicks(Purpose)
+    /// The same request for each of several titles.
+    Each { method: str, paths: Vec<str>, said: str }
+    /// A slideshow of what is in a folder, or with "" of what this page lists.
+    Slides { id: str, mixed: bool }
+    SlidesFrom(str)
+    Photo(PhotoKey)
+    /// Asks for another name of a playlist, and who may see it.
+    EditPlaylist(str)
+    Delete(str)
+    Download(str)
+    /// Fetches a book and opens it in the app the Mac opens such files with.
+    OpenBook(str)
+    /// Takes one off the list, stopping it when it is under way.
+    DropDownload(u64)
+    /// Tries one again that failed.
+    AgainDownload(u64)
+    /// Takes those off the list that are there or failed.
+    TidyDownloads
+    OpenFile { path: str, in_finder: bool }
     /// A click on the picture: one pauses, two go to full screen.
     StagePress(u32)
     Fullscreen
@@ -281,24 +504,65 @@ pub struct State {
     now: u64 = 0
     /// Local time in minutes since midnight.
     minutes: u64 = 0
+    /// The time in seconds since 1970, and what local time adds to it.
+    wall: i64 = 0
+    zone: i64 = 0
     fullscreen: bool = false
     /// The window stays above those of other apps.
     on_top: bool = false
     /// Quitting: the window is gone, and the app ends once the server knows everything, or else at this time.
     quit_by: Option<u64> = .None
+    /// Where the pointer is in the window.
+    pointer_x: f32 = 0.0
+    pointer_y: f32 = 0.0
     /// A keyboard scroll for `Outside.look` to carry out: the toolkit owns the offsets.
     want_scroll: f32 = 0.0
+    /// What gets the keyboard once it is there.
+    want_focus: Option<ui.Id> = .None
+    /// The caret is in a text field, so keys without ⌘ are letters.
+    types: bool = false
+    /// Which of these keys are held.
+    cmd_down: bool = false
+    shift_down: bool = false
+    /// Another device asked for full screen, or out of it.
+    want_fullscreen: bool = false
 
     session: Option<Session> = .None
+    /// Everyone signed in on this Mac; `session` is one of them.
+    accounts: Vec<Session> = []
+    me: User = User {}
+    /// The parts of the home screen in the order the user gave them, empty when they gave none.
+    home_choice: Vec<str> = []
     form: Form = Form {}
+    /// What the user has to answer before anything else.
+    question: Option<Question> = .None
+    /// The blank whose choices are open.
+    blank: Option<u64> = .None
+    title_menu: Option<TitleMenu> = .None
+    /// The titles chosen to do something with all of them.
+    picks: Vec<Item> = []
+    batch: Batch = Batch {}
+    folders: Folders = Folders {}
+    /// What was typed to narrow down open choices.
+    filter: str = ""
 
     /// Visited pages; the last one shows. Empty until someone signs in.
     pages: Vec<Page> = []
     views: Vec<Item> = []
     home: Home = Home {}
     search: Search = Search {}
+    photos: Photos = Photos {}
     player: Player = Player {}
     queue: Queue = Queue {}
+    /// The devices to play on, and the one in use instead of this Mac.
+    peers: Vec<Peer> = []
+    remote: Remote = Remote {}
+    party: Party = Party {}
+    /// The song behind the page that shows.
+    theme: Theme = Theme {}
+    /// So many episodes followed one another since the user last did something.
+    unattended: u64 = 0
+    wire: Wire = Wire {}
     /// Where sound can go, once the player has run.
     devices: Vec<Device> = []
     toasts: Vec<Toast> = []
@@ -310,6 +574,11 @@ pub struct State {
     reports: Vec<QueuedReport> = []
     /// By item, for those played since the app started.
     marks: Map<str, Mark> = Map.new()
+
+    /// Files on their way into the Downloads folder, and those that were.
+    downloads: Vec<Download> = []
+    /// How many came since nothing was on its way.
+    fetched: u64 = 0
 
     /// Requests under way.
     tags: Map<u64, Tag> = Map.new()
@@ -348,16 +617,24 @@ pub fn State.tick(mut s: State) -> bool {
     let before = s.toasts.len()
     if before > 0 { s.toasts = [Toast { id: t.id, text: t.text.clone(), until: t.until, bad: t.bad } for t in s.toasts if t.until > s.now] }
     if s.search.ask_at is .Some(at) && at <= s.now { s.ask_search() }
+    s.tick_panel()
     s.tick_player()
-    s.toasts.len() != before
+    s.tick_party()
+    s.tick_remote()
+    s.tick_wire()
+    s.tick_theme()
+    s.tick_photos() || s.toasts.len() != before
 }
 
 /// The next moment `tick` has something to do.
 pub fn State.next_tick(s: State) -> Option<u64> {
     let at: Option<u64> = s.search.ask_at
     if s.quit_by is .Some(q) { at = .Some(std.num.min<u64>(at ?? q, q)) }
+    if !s.pages.is_empty() && !s.player.fills() && s.page().panel.again_at is .Some(a) { at = .Some(std.num.min<u64>(at ?? a, a)) }
     for t in s.toasts { at = .Some(std.num.min<u64>(at ?? t.until, t.until)) }
-    if s.player.next_tick(s.now) is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) }
+    let slides = if s.player.fills() { Option<u64>.None } else { s.photos.next_tick(s.now) }
+    for next in [s.player.next_tick(s.now), s.remote.next_tick(s.now), s.wire.next_tick(s.player.fills()), s.party_tick_at(), slides] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
+    if s.is_fetching() { let soon = s.now + SECOND / 2; at = .Some(std.num.min<u64>(at ?? soon, soon)) }
     at
 }
 
@@ -365,10 +642,25 @@ pub fn State.next_tick(s: State) -> Option<u64> {
 
 /// Everything the pointer and keyboard can do.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if s.would_lose_changes(msg) {
+        s.ask(Question { title: "Leave without saving?", text: "What you changed on this page is lost.", label: "Leave", bad: true, then: [move msg] })
+        return
+    }
+    // A choice closes the menu it was made in, but only once it is carried out: that can take what the menu knows.
+    let open = if s.title_menu is .Some(m) && msg.is_choice() { m.item.id.clone() } else { "" }
+    carry_out(mut s, move msg, mut cmds)
+    if !open.is_empty() && s.title_menu is .Some(m) && m.item.id == open { s.title_menu = .None }
+}
+
+/// Whether the user did something, and not the window or a pointer passing by.
+fn Msg.is_choice(m: Msg) -> bool { match m { .Resized(_) | .Strip { .. } | .Scroll(_) | .CheckQuick | .DismissToast(_) | .TitleMenu { .. } => false, _ => true } }
+
+fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
         // The last position still has to reach the server: `Outside.turn` waits for that, then ends the app.
         .Quit => if s.quit_by.is_none() {
             s.quit_by = .Some(s.now + LAST_WORDS)
+            s.leave_party()
             s.stop()
             s.outbox.push(.KeepPrefs)
         }
@@ -406,8 +698,25 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChangeServer => s.form = Form { server: s.form.server.clone() }
         .SignOut => {
             s.send(.Ignored, Request.logout())
+            s.forget_session()
             s.leave("")
         }
+        .SwitchTo(n) => s.switch_to(n)
+        .SignOutOf(n) => s.sign_out_of(n)
+        .AddAccount => {
+            s.leave("")
+            s.form = Form { server: s.prefs.server.clone() }
+        }
+        .PickUser(name) => {
+            let open = false
+            for u in s.form.people { if u.name == name && !u.has_password { open = true } }
+            s.form.user = move name
+            s.form.password = ""
+            if open { s.sign_in() } else { cmds.focus(ui.key("root").child("sign-in").child("form").child("password-box").child("password")) }
+        }
+        .ForgotPassword => s.ask(forgot_question(s.form.user))
+        .MakePin(name) => s.send(.PinMade, Request.make_pin(name))
+        .UsePin(pin) => s.send(.PinUsed(pin.clone()), Request.use_pin(pin))
         .Autoplay(on) => s.change_prefs { mut p => p.autoplay = on }
 
         .GoHome => s.go_home()
@@ -415,16 +724,14 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.go_search()
             cmds.focus(search_field())
         }
-        .Open(id) => s.open(id)
-        .OpenSeries => if s.page().item.series_id is .Some(id) {
-            // The episode knows little of its show, so the page fills in as answers arrive.
-            let name = (s.page().item.series_name ?? "").clone()
-            let known = s.find(id) ?? Item { id: id.clone(), name, kind: "Series" }
-            s.open_detail(move known)
-        }
+        .Open(id) => if !s.pick(id) { s.open(id) }
+        // Little is known of it, so the page fills in as answers arrive.
+        .OpenNamed { id, name, kind } => { let known = s.find(id) ?? Item { id: id.clone(), name: name.clone(), kind: kind.clone() }; s.open_item(move known) }
+        .OpenSide { id, side } => if s.find(id) is .Some(v) { s.open_library(v, side) }
+        .OpenList { title, filter } => s.open_grid(title, move filter)
         .Genre(name) => {
-            let types = if s.page().item.is("Series") { "Series" } else { "Movie" }
-            s.open_grid(name, Filter { genre: name.clone(), types })
+            let types = match s.page().item.kind { "Series" | "Episode" => "Series", "MusicAlbum" | "MusicArtist" => "MusicAlbum", "Book" | "AudioBook" => "Book,AudioBook", "MusicVideo" => "MusicVideo", _ => "Movie" }
+            s.open_grid(name, Filter { types, fixed: [("genres", name.clone())] })
         }
         .Back => s.back()
         .Reload => s.reload()
@@ -438,28 +745,46 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 
         .Menu(m) => {
             let ix = s.top()
+            s.title_menu = .None
+            s.filter = ""
             s.pages[ix].menu = if s.pages[ix].menu == m { .None } else { m }
+            if s.pages[ix].menu == .Filter { s.ask_conditions() }
+            if s.pages[ix].menu == .Peers { s.ask_peers() }
+            if s.pages[ix].menu == .Party { s.ask_circles() }
         }
         .Sort(by) => {
             let ix = s.top()
-            s.pages[ix].filter.sort = by
+            let look = s.pages[ix].filter.look
+            s.pages[ix].filter.look.backwards = if look.sort == by { !look.backwards } else { false }
+            s.pages[ix].filter.look.sort = by
+            s.keep_look()
             s.restart_grid()
         }
-        .Unplayed(on) => {
+        .Arrange(how) => {
             let ix = s.top()
-            s.pages[ix].filter.unplayed = on
-            s.restart_grid()
+            s.pages[ix].filter.look.layout = how
+            s.want_scroll = -1000000.0
+            s.keep_look()
         }
-        .Favorites(on) => {
+        // The menu stays: there may be more to choose.
+        .Condition { name, value } => {
             let ix = s.top()
-            s.pages[ix].filter.favorite = on
-            s.restart_grid()
+            s.pages[ix].filter.toggle(name, value)
+            s.list_anew(ix)
         }
-        .PickGenre(name) => {
+        .NoConditions => {
             let ix = s.top()
-            s.pages[ix].filter.genre = move name
-            s.restart_grid()
+            s.pages[ix].filter.only = []
+            s.list_anew(ix)
         }
+        .Letter(l) => {
+            let ix = s.top()
+            s.pages[ix].filter.letter = if s.pages[ix].filter.letter == l { "" } else { l.clone() }
+            s.list_anew(ix)
+        }
+        .GuideTo(at) => s.turn_guide(at)
+        .WatchChannel { id, name } => if s.in_party() { s.say(NO_CHANNELS) } else { s.close_menus(); s.queue = Queue { repeat: s.queue.repeat }; let known = s.find(id) ?? Item { id: id.clone(), name: name.clone(), kind: "TvChannel" }; s.begin(move known, Choices {}, .None) }
+        .Record { id, series } => s.record(id, series)
         .PickSeason(id) => if s.page().season != id { s.show_season(s.top(), id) }
         .PickSource(n) => {
             let ix = s.top()
@@ -490,8 +815,106 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .DismissToast(id) => for t in mut s.toasts { if t.id == id { t.until = 0 } }
 
-        .Play { id, resume } => s.play(id, resume)
+        .Show { name, id } => s.show(name, id)
+        .Side(side) => { s.turn_to(side, ""); s.want_scroll = -1000000.0 }
+        .Query(q) => {
+            let side = s.page().panel.side.clone()
+            s.turn_to(side, q)
+            // Pictures found take the place of the others. Elsewhere what was found is below the question.
+            if side == "pictures" { s.want_scroll = -1000000.0 }
+        }
+        .More => {
+            let ix = s.top()
+            s.pages[ix].panel.more += 1
+            s.fetch_docs(ix, false)
+        }
+        .Choose(path) => {
+            let ix = s.top()
+            s.filter = ""
+            s.pages[ix].panel.open = if s.pages[ix].panel.open == path { "" } else { path.clone() }
+            if !s.page().panel.open.is_empty() && s.filter_id(path) is .Some(id) { cmds.focus(id) }
+        }
+        .Filter(text) => s.filter = move text
+        .Edit { path, how, text } => s.edit(path, how, text)
+        .Reorder(order) => s.reorder(order)
+        .Write { path, title } => {
+            let text = s.page().panel.str(path)
+            s.outbox.push(.Write { path: move path, title: move title, text: move text })
+        }
+        .Save => s.save()
+        .Discard => s.discard()
+        // What was chosen has been dealt with, and may be gone.
+        .Call(c) => { s.picks = []; s.call(c) }
+        .PickFile(c) => s.outbox.push(.PickFile(move c))
+        .Ask(q) => s.ask(move q)
+        .Blank { n, text } => s.on_blank(n, text)
+        .ChooseBlank(n) => {
+            s.filter = ""
+            s.blank = if s.blank == .Some(n) { .None } else { .Some(n) }
+            if s.blank.is_some() { s.want_focus = s.question_field() }
+        }
+        .Dismiss => { s.question = .None; s.blank = .None }
+        .Answer => {
+            let asked = std.mem.replace(mut s.question, .None)
+            s.blank = .None
+            if move asked is .Some(q) {
+                // Leaving a page with changes was one of the questions.
+                if !s.pages.is_empty() && s.would_lose_changes_to(q.then) { let ix = s.top(); s.pages[ix].panel.changed = [] }
+                for m in q.then { update(mut s, filled(m, q.blanks), mut cmds) }
+            }
+        }
+        .Copy(text) => {
+            s.outbox.push(.Copy(move text))
+            s.say("Copied.")
+        }
+        .CopyAddress(id) => {
+            s.close_menus()
+            s.outbox.push(.Copy("${s.base()}${with_query("/Items/$id/Download", [("ApiKey", s.token())])}"))
+            s.say("Copied for another player. Whoever has this address can use your account.")
+        }
+        .Visit(url) => s.outbox.push(.Visit(move url))
+
+        .Play { id, resume } => { s.close_menus(); s.play(id, resume) }
+        .PlayAt { id, at } => if s.find(id) is .Some(i) {
+            s.close_menus()
+            let how = s.chosen(id)
+            if s.in_party() { s.play_for_all([move i], 0, at, how) } else { s.queue = Queue { repeat: s.queue.repeat }; s.begin(move i, move how, .Some(at)) }
+        }
+        .PlayHere(n) => { let all = s.page().items.clone(); if n < all.len() && !s.pick(all[n].id) { s.play_list(move all, n, false, .None) } }
+        .PlayList(shuffled) => s.play_page(shuffled)
+        .PlayAs { id, how } => s.play_as(id, how)
+        .TitleMenu { id, x, y } => s.open_title_menu(id, x, y)
+        .NoTitleMenu => s.title_menu = .None
+        .AddTo { ids, playlist } => { s.add_to(ids, playlist); s.picks = [] }
+        .Pick(id) => if s.find(id) is .Some(i) { s.close_menus(); s.add_pick(i) }
+        .PickAll => s.pick_all()
+        .PickNone => s.picks = []
+        .PlayPicks(how) => { let all = std.mem.take(mut s.picks); s.on_gathered(move all, how) }
+        .Each { method, paths, said } => { s.picks = []; s.send_each(method, paths, said) }
+        .Slides { id, mixed } => s.start_slides(id, mixed)
+        .SlidesFrom(id) => s.show_photo(id, true)
+        .Photo(k) => s.on_photo_key(k)
+        .EditPlaylist(id) => if s.find(id) is .Some(i) { s.close_menus(); s.send(.Playlist { id: id.clone(), name: i.name.clone() }, Request { path: "/Playlists/$id" }) }
+        .Download(id) => s.download(id)
+        .DropDownload(id) => s.drop_download(id)
+        .AgainDownload(id) => {
+            for d in mut s.downloads { if d.id == id { d.how = .Waiting; d.done = 0.0 } }
+            s.next_download()
+        }
+        .TidyDownloads => { s.close_menus(); s.downloads = [d.clone() for d in s.downloads if d.how == .Waiting || d.how == .Running] }
+        .OpenBook(id) => if s.find(id) is .Some(i) { s.close_menus(); s.fetch_file(i, true) }
+        .OpenFile { path, in_finder } => { s.close_menus(); s.outbox.push(.OpenFile { path: move path, in_finder }) }
+        .Delete(id) => { s.close_menus(); s.send(.Deleted(id.clone()), Request { method: "DELETE", path: "/Items/$id" }) }
         .Player(c) => s.control(c)
+        .ShowPlaying(side) => s.show_playing(side)
+        .TurnPlaying(side) => if s.page().kind == .Playing { let ix = s.top(); s.pages[ix].side = move side; s.want_scroll = -1000000.0 }
+        .MoveInQueue { n, up } => s.move_in_queue(n, up)
+        .DropFromQueue(n) => s.dequeue(n)
+        .ClearQueue => s.clear_queue()
+        .PlayOn(id) => s.play_on(id)
+        .Party(a) => s.on_party_act(a)
+        .Mirror => { s.close_menus(); s.remote.mirrors = !s.remote.mirrors }
+        .SendKey(name) => s.command_there(name, [])
         .StagePress(clicks) => {
             s.control(.Toggle)
             if clicks == 2 { cmds.fullscreen() }
@@ -499,13 +922,20 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Fullscreen => cmds.fullscreen()
         .KeepOnTop => s.on_top = !s.on_top
         .Escape => {
-            if s.player.is_open() {
-                if s.player.menu != .None { s.player.menu = .None }
-                else if s.fullscreen { cmds.fullscreen() }
+            if s.blank.is_some() { s.blank = .None }
+            else if s.question.is_some() { s.question = .None }
+            else if s.title_menu.is_some() { s.title_menu = .None }
+            else if s.deck().menu != .None { s.control(.CloseMenu) }
+            else if s.player.fills() {
+                if s.fullscreen { cmds.fullscreen() }
                 else { s.stop() }
-            } else if !s.pages.is_empty() {
+            } else if s.photos.is_open() { s.on_photo_key(if s.photos.close { .Closer } else { .Close }) }
+            else if !s.picks.is_empty() { s.picks = [] }
+            else if !s.pages.is_empty() {
                 let ix = s.top()
-                if s.pages[ix].menu != .None { s.pages[ix].menu = .None } else { s.back() }
+                if s.pages[ix].menu != .None { s.pages[ix].menu = .None }
+                else if !s.pages[ix].panel.open.is_empty() { s.pages[ix].panel.open = "" }
+                else { update(mut s, .Back, mut cmds) }
             }
         }
     }

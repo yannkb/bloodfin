@@ -1,0 +1,182 @@
+/// Changing the server's documents, and what is sent for that.
+namespace bloodfin
+
+/// A page called `name` whose document `doc` holds `json`.
+fn page_with(name: str, doc: str, json: str) -> Panel {
+    let p = Panel { name: name.clone(), id: "i1", docs: Map.new() }
+    let v = decoded<std.json.Value>(std.bytes.of_str(json))
+    if move v is .Some(x) { p.docs.insert(doc.clone(), move x) }
+    p
+}
+
+fn value_of(json: str) -> std.json.Value { decoded<std.json.Value>(std.bytes.of_str(json)) ?? std.json.Value.Null }
+
+fn text_of(p: Panel, doc: str) -> str { std.json.encode(p.value(doc)) }
+
+test "a change keeps everything beside it" {
+    let p = page_with("general", "config", "{\"A\":{\"B\":1,\"C\":\"x\"},\"Unknown\":[1.50,null],\"D\":true}")
+    p.edit("config.A.B", .Text, "7")
+    assert text_of(p, "config") == "{\"A\":{\"B\":7,\"C\":\"x\"},\"Unknown\":[1.50,null],\"D\":true}"
+    p.edit("config.D", .Json, "false")
+    p.edit("config.New.Deep", .Text, "é \"q\"")
+    assert text_of(p, "config") == "{\"A\":{\"B\":7,\"C\":\"x\"},\"Unknown\":[1.50,null],\"D\":false,\"New\":{\"Deep\":\"é \\\"q\\\"\"}}"
+    assert p.is_changed("config") && p.is_changed("config.A") && p.is_changed("config.A.B") && !p.is_changed("config.A.C") && !p.is_changed("conf")
+}
+
+test "members of lists come, go and change places" {
+    let p = page_with("libraries", "x", "{\"L\":[\"a\",\"b\",\"c\"]}")
+    p.edit("x.L.1", .Remove, "")
+    assert p.words("x.L") == ["a", "c"]
+    p.edit("x.L.1", .Up, "")
+    assert p.words("x.L") == ["c", "a"]
+    p.edit("x.L.0", .Up, "")
+    assert p.words("x.L") == ["c", "a"]
+    p.edit("x.L", .Put, "d")
+    p.edit("x.L", .Put, "c")
+    // A word is in the list once.
+    assert p.words("x.L") == ["a", "d", "c"]
+    p.edit("x.L", .Take, "d")
+    p.edit("x.L", .Add, "\"e\"")
+    assert p.words("x.L") == ["a", "c", "e"]
+    p.edit("x.M", .Add, "{\"Name\":\"n\"}")
+    assert p.str("x.M.0.Name") == "n"
+}
+
+test "typed text becomes what the value was" {
+    assert typed_json(value_of("3"), "config.Port", " 8096 ") == .Some("8096")
+    assert typed_json(value_of("3"), "config.Port", "80a") == .None
+    assert typed_json(value_of("3"), "config.Port", "") == .Some("0")
+    // A number that may be missing.
+    assert typed_json(value_of("null"), "item.ProductionYear", "1999") == .Some("1999")
+    assert typed_json(value_of("1999"), "item.ProductionYear", "") == .Some("null")
+    assert typed_json(value_of("null"), "item.CommunityRating", "7,5") == .Some("7.5")
+    assert typed_json(value_of("7.5"), "item.CommunityRating", "seven") == .None
+    assert typed_json(value_of("true"), "config.On", "false") == .Some("false")
+    assert typed_json(value_of("null"), "item.PremiereDate", " ") == .Some("null")
+    assert typed_json(value_of("null"), "item.Name", "a \"b\"") == .Some("\"a \\\"b\\\"\"")
+    assert typed_json(value_of("null"), "item.Genres", "Drama, Sci-Fi") == .Some("[\"Drama\",\"Sci-Fi\"]")
+    assert typed_json(value_of("[320]"), "encoding.WidthResolutions", "320, 640") == .Some("[320,640]")
+    assert typed_json(value_of("[]"), "encoding.WidthResolutions", "320, wide") == .None
+}
+
+test "a wrong number stays in its field and changes nothing" {
+    let p = page_with("networking", "network", "{\"Port\":8096}")
+    p.edit("network.Port", .Text, "80x")
+    assert p.number("network.Port") == 8096.0 && p.shown("network.Port") == "80x" && !p.is_changed("network")
+}
+
+test "numbers in units" {
+    let p = page_with("user", "user", "{\"Policy\":{\"Limit\":0}}")
+    p.edit("user.Policy.Limit", .Units(1000000.0), "2,5")
+    assert p.str("user.Policy.Limit") == "2500000"
+    assert Panel { name: "user", docs: p.docs.clone() }.shown("user.Policy.Limit", 1000000.0) == "2.5"
+    p.edit("user.Policy.Limit", .Units(1000000.0), "")
+    assert p.str("user.Policy.Limit") == "0" && Panel { name: "user", docs: p.docs.clone() }.shown("user.Policy.Limit", 1000000.0) == ""
+}
+
+test "a line of words can be read back, commas and all" {
+    let lists: Vec<Vec<str>> = [["Drama", "Action"], ["Tide & Co, Ltd"], ["Tide & Co, Ltd", "Halcyon"], ["one"]]
+    for words in lists { assert cut_up(in_line(words)) == words }
+    assert cut_up(" a ,, b\nc ") == ["a", "b", "c"]
+    assert cut_up("") == []
+}
+
+test "a text that is a list of one" {
+    let p = page_with("edit", "item", "{\"Id\":\"i1\",\"Taglines\":[\"Old\"]}")
+    p.edit("item.Taglines", .Single, " One, two; three ")
+    assert p.words("item.Taglines") == ["One, two; three"]
+    p.edit("item.Taglines", .Single, "")
+    assert p.count("item.Taglines") == 0
+    p.edit("item.Studios", .Names, "Halcyon, Tide")
+    assert std.json.encode(p.value("item.Studios")) == "[{\"Name\":\"Halcyon\"},{\"Name\":\"Tide\"}]"
+}
+
+test "an edited title sends what the server reads and nothing else" {
+    let p = page_with("edit", "item", "{\"Id\":\"i1\",\"Name\":\"Old\",\"Trickplay\":{\"x\":1},\"MediaStreams\":[1],\"Genres\":[\"Drama\"],\"ProviderIds\":{\"Imdb\":\"tt1\"},\"LockData\":false}")
+    p.edit("item.Name", .Text, "New")
+    let all = signed_in().saves_of(p)
+    assert all.len() == 1 && all[0].path == "/Items/i1"
+    assert all[0].body == "{\"Id\":\"i1\",\"Name\":\"New\",\"AirDays\":[],\"Genres\":[\"Drama\"],\"ProviderIds\":{\"Imdb\":\"tt1\"},\"LockData\":false}"
+}
+
+test "each document that changed is saved, and only those" {
+    let p = page_with("user", "user", "{\"Id\":\"u2\",\"Name\":\"Bo\",\"Policy\":{\"IsHidden\":false},\"Configuration\":{\"SubtitleMode\":\"Default\"}}")
+    let s = signed_in()
+    assert s.saves_of(p).is_empty()
+    p.edit("user.Policy.IsHidden", .Json, "true")
+    let one = s.saves_of(p)
+    assert one.len() == 1 && one[0].path == "/Users/u2/Policy" && one[0].body == "{\"IsHidden\":true}"
+    p.edit("user.Configuration.SubtitleMode", .Text, "Always")
+    p.edit("user.Name", .Text, "Bob")
+    assert [r.path.clone() for r in s.saves_of(p)] == ["/Users/u2/Policy", "/Users/Configuration?userId=u2", "/Users?userId=u2"]
+}
+
+test "what is missing is said before the server refuses it" {
+    let p = page_with("new-user", "users", "[{\"Name\":\"Ann\"}]")
+    assert p.missing() == "Give the user a name."
+    p.edit("draft.Name", .Text, "  ")
+    assert p.missing() == "Give the user a name."
+    p.edit("draft.Name", .Text, "a/b")
+    assert p.missing().starts_with("A name may only have")
+    p.edit("draft.Name", .Text, "ANN")
+    assert p.missing() == "There is already a user called Ann."
+    p.edit("draft.Name", .Text, "Zoë B.")
+    assert p.missing() == ""
+    let l = page_with("new-library", "folders", "[]")
+    l.edit("draft.Name", .Text, "Films")
+    assert l.missing() == "Add at least one folder."
+    l.edit("draft.Paths", .Add, "\"/media\"")
+    assert l.missing() == ""
+}
+
+test "a search is no change, a new thing is one" {
+    let p = page_with("edit", "item", "{\"Id\":\"i1\"}")
+    p.edit("draft.Name", .Text, "Blade Runner")
+    assert p.changed.is_empty() && p.str("draft.Name") == "Blade Runner"
+    let n = Panel { name: "new-user", docs: Map.new() }
+    n.edit("draft.Name", .Text, "Bo")
+    assert n.is_changed("draft")
+}
+
+test "what was filled in reaches the request whatever it holds" {
+    let blanks: Vec<Blank> = [Blank { label: "Name", value: "a \"b\" & c/d" }, Blank { label: "Who", value: "true", kind: .Pick([("true", "All")]) }]
+    let m = filled(call("POST", "/x/{0}?all={1}", "", "{\"Name\":\"{0}\",\"All\":{1}}"), blanks)
+    let .Call(c) = m else { assert false; return }
+    assert c.requests[0].path == "/x/a%20%22b%22%20%26%20c%2Fd?all=true"
+    assert c.requests[0].body == "{\"Name\":\"a \\\"b\\\" & c/d\",\"All\":true}"
+    let e = filled(change("repos", .Add, "{\"Name\":\"{0}\"}"), blanks)
+    let .Edit { text, .. } = e else { assert false; return }
+    assert text == "{\"Name\":\"a \\\"b\\\" & c/d\"}"
+}
+
+test "a file goes into its request" {
+    let c = Call { requests: [Request { method: "POST", path: "/a?fileName={name}", body: "{\"F\":\"{end}\",\"D\":\"{file}\"}" }, Request { path: "/b", body: "{0}", kind: "image" }, Request { path: "/c", body: "{text}" }] }
+    let d = with_file(c, "/Users/me/My Film.SRT", std.bytes.of_str("hé"))
+    assert d.requests[0].path == "/a?fileName=My%20Film.SRT" && d.requests[0].body == "{\"F\":\"srt\",\"D\":\"aMOp\"}"
+    assert d.requests[1].body == "aMOp" && d.requests[2].body == "hé"
+    assert with_file(c, "x.png", []).requests[1].kind == "image/png"
+}
+
+test "the folder above" {
+    assert folder_above("/media/films") == "/media"
+    assert folder_above("/media") == "/"
+    assert folder_above("/") == ""
+}
+
+test "leaving a page with changes asks first" {
+    let s = signed_in()
+    act(mut s, .Show { name: "general", id: "" })
+    assert answer(mut s, "/System/Configuration", 200, "{\"ServerName\":\"Srv\"}")
+    act(mut s, .GoHome)
+    assert s.question.is_none() && s.page().kind == .Home
+    act(mut s, .Show { name: "general", id: "" })
+    assert answer(mut s, "/System/Configuration", 200, "{\"ServerName\":\"Srv\"}")
+    act(mut s, .Edit { path: "config.ServerName", how: .Text, text: "New" })
+    act(mut s, .GoHome)
+    assert s.question.is_some() && s.page().kind == .Panel
+    act(mut s, .Dismiss)
+    assert s.question.is_none() && s.page().panel.str("config.ServerName") == "New"
+    act(mut s, .GoHome)
+    act(mut s, .Answer)
+    assert s.page().kind == .Home && s.question.is_none()
+}

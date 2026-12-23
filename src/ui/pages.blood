@@ -1,41 +1,49 @@
 /// The window outside the player: signing in, the top bar and the pages.
 namespace bloodfin
 
-const POSTER_W: f32 = 200.0
-const EPISODE_H: f32 = 134.0
-const STILL_W: f32 = 206.0
-
 pub fn search_field() -> ui.Id { ui.key("root").child("bar").child("search").child("field") }
 
 /// The scrolling body of the shown page. Each visit has its own, so going back finds it where it was.
-pub fn State.page_id(s: State) -> ui.Id { ui.key("root").child("page-${s.page().key}") }
+pub fn State.page_id(s: State) -> ui.Id {
+    let root = ui.key("root")
+    (if s.page().kind == .Playing { root.child("playing").child("right") } else { root }).child("page-${s.page().key}")
+}
 
 /// The page's long list, whose place on screen decides which rows are drawn.
 pub fn State.list_id(s: State) -> ui.Id { s.page_id().child("list") }
 
 /// Draws the window. `want` gets every picture the frame has a place for.
-pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Vec<Picture>) {
-    let playing = s.player.is_open()
-    let base = v.style(ui.Style { bg: .Some(ink(if playing { 0x000000 } else { BG })) })
+pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Wants) {
+    let playing = s.player.fills()
+    let base = v.style(ui.Style { bg: if s.sees_through() { .None } else { .Some(ink(if playing || s.photos.is_open() { 0x000000 } else { BG })) } })
     v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, ctrl: true }, .Fullscreen)
         v.key(.Escape, ui.Mods {}, .Escape)
         if playing {
             stage(mut v, s, mut want)
         } else if s.session.is_none() {
-            sign_in(mut v, s)
+            sign_in(mut v, s, mut want)
+        } else if s.photos.is_open() {
+            photo_stage(mut v, s, mut want)
+            title_menu(mut v, s)
         } else {
             page_keys(mut v, s)
             // Under the menu, which the page declares later, and over everything else.
             if s.page().menu != .None { menu_backdrop(mut v, .Menu(.None)) }
+            else if !s.page().panel.open.is_empty() { menu_backdrop(mut v, .Choose("")) }
             match s.page().kind {
                 .Home => home_page(mut v, s, mut want)
                 .Search => search_page(mut v, s, mut want)
                 .Grid => grid_page(mut v, s, mut want)
                 .Detail => detail_page(mut v, s, mut want)
+                .Panel => panel_page(mut v, s, mut want)
+                .Playing => playing_page(mut v, s, mut want)
             }
-            top_bar(mut v, s)
+            deck_bar(mut v, s, mut want)
+            if s.picks.is_empty() { top_bar(mut v, s, mut want) } else { pick_bar(mut v, s) }
+            title_menu(mut v, s)
         }
+        question(mut v, s)
         toasts(mut v, s)
     }
 }
@@ -46,6 +54,8 @@ fn page_keys(mut v: ui.View<Msg>, s: State) {
     v.key(.Char { ch: 'r' }, cmd, .Reload)
     v.key(.Char { ch: '[' }, cmd, .Back)
     v.key(.Char { ch: '1' }, cmd, .GoHome)
+    v.key(.Char { ch: ',' }, cmd, show("profile"))
+    if !s.types { v.key(.Char { ch: 'a' }, cmd, .PickAll) }
     for i in 0..std.num.min<u64>(s.views.len(), 8) { v.key(.Char { ch: '2' + i.to_u32() }, cmd, .Open(s.views[i].id.clone())) }
     v.key(.Down, ui.Mods {}, .Scroll(90.0))
     v.key(.Up, ui.Mods {}, .Scroll(-90.0))
@@ -53,12 +63,21 @@ fn page_keys(mut v: ui.View<Msg>, s: State) {
     v.key(.PageUp, ui.Mods {}, .Scroll(-s.h * 0.8))
     v.key(.Home, ui.Mods {}, .Scroll(-1000000.0))
     v.key(.End, ui.Mods {}, .Scroll(1000000.0))
+    // A key declared here would win over the field.
+    if s.has_deck() && !s.types {
+        v.key(.Space, ui.Mods {}, .Player(.Toggle))
+        v.key(.Right, cmd, .Player(.Next))
+        v.key(.Left, cmd, .Player(.Previous))
+        v.key(.Up, cmd, .Player(.VolumeBy(5.0)))
+        v.key(.Down, cmd, .Player(.VolumeBy(-5.0)))
+    }
 }
 
 // ---------------------------------------------------------------- signing in
 
-fn sign_in(mut v: ui.View<Msg>, s: State) {
+fn sign_in(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     v.col("sign-in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if s.form.stage == .Account && !s.form.people.is_empty() { people_to_pick(mut v, s, mut want) }
         v.col("form", ui.Box { w: .Fixed { pt: 340.0 }, gap: 14.0 }) { mut v =>
             v.col("head", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
                 app_mark(mut v, "mark", 62.0)
@@ -84,6 +103,7 @@ fn sign_in(mut v: ui.View<Msg>, s: State) {
                         button(mut v, "quick", .Quiet, "", "Use Quick Connect", .StartQuick)
                         button(mut v, "change", .Quiet, "", "Change Server", .ChangeServer)
                     }
+                    v.row("forgot", ui.Box { justify: .Center }) { mut v => button(mut v, "forgot", .Quiet, "", "Forgot Password", .ForgotPassword) }
                 }
                 .Quick => {
                     v.row("code", ui.Box { justify: .Center, align: .Center, gap: 14.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => line(mut v, "text", s.form.quick.code, 40.0, ui.FACE_TABULAR_MONO, TEXT) }
@@ -96,8 +116,44 @@ fn sign_in(mut v: ui.View<Msg>, s: State) {
             }
             // Its place is kept free, so the button stays under the pointer when something went wrong.
             v.col("problem", ui.Box { min_h: 2.0 * line_h(13.0) }) { mut v => if !s.form.error.is_empty() { centered(mut v, "error", s.form.error, 13.0, ui.FACE_REGULAR, BAD) } }
+            if s.form.stage == .Account && !s.form.message.trim().is_empty() { centered(mut v, "message", short(without_tags(s.form.message), 400), 12.0, ui.FACE_REGULAR, MUTED) }
+            // Whoever only wanted to add an account can go back to one that is signed in.
+            for i in 0..std.num.min<u64>(s.accounts.len(), 4) {
+                let a = s.accounts[i]
+                v.row_at("back", i, ui.Box { justify: .Center }) { mut v => button(mut v, "back", .Plain, "person.crop.circle", "Back to ${a.user_name} on ${a.server_name}", .SwitchTo(i)) }
+            }
         }
     }
+}
+
+/// The users the server names on its sign-in page.
+fn people_to_pick(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let all = s.form.people
+    let shown = std.num.min<u64>(all.len(), std.num.max<u64>((s.w / 100.0).to_u64(), 2) - 1)
+    v.row("people", ui.Box { w: .Hug, gap: 10.0, pad: ui.Insets { bottom: 22.0 } }) { mut v =>
+        for i in 0..shown {
+            let u = all[i]
+            let st = v.style(ui.Style { bg: .Some(if u.name == s.form.user { veil(0xffffff, 0.12) } else { ui.Color.clear() }), hover_bg: .Some(veil(0xffffff, 0.12)), radius: 12.0, pad: ui.Insets.all(8.0) })
+            v.col_ix(i, ui.Box { style: st, w: .Fixed { pt: 90.0 }, gap: 6.0, align: .Center }) { mut v =>
+                v.on_click(.PickUser(u.name.clone()))
+                v.describe(if u.name == s.form.user { ui.SELECTED } else { 0 }, u.name)
+                picture_box(mut v, s, mut want, "face", portrait(u.id, u.primary_image_tag ?? "", 160), ui.Size { w: 62.0, h: 62.0 }, 31.0, "person.fill")
+                centered(mut v, "name", u.name, 12.0, ui.FACE_MEDIUM, TEXT)
+            }
+        }
+    }
+}
+
+/// `s` without the HTML tags a server's message may have.
+pub fn without_tags(s: str) -> str {
+    let (out, inside) = ("", false)
+    for part in s.replace("<br>", "\n").replace("</p>", "\n").replace("<", "\u{1}<").split("\u{1}") {
+        let end: u64 = 0
+        inside = part.starts_with("<")
+        if inside { for i in 0..part.len() { if part.byte(i) == '>' { end = i + 1; break } } }
+        if !inside || end > 0 { out.push(part[end..part.len()]) } else { out.push(part) }
+    }
+    out.trim()
 }
 
 /// The app's mark: a drop on a tile.
@@ -158,16 +214,16 @@ fn password_field(mut v: ui.View<Msg>, key: str, label: str, value: str, move en
 
 // ---------------------------------------------------------------- top bar
 
-fn top_bar(mut v: ui.View<Msg>, s: State) {
+fn top_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let bar = v.style(ui.Style { overlay: true, bg: .Some(veil(BG, 0.7)), frost: 1.0 })
     // The traffic lights sit at the left, except in full screen.
     let left: f32 = if s.fullscreen { 16.0 } else { 84.0 }
     v.row("bar", ui.Box { style: bar, w: .Fill, h: .Fixed { pt: BAR_H }, gap: 4.0, align: .Center, pad: ui.Insets { left, right: 16.0 } }) { mut v =>
         if s.pages.len() > 1 { icon_button(mut v, "back", "chevron.left", "Back (⌘[)", IconLook { side: 30.0, size: 14.0 }, .Back) } else { v.spacer("back", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }) }
-        let here = s.page().filter.parent.clone()
+        let here = s.page().library.id.clone()
         tab(mut v, "home", "Home", s.page().kind == .Home, .GoHome)
         // As many libraries as fit; the rest are on the home page.
-        let room = s.w - left - 30.0 - 72.0 - 330.0
+        let room = s.w - left - 30.0 - 72.0 - 364.0 - (if s.may_party() { 34.0 } else { 0.0 }) - (if s.downloads.is_empty() { 0.0 } else { 34.0 })
         for i in 0..s.views.len() {
             room -= s.views[i].name.str_width().to_f32() * 7.4 + 24.0
             if room < 0.0 { break }
@@ -176,18 +232,89 @@ fn top_bar(mut v: ui.View<Msg>, s: State) {
         gap_x(mut v, "gap")
         search_box(mut v, s)
         icon_button(mut v, "reload", "arrow.clockwise", "Refresh (⌘R)", IconLook { side: 30.0, size: 13.0, left: true }, .Reload)
-        v.stack("user", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
-            let name = if s.session is .Some(x) { x.user_name.clone() } else { "" }
-            icon_button(mut v, "face", "person.crop.circle", name, IconLook { side: 30.0, size: 17.0, left: true }, .Menu(.User))
-            if s.page().menu == .User {
-                let server = if s.session is .Some(x) { x.server_name.clone() } else { "" }
-                menu(mut v, [
-                    choice("Play the next episode by itself", "", s.prefs.autoplay, .Autoplay(!s.prefs.autoplay))
-                    choice("Sign out of $server", "", false, .SignOut)
-                ], 290.0, 400.0, Anchor { w: 30.0, h: 30.0, left: true })
+        if !s.downloads.is_empty() {
+            v.stack("downloads", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                let part = s.fetched_part()
+                icon_button(mut v, "button", if part.is_some() { "arrow.down.circle" } else { "arrow.down.circle.fill" }, "Downloads", IconLook { side: 30.0, size: 15.0, left: true }, .Menu(.Downloads))
+                if part is .Some(x) { v.col("far", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 33.0 }, justify: .End, pad: ui.Insets.xy(5.0, 0.0) }) { mut v => progress_line(mut v, "bar", 20.0, x) }; v.decorative() }
+                if s.page().menu == .Downloads { downloads_list(mut v, s) }
             }
         }
+        if s.may_party() {
+            v.stack("party", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                icon_button(mut v, "button", if s.party.is_on() { "person.2.fill" } else { "person.2" }, "Watch Together", IconLook { side: 30.0, size: 14.0, on: s.party.is_on(), left: true }, .Menu(.Party))
+                if s.page().menu == .Party { menu(mut v, s.party_choices(), 340.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
+            }
+        }
+        v.stack("peers", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+            icon_button(mut v, "button", "hifispeaker.and.appletv", "Play on…", IconLook { side: 30.0, size: 14.0, on: s.remote.is_on(), left: true }, .Menu(.Peers))
+            if s.page().menu == .Peers { menu(mut v, s.peer_choices(), 320.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
+        }
+        v.stack("user", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+            let name = if s.session is .Some(x) { x.user_name.clone() } else { "" }
+            let face = portrait(s.me.id, s.me.primary_image_tag ?? "", 160)
+            icon_button(mut v, "face", if face.is_some() { "" } else { "person.crop.circle" }, name, IconLook { side: 30.0, size: 17.0, left: true }, .Menu(.User))
+            if face.is_some() {
+                v.col("portrait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => picture_box(mut v, s, mut want, "picture", face, ui.Size { w: 22.0, h: 22.0 }, 11.0, "person.fill") }
+                v.decorative()
+            }
+            if s.page().menu == .User { menu(mut v, s.user_choices(), 290.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
+        }
     }
+}
+
+const DOWNLOADS_W: f32 = 380.0
+const DOWNLOAD_H: f32 = 52.0
+
+/// The files on their way and those that are there, the newest first, under their button.
+fn downloads_list(mut v: ui.View<Msg>, s: State) { hanging(mut v, DOWNLOADS_W, Anchor { w: 30.0, h: 30.0, left: true }) { mut v => downloads_panel(mut v, s) } }
+
+fn downloads_panel(mut v: ui.View<Msg>, s: State) {
+    let all = s.downloads
+    let panel = v.style(ui.Style { pad: ui.Insets.all(6.0), ..menu_style() })
+    v.col("panel", ui.Box { style: panel, w: .Fixed { pt: DOWNLOADS_W }, h: .Hug }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
+            fill_line(mut v, "title", "Downloads", 14.0, ui.FACE_SEMIBOLD, TEXT)
+            button(mut v, "tidy", .Quiet, "", "Clear", .TidyDownloads)
+        }
+        v.scroll("rows", ui.Box { h: .Fixed { pt: std.num.min<f32>(all.len().to_f32() * DOWNLOAD_H, std.num.min<f32>(s.h - 150.0, 420.0)) } }) { mut v =>
+            for n in 0..all.len() { let d = all[all.len() - 1 - n]; v.col("one-${d.id}", ui.Box { h: .Fixed { pt: DOWNLOAD_H } }) { mut v => download_row(mut v, d) } }
+        }
+    }
+}
+
+fn download_row(mut v: ui.View<Msg>, d: Download) {
+    let done = d.how == .Done
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if done { ink(HOVER) } else { ui.Color.clear() }), radius: 7.0, pad: ui.Insets { left: 8.0, right: 4.0 } })
+    v.row("row", ui.Box { style: st, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
+        // Clear of the buttons beside it, which do something else.
+        v.on_click(if done { .OpenFile { path: d.path.clone(), in_finder: false } } else { .Menu(.Downloads) })
+        v.describe(0, if done { "Open ${d.item.name}" } else { "${d.item.name}, ${d.detail()}" })
+        icon(mut v, "icon", if d.how == .Failed { "exclamationmark.triangle.fill" } else if done { "checkmark.circle.fill" } else { d.item.symbol() }, 15.0, if d.how == .Failed { BAD } else if done { ACCENT } else { MUTED })
+        v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            fill_line(mut v, "name", d.name, 13.0, ui.FACE_MEDIUM, TEXT)
+            if d.how == .Running && d.all > 0.0 { progress_line(mut v, "far", DOWNLOADS_W - 110.0, (d.done / d.all).to_f32()) }
+            fill_line(mut v, "detail", d.detail(), 11.0, ui.FACE_REGULAR, if d.how == .Failed { BAD } else { MUTED })
+        }
+        if done { icon_button(mut v, "show", "magnifyingglass", "Show in Finder", IconLook { side: 26.0, size: 12.0, left: true }, .OpenFile { path: d.path.clone(), in_finder: true }) }
+        if d.how == .Failed { icon_button(mut v, "again", "arrow.clockwise", "Try again", IconLook { side: 26.0, size: 12.0, left: true }, .AgainDownload(d.id)) }
+        icon_button(mut v, "drop", "xmark", if done || d.how == .Failed { "Take off the list" } else { "Stop" }, IconLook { side: 26.0, size: 11.0, left: true }, .DropDownload(d.id))
+    }
+}
+
+/// Who is signed in, and what there is to set.
+fn State.user_choices(s: State) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for i in 0..s.accounts.len() {
+        let a = s.accounts[i]
+        let here = s.session is .Some(x) && x.is_same(a)
+        out.push(choice(a.user_name, a.server_name, here, if here { .Menu(.None) } else { .SwitchTo(i) }))
+    }
+    out.push(choice("Add an account…", "", false, .AddAccount))
+    out.push(choice("Settings", "⌘,", false, show("profile")))
+    if s.me.policy.is_administrator { out.push(choice("Manage ${s.server_name()}", "", false, show("overview"))) }
+    out.push(choice("Sign out", "", false, .SignOut))
+    out
 }
 
 fn tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
@@ -216,7 +343,7 @@ fn search_box(mut v: ui.View<Msg>, s: State) {
 /// A page's scrolling body, starting under the top bar.
 fn body(mut v: ui.View<Msg>, s: State, top: f32, gap: f32, content: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style { fade_enter: true })
-    v.scroll("page-${s.page().key}", ui.Box { style: st, w: .Fill, h: .Fill, gap, pad: ui.Insets { top, bottom: 36.0 } }) { mut v => content(mut v) }
+    v.scroll("page-${s.page().key}", ui.Box { style: st, w: .Fill, h: .Fill, gap, pad: ui.Insets { top, bottom: 36.0 + s.foot() } }) { mut v => content(mut v) }
 }
 
 /// What a page shows instead of content, or nothing when it has some.
@@ -233,368 +360,57 @@ fn trouble(mut v: ui.View<Msg>, s: State, has_content: bool, loading: bool) -> b
     false
 }
 
-fn home_page(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
+fn home_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let h = s.home
     body(mut v, s, BAR_H + 14.0, 22.0) { mut v =>
-        let some = !h.resume.is_empty() || !h.next_up.is_empty() || !s.latest_in_order().is_empty() || !s.views.is_empty()
+        let some = s.has_shelves(h.shelves) || !s.views.is_empty()
         if !trouble(mut v, s, some, !h.loaded) {
-            if some {
-                shelf(mut v, s, mut want, "resume", "Continue Watching", h.resume, .Still)
-                shelf(mut v, s, mut want, "next", "Next Up", h.next_up, .Still)
-                for i in s.latest_in_order() { shelf(mut v, s, mut want, "latest-${h.latest[i].view}", h.latest[i].title, h.latest[i].items, .Poster) }
-                shelf(mut v, s, mut want, "libraries", "Libraries", s.views, .Still)
-            } else {
-                notice(mut v, s, "empty", "film.stack", "Nothing here yet", "This account sees no movies or shows on the server.", .Some(.Reload), "Refresh")
+            if some { shelves(mut v, s, mut want, s.home_shelves(), h.shelves) } else {
+                notice(mut v, s, "empty", "film.stack", "Nothing here yet", "This account sees no libraries on the server.", .Some(.Reload), "Refresh")
             }
         }
     }
 }
 
-fn search_page(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
+/// The shelves a page asked for, with what came.
+fn shelves(mut v: ui.View<Msg>, s: State, mut want: Wants, all: Vec<Wanted>, have: Vec<Shelf>) {
+    for w in all {
+        if w.key == "libraries" { shelf(mut v, s, mut want, w.key, w.title, s.views, w.shape, []) }
+        else if shelf_in(have, w.key) is .Some(n) { shelf(mut v, s, mut want, w.key, w.title, have[n].items, w.shape, w.open) }
+    }
+}
+
+/// What a search looks for, in the order it shows.
+const FOUND: [(str, str, Shape); 17] = [
+    ("Movie", "Movies", .Poster), ("Series", "Shows", .Poster), ("Episode", "Episodes", .Still), ("BoxSet", "Collections", .Poster), ("Person", "People", .Person), ("MusicArtist", "Artists", .Square), ("MusicAlbum", "Albums", .Square)
+    ("Audio", "Songs", .Square), ("MusicVideo", "Music Videos", .Still), ("Video", "Videos", .Still), ("Trailer", "Trailers", .Still), ("Playlist", "Playlists", .Square), ("Book", "Books", .Poster), ("AudioBook", "Audiobooks", .Square)
+    ("TvChannel", "Channels", .Still), ("Program", "On Television", .Still), ("Photo", "Photos", .Square),
+]
+
+fn search_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let x = s.search
     body(mut v, s, BAR_H + 14.0, 22.0) { mut v =>
         if x.text.trim().is_empty() {
-            notice(mut v, s, "hint", "magnifyingglass", "Search", "Movies, shows, episodes and collections.", .None, "")
+            let ideas = shelf_in(s.page().shelves, "ideas")
+            if ideas is .Some(n) && !s.page().shelves[n].items.is_empty() { shelf(mut v, s, mut want, "ideas", "Suggestions", s.page().shelves[n].items, .Poster, []) }
+            else { notice(mut v, s, "hint", "magnifyingglass", "Search", "Titles, people, music, books and what is on television.", .None, "") }
         } else if x.answered.is_empty() {
             let _ = trouble(mut v, s, false, true)
-        } else if x.results.is_empty() {
+        } else if !s.has_shelves(x.shelves) {
             notice(mut v, s, "none", "magnifyingglass", "No results for “${x.answered}”", "", .None, "")
         } else {
-            for (kind, title, shape) in [("Movie", "Movies", Shape.Poster), ("Series", "Shows", Shape.Poster), ("Episode", "Episodes", Shape.Still), ("BoxSet", "Collections", Shape.Poster), ("Video", "Videos", Shape.Still)] {
-                shelf(mut v, s, mut want, "found-$kind", title, [i.clone() for i in x.results if i.kind == kind], shape)
-            }
+            for (kind, title, shape) in FOUND { shelf(mut v, s, mut want, "found-$kind", title, x.found(kind), shape, []) }
         }
     }
-}
-
-// ---------------------------------------------------------------- grid
-
-const SORTS: [SortBy; 4] = [.Name, .Added, .Released, .Rating]
-
-fn SortBy.label(b: SortBy) -> str { match b { .Name => "Name", .Added => "Date Added", .Released => "Release Date", .Rating => "Rating" } }
-
-fn grid_page(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
-    let p = s.page()
-    body(mut v, s, BAR_H + 14.0, 18.0) { mut v =>
-        grid_head(mut v, s)
-        if !trouble(mut v, s, !p.items.is_empty(), p.loading) {
-            if p.items.is_empty() { empty_grid(mut v, s) } else { poster_grid(mut v, s, mut want, p.items) }
-        }
-    }
-}
-
-/// The library's name and what narrows and orders it.
-fn grid_head(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
-    v.row("head", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-        line(mut v, "title", p.title, 24.0, ui.FACE_BOLD, TEXT)
-        if p.total > 0 { line(mut v, "count", "${p.total}", 14.0, ui.FACE_REGULAR, FAINT) }
-        gap_x(mut v, "gap")
-        if !p.genres.is_empty() { genre_menu(mut v, s) }
-        chip(mut v, "unplayed", "eye.slash", "Unwatched", p.filter.unplayed, .Unplayed(!p.filter.unplayed))
-        chip(mut v, "favorites", "heart", "Favorites", p.filter.favorite, .Favorites(!p.filter.favorite))
-        sort_menu(mut v, s)
-    }
-}
-
-fn genre_menu(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
-    let on = !p.filter.genre.is_empty()
-    v.stack("genre", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
-        chip(mut v, "chip", "line.3.horizontal.decrease", if on { p.filter.genre.clone() } else { "Genre" }, on, .Menu(.Genre))
-        if p.menu == .Genre {
-            let all: Vec<Choice> = [choice("All Genres", "", !on, .PickGenre(""))]
-            for g in p.genres { all.push(choice(g.clone(), "", g == p.filter.genre, .PickGenre(g.clone()))) }
-            menu(mut v, move all, 220.0, s.h - 160.0, Anchor { w: 60.0, h: 30.0 })
-        }
-    }
-}
-
-fn sort_menu(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
-    v.stack("sort", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
-        chip(mut v, "chip", "arrow.up.arrow.down", p.filter.sort.label(), false, .Menu(.Sort))
-        if p.menu == .Sort {
-            let all: Vec<Choice> = []
-            for b in SORTS { all.push(choice(b.label(), "", b == p.filter.sort, .Sort(b))) }
-            // The chip is at the right edge and as wide as its label.
-            menu(mut v, move all, 190.0, 300.0, Anchor { w: 60.0, h: 30.0, left: true })
-        }
-    }
-}
-
-fn empty_grid(mut v: ui.View<Msg>, s: State) {
-    let f = s.page().filter
-    let narrowed = f.unplayed || f.favorite || !f.genre.is_empty()
-    notice(mut v, s, "empty", "film.stack", "Nothing to show", if narrowed { "No title matches these filters." } else { "This library is empty." }, .None, "")
-}
-
-fn poster_grid(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, items: Vec<Item>) {
-    let g = posters_across(s.w)
-    let rows = g.rows(items.len())
-    let (first, last) = s.rows(rows, g.row_h)
-    v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: rows.to_f32() * g.row_h } }) { mut v =>
-        v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * g.row_h })
-        for r in first..last {
-            v.row_ix(r, ui.Box { h: .Fixed { pt: g.row_h }, gap: GAP, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-                for i in r * g.cols..std.num.min<u64>((r + 1) * g.cols, items.len()) {
-                    v.col_ix(i, ui.Box { w: .Fixed { pt: g.w } }) { mut v => card(mut v, s, mut want, items[i], .Poster, g.w) }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- one title
-
-fn detail_page(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
-    let p = s.page()
-    let i = p.item
-    body(mut v, s, 0.0, 26.0) { mut v =>
-        hero(mut v, s, mut want)
-        if !p.error.is_empty() && !p.full {
-            notice(mut v, s, "error", "exclamationmark.triangle", "The details couldn't be loaded", p.error, .Some(.Reload), "Try Again")
-        }
-        if i.is("Series") && !p.seasons.is_empty() { seasons(mut v, s) }
-        if i.is("Episode") && !p.episodes.is_empty() {
-            v.row("more", ui.Box { pad: ui.Insets.xy(PAD, 0.0) }) { mut v => line(mut v, "title", "More from This Season", 18.0, ui.FACE_SEMIBOLD, TEXT) }
-        }
-        if !p.episodes.is_empty() { episode_list(mut v, s, mut want) }
-        shelf(mut v, s, mut want, "people", "Cast & Crew", p.people, .Person)
-        shelf(mut v, s, mut want, "similar", "More Like This", p.similar, .Poster)
-    }
-}
-
-/// The picture, the words and the buttons at the top of a title's page.
-fn hero(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
-    let i = s.page().item
-    let art_h = std.num.clamp<f32>(s.w * 9.0 / 16.0, 260.0, 520.0)
-    v.stack("hero", ui.Box { w: .Fixed { pt: s.w }, h: .Hug }) { mut v =>
-        let clip = v.style(ui.Style { clip_children: true })
-        v.stack("art", ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: art_h } }) { mut v =>
-            if i.backdrop() is .Some(p) {
-                want.push(p.clone())
-                if s.pictures.lookup(p.path) is .Some(t) {
-                    let fade = v.style(ui.Style { fade_enter: true, opacity: 0.75 })
-                    v.image_styled("image", ui.Size { w: s.w, h: s.w * 9.0 / 16.0 }, t.id, fade)
-                }
-            }
-            let down = v.style(ui.Style { gradient: .Some(ui.Gradient { from: veil(BG, 0.15), to: ink(BG), vertical: true }) })
-            v.rect("down", ui.Box { style: down, w: .Fill, h: .Fixed { pt: art_h } })
-        }
-        v.decorative()
-        v.row("content", ui.Box { w: .Fixed { pt: s.w }, gap: 28.0, pad: ui.Insets { left: PAD, right: PAD, top: std.num.max<f32>(art_h - 270.0, BAR_H + 24.0) } }) { mut v =>
-            if i.is("Episode") {
-                let w = POSTER_W * 1.5
-                picture_box(mut v, s, mut want, "still", i.still(), ui.Size { w, h: w * 9.0 / 16.0 }, 12.0, i.symbol())
-            } else {
-                picture_box(mut v, s, mut want, "poster", i.poster(), ui.Size { w: POSTER_W, h: POSTER_W * 1.5 }, 12.0, i.symbol())
-            }
-            v.col("words", ui.Box { gap: 12.0, max_w: 820.0 }) { mut v => hero_words(mut v, s) }
-        }
-    }
-}
-
-fn hero_words(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
-    let i = p.item
-    if i.is("Episode") && i.series_name is .Some(name) {
-        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 4.0 })
-        v.row("series", ui.Box { style: st, w: .Hug, align: .Center }) { mut v =>
-            v.on_click(.OpenSeries)
-            line(mut v, "name", name, 15.0, ui.FACE_SEMIBOLD, ACCENT_HOVER)
-        }
-    }
-    para(mut v, "title", i.name, 32.0, ui.FACE_BOLD, TEXT)
-    facts(mut v, s, i)
-    if !i.genres.is_empty() {
-        v.row("genres", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            for n in 0..std.num.min<u64>(i.genres.len(), 5) { chip(mut v, "genre-$n", "", i.genres[n], false, .Genre(i.genres[n].clone())) }
-        }
-    }
-    actions(mut v, s)
-    if !i.taglines.is_empty() { para(mut v, "tagline", i.taglines[0], 14.0, ui.FACE_SEMIBOLD, MUTED) }
-    if i.overview is .Some(text) { para(mut v, "overview", text, 14.0, ui.FACE_REGULAR, TEXT) }
-    tracks(mut v, s)
-    if p.loading { spinner(mut v, "spin", 16.0) }
-}
-
-/// Year, length, age rating and score on one line.
-fn facts(mut v: ui.View<Msg>, s: State, i: Item) {
-    let parts: Vec<str> = []
-    let code = i.episode_code()
-    if !code.is_empty() { parts.push(move code) }
-    let years = i.years()
-    if !years.is_empty() { parts.push(move years) }
-    let length = runtime_text(i.seconds())
-    if !length.is_empty() && !i.is("Series") { parts.push(move length) }
-    let left = i.user_data.unplayed_item_count ?? 0
-    if left > 0 { parts.push("$left unwatched") }
-    v.row("facts", ui.Box { gap: 12.0, align: .Center, h: .Fixed { pt: 22.0 } }) { mut v =>
-        if !parts.is_empty() { line(mut v, "parts", std.text.join(parts, "   "), 14.0, ui.FACE_MEDIUM, MUTED) }
-        if i.official_rating is .Some(age) {
-            let st = v.style(ui.Style { border_w: 1.0, border: .Some(ink(FAINT)), radius: 4.0, pad: ui.Insets.xy(6.0, 0.0) })
-            v.row("age", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center }) { mut v => line(mut v, "text", age, 11.0, ui.FACE_SEMIBOLD, MUTED) }
-        }
-        if i.community_rating is .Some(score) {
-            v.row("score", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                icon(mut v, "star", "star.fill", 11.0, GOLD)
-                line(mut v, "text", one_decimal(score), 14.0, ui.FACE_MEDIUM, MUTED)
-            }
-        }
-        if i.is_playable() && i.seconds() > 0.0 {
-            line(mut v, "ends", "Ends at ${s.ends_at(i.seconds() - i.resume_at())}", 14.0, ui.FACE_REGULAR, FAINT)
-        }
-    }
-}
-
-/// What pressing play on a page starts: the title itself, or a show's next episode.
-fn Page.playable(p: Page) -> Option<Item> {
-    if p.item.is_playable() { return .Some(p.item.clone()) }
-    if p.next is .Some(n) { return .Some(n.clone()) }
-    if !p.episodes.is_empty() { return .Some(p.episodes[0].clone()) }
-    .None
-}
-
-fn actions(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
-    let i = p.item
-    v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-        if p.playable() is .Some(first) {
-            let at = first.resume_at()
-            let what = if i.is("Series") { " ${first.episode_code()}" } else { "" }
-            button(mut v, "play", .Primary, "play.fill", if at > 0.0 { "Resume$what from ${clock_text(at)}" } else { "Play$what" }, .Play { id: first.id.clone(), resume: true })
-            if at > 0.0 { button(mut v, "restart", .Plain, "arrow.counterclockwise", "From the Start", .Play { id: first.id.clone(), resume: false }) }
-        }
-        let seen = i.user_data.played
-        icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { side: 36.0, size: 19.0, on: seen }, .SetPlayed { id: i.id.clone(), on: !seen })
-        let liked = i.user_data.is_favorite
-        icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { side: 36.0, size: 19.0, on: liked }, .SetFavorite { id: i.id.clone(), on: !liked })
-    }
-}
-
-/// The version, audio and subtitles to play with, where there is a choice.
-fn tracks(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
-    if p.item.media_sources.is_empty() || p.source >= p.item.media_sources.len() { return }
-    let from = p.item.media_sources[p.source]
-    let sound = from.streams("Audio")
-    let words = from.streams("Subtitle")
-    let ix = p.audio ?? from.default_audio_stream_index ?? -1
-    let sub = p.subtitle ?? from.default_subtitle_stream_index ?? -1
-    v.row("tracks", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-        if p.item.media_sources.len() > 1 {
-            track_menu(mut v, s, "version", "rectangle.stack", source_name(from), .Source, [
-                choice(source_name(p.item.media_sources[n]), size_text(p.item.media_sources[n].size ?? 0), n == p.source, .PickSource(n)) for n in 0..p.item.media_sources.len()
-            ])
-        }
-        if sound.len() > 1 { track_menu(mut v, s, "audio", "speaker.wave.2", stream_name(sound, ix, "Audio"), .Audio, [choice(t.name(), "", t.index == ix, .PickAudio(t.index)) for t in sound]) }
-        if !words.is_empty() {
-            let all: Vec<Choice> = [choice("Off", "", sub < 0, .PickSubtitle(-1))]
-            for t in words { all.push(choice(t.name(), "", t.index == sub, .PickSubtitle(t.index))) }
-            track_menu(mut v, s, "subtitles", "captions.bubble", stream_name(words, sub, "Subtitles off"), .Subtitle, move all)
-        }
-        line(mut v, "file", file_facts(from), 12.0, ui.FACE_REGULAR, FAINT)
-    }
-}
-
-fn track_menu(mut v: ui.View<Msg>, s: State, key: str, symbol: str, label: str, m: Menu, move choices: Vec<Choice>) {
-    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
-        chip(mut v, "chip", symbol, label, false, .Menu(m))
-        if s.page().menu == m { menu(mut v, move choices, 320.0, 340.0, Anchor { w: 60.0, h: 30.0 }) }
-    }
-}
-
-pub fn Stream.name(t: Stream) -> str { (t.display_title ?? t.codec ?? "Track ${t.index}").clone() }
-
-fn stream_name(all: Vec<Stream>, index: i64, none: str) -> str {
-    for t in all { if t.index == index { return t.name() } }
-    none.clone()
-}
-
-fn source_name(m: Source) -> str { (m.name ?? m.container ?? "File").clone() }
-
-/// The picture's format and the file's size, such as `1080p HEVC · MKV · 4.2 GB`.
-fn file_facts(m: Source) -> str {
-    let out: Vec<str> = []
-    let picture = m.streams("Video")
-    if !picture.is_empty() { out.push(picture[0].name()) }
-    if m.container is .Some(c) { out.push(c.upper()) }
-    if m.size is .Some(n) { out.push(size_text(n)) }
-    std.text.join(out, " · ")
-}
-
-// ---------------------------------------------------------------- episodes
-
-fn seasons(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
-    strip(mut v, s, "seasons", p.seasons.len(), 118.0, 34.0) { mut v, n => season_chip(mut v, p.seasons[n], p.seasons[n].id == p.season) }
-}
-
-fn season_chip(mut v: ui.View<Msg>, season: Item, on: bool) {
-    let st = v.style(ui.Style { bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.08) }), hover_bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.15) }), corners: .Capsule, pad: ui.Insets.xy(12.0, 0.0) })
-    v.row("season", ui.Box { style: st, w: .Fixed { pt: 118.0 + GAP - 8.0 }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
-        v.on_click(.PickSeason(season.id.clone()))
-        v.describe(if on { ui.SELECTED } else { 0 }, season.name)
-        let words = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: .Some(ink(if on { BG } else { TEXT })) })
-        v.text_box("name", season.name, .Fill, .Fixed { pt: line_h(13.0) }, words)
-    }
-}
-
-fn episode_list(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>) {
-    let all = s.page().episodes
-    let (first, last) = s.rows(all.len(), EPISODE_H)
-    v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: all.len().to_f32() * EPISODE_H } }) { mut v =>
-        v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * EPISODE_H })
-        for n in first..last {
-            v.col_ix(n, ui.Box { h: .Fixed { pt: EPISODE_H }, pad: ui.Insets.xy(PAD - 10.0, 0.0) }) { mut v => episode_row(mut v, s, mut want, all[n], all[n].id == s.page().item.id) }
-        }
-    }
-}
-
-fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, e: Item, here: bool) {
-    let h = (STILL_W * 9.0 / 16.0).round()
-    let st = v.style(ui.Style { bg: .Some(if here { veil(0xffffff, 0.06) } else { ui.Color.clear() }), hover_bg: .Some(veil(0xffffff, 0.06)), radius: 12.0, pad: ui.Insets.all(8.0) })
-    v.row("episode", ui.Box { style: st, h: .Fixed { pt: EPISODE_H - 2.0 }, gap: 18.0, align: .Center }) { mut v =>
-        let id = v.scope_id()
-        v.on_click(.Open(e.id.clone()))
-        v.describe(0, "${e.episode_code()} ${e.name}")
-        v.stack("top", ui.Box { w: .Fixed { pt: STILL_W }, h: .Fixed { pt: h } }) { mut v =>
-            picture_box(mut v, s, mut want, "picture", e.still(), ui.Size { w: STILL_W, h }, 8.0, "tv")
-            marks(mut v, e, STILL_W, h)
-            if v.hover_within(id) { play_overlay(mut v, e) }
-        }
-        // Three lines of the plot; the rest is on the episode's own page.
-        let clip = v.style(ui.Style { clip_children: true })
-        v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-            let number = if e.index_number is .Some(n) { "$n. " } else { "" }
-            fill_line(mut v, "name", "$number${e.name}", 15.0, ui.FACE_SEMIBOLD, TEXT)
-            let date = if e.premiere_date is .Some(d) && d.len() >= 10 { date_text(d) } else { "" }
-            let length = runtime_text(e.seconds())
-            line(mut v, "facts", if date.is_empty() || length.is_empty() { "$length$date" } else { "$length   $date" }, 12.0, ui.FACE_REGULAR, FAINT)
-            if e.overview is .Some(text) {
-                v.col("plot", ui.Box { style: clip, h: .Fixed { pt: 57.0 }, max_w: 760.0 }) { mut v => para(mut v, "text", text, 13.0, ui.FACE_REGULAR, MUTED) }
-            }
-        }
-        let seen = e.user_data.played
-        icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { on: seen, left: true }, .SetPlayed { id: e.id.clone(), on: !seen })
-    }
-}
-
-/// `2021-03-09T…` as `9 Mar 2021`.
-pub fn date_text(iso: str) -> str {
-    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    let month = (try std.num.parse_u64(iso[5..7])).ok() ?? 0
-    let day = (try std.num.parse_u64(iso[8..10])).ok() ?? 0
-    if month < 1 || month > 12 || day == 0 { return "" }
-    "$day ${names[month - 1]} ${iso[0..4]}"
 }
 
 // ---------------------------------------------------------------- notices
 
 fn toasts(mut v: ui.View<Msg>, s: State) {
     if s.toasts.is_empty() { return }
-    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(PAD) })
+    // Above the controls of a film, and above the music bar.
+    let foot: f32 = if s.session.is_none() { 0.0 } else if s.player.fills() { 76.0 } else { s.foot() }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { bottom: PAD + foot, ..ui.Insets.all(PAD) } })
     v.col("toasts", ui.Box { style: layer, w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .End }) { mut v =>
         for t in s.toasts {
             let st = v.style(ui.Style {
@@ -602,7 +418,7 @@ fn toasts(mut v: ui.View<Msg>, s: State) {
                 shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.35, fade_enter: true
             })
             v.row("toast-${t.id}", ui.Box { style: st, w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                icon(mut v, "icon", "exclamationmark.triangle.fill", 14.0, BAD)
+                icon(mut v, "icon", if t.bad { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" }, 14.0, if t.bad { BAD } else { ACCENT_HOVER })
                 line(mut v, "text", t.text, 13.0, ui.FACE_MEDIUM, TEXT)
                 icon_button(mut v, "close", "xmark", "Dismiss", IconLook { side: 26.0, size: 10.0, up: true }, .DismissToast(t.id))
             }

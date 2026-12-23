@@ -1,0 +1,144 @@
+/// Where live TV comes from: tuners, programme guides and what happens to recordings.
+namespace bloodfin
+
+fn tuners_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Head("Tuners")]
+    let tuners = p.each("livetv.TunerHosts")
+    for i in 0..tuners.len() {
+        let t = tuners[i]
+        let name = word(t, "FriendlyName")
+        if name.is_empty() { name = if word(t, "Type") == "hdhomerun" { "HDHomeRun" } else { "M3U Tuner" } }
+        out.push(.Line(Line { title: name.clone(), detail: word(t, "Url"), symbol: "antenna.radiowaves.left.and.right", open: [show("tuner", "$i")], buttons: [
+            knob("Remove", "trash", warn("Remove $name?", "Its channels go with it.", "Remove", call("DELETE", "/LiveTv/TunerHosts?id=${word(t, "Id")}", "Removed.")))
+        ] }))
+    }
+    if tuners.is_empty() { out.push(.Note("There is no tuner yet. One brings the channels: a box such as HDHomeRun, or a list of streams (M3U).")) }
+    out.push(.Buttons([knob("Add a Tuner", "plus", show("new-tuner"))]))
+
+    out.push(.Head("Programme Guide"))
+    let guides = p.each("livetv.ListingProviders")
+    for i in 0..guides.len() {
+        let g = guides[i]
+        let id = word(g, "Id")
+        let sd = word(g, "Type") == "SchedulesDirect"
+        out.push(.Line(Line { title: if sd { "Schedules Direct" } else { "XMLTV" }, detail: if sd { word(g, "ListingsId") } else { word(g, "Path") }, symbol: "calendar", open: [show("guide", "$i")], buttons: [
+            knob("Match channels", "arrow.left.arrow.right", show("channels", id))
+            knob("Remove", "trash", warn("Remove this guide?", "The channels stay, without programmes.", "Remove", call("DELETE", "/LiveTv/ListingProviders?id=$id", "Removed.")))
+        ] }))
+    }
+    if guides.is_empty() { out.push(.Note("There is no guide yet. One says what is on: a file in the XMLTV format, or a Schedules Direct account.")) }
+    let buttons: Vec<Knob> = [knob("Add a Guide", "plus", show("new-guide"))]
+    for t in p.each("tasks") {
+        if word(t, "Key") != "RefreshGuide" { continue }
+        if word(t, "State") == "Idle" { buttons.push(knob("Refresh the Guide", "arrow.clockwise", call("POST", "/ScheduledTasks/Running/${word(t, "Id")}", "The guide is being fetched."))) }
+        else { out.push(.Line(Line { title: "Fetching the guide", symbol: "arrow.clockwise", part: .Some(amount(t, "CurrentProgressPercentage") / 100.0) })) }
+    }
+    out.push(.Buttons(move buttons))
+    out
+}
+
+fn tuner_rows(p: Panel, at: str) -> Vec<Row> {
+    let kind = p.str("$at.Type")
+    let out: Vec<Row> = []
+    if at == "draft" {
+        for t in p.each("found?") {
+            // A click takes over the address of a box found on the network.
+            out.push(.Line(Line { title: if word(t, "FriendlyName").is_empty() { "HDHomeRun" } else { word(t, "FriendlyName") }, detail: "Found at ${word(t, "Url")}", symbol: "antenna.radiowaves.left.and.right", open: [
+                change("draft", .Merge, "{\"Type\":${quoted(word(t, "Type"))},\"Url\":${quoted(word(t, "Url"))},\"DeviceId\":${quoted(word(t, "DeviceId"))}}")
+            ] }))
+        }
+        out.push(p.pick("$at.Type", "Kind", [("m3u", "M3U list"), ("hdhomerun", "HDHomeRun")]))
+    }
+    out.push(p.text("$at.Url", if kind == "m3u" { "File or address" } else { "Address of the box" }, if kind == "m3u" { "A file on the server, or a link." } else { "" }))
+    out.push(p.text("$at.FriendlyName", "Name", "", "As the tuner calls itself"))
+    if kind == "m3u" {
+        out.push(p.text("$at.UserAgent", "User agent", "Some addresses only answer certain programs."))
+        out.push(p.text("$at.TunerCount", "Streams at once", "0 is no limit."))
+        out.push(p.units("$at.FallbackMaxStreamingBitrate", 1000000.0, "Bitrate to assume, in Mbps", "Used when a stream doesn't tell."))
+        out.push(p.switch("$at.AllowFmp4TranscodingContainer", "Allow fMP4 when converting"))
+        out.push(p.switch("$at.AllowStreamSharing", "Share a stream between devices"))
+        out.push(p.switch("$at.EnableStreamLooping", "Start over when a stream ends", "For streams that come in pieces of a few seconds."))
+    } else {
+        out.push(p.switch("$at.ImportFavoritesOnly", "Only its favorite channels"))
+        out.push(p.switch("$at.AllowHWTranscoding", "Let the box convert"))
+    }
+    out.push(p.switch("$at.IgnoreDts", "Ignore decoding times", "Turn it off when a channel has no sound."))
+    out.push(p.switch("$at.ReadAtNativeFramerate", "Read no faster than it plays", "Try it when streams stop too early."))
+    out
+}
+
+fn guide_rows(p: Panel, at: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if at == "draft" { out.push(p.pick("$at.Type", "Kind", [("xmltv", "XMLTV"), ("SchedulesDirect", "Schedules Direct")])) }
+    if p.str("$at.Type") == "SchedulesDirect" {
+        out.push(p.text("$at.Username", "User name"))
+        out.push(p.secret("$at.Password", "Password", "From schedulesdirect.org, a paid service."))
+        out.push(p.text("$at.Country", "Country", "Three letters, such as USA."))
+        out.push(p.text("$at.ZipCode", "Postal code"))
+        out.push(p.text("$at.ListingsId", "Lineup", "Such as USA-NY12345-X."))
+    } else {
+        out.push(p.text("$at.Path", "File or address", "A file on the server, or a link."))
+        out.push(p.text("$at.UserAgent", "User agent"))
+        out.push(p.text("$at.MoviePrefix", "Films begin with", "When the guide marks films in their title."))
+        out.push(.Head("Categories"))
+        out.push(.Note("What the guide calls these kinds of programmes, separated by commas."))
+        for (key, label) in [("MovieCategories", "Films"), ("KidsCategories", "For children"), ("NewsCategories", "News"), ("SportsCategories", "Sports")] { out.push(p.text("$at.$key", label)) }
+    }
+    out.push(.Head("For Which Tuners"))
+    out.push(p.switch("$at.EnableAllTuners", "All of them"))
+    if !p.is_on("$at.EnableAllTuners") { for t in p.each("livetv.TunerHosts") { out.push(p.member("$at.EnabledTuners", word(t, "Id"), if word(t, "FriendlyName").is_empty() { word(t, "Url") } else { word(t, "FriendlyName") })) } }
+    out
+}
+
+/// One thing to be recorded: when to start and stop.
+fn State.timer_rows(s: State, p: Panel) -> Vec<Row> {
+    let at = unix(p.str("timer.StartDate"))
+    [
+        Row.Fact { name: "On", value: "${s.day_text(at)}, ${s.time_text(at)} – ${s.time_text(unix(p.str("timer.EndDate")))}" }, Row.Fact { name: "Channel", value: p.str("timer.ChannelName") }
+        Row.Head("Safety Margin"), p.units("timer.PrePaddingSeconds", 60.0, "Start … minutes early", "", "0"), p.units("timer.PostPaddingSeconds", 60.0, "Stop … minutes late", "", "0")
+        Row.Buttons([knob("Cancel the Recording", "xmark.circle", warn("Cancel this recording?", p.str("timer.Name"), "Cancel the Recording", call_and_leave("DELETE", "/LiveTv/Timers/${p.id}", "It won't be recorded.")))])
+    ]
+}
+
+/// A series to be recorded: which of its episodes, and how many stay.
+fn State.series_timer_rows(s: State, p: Panel) -> Vec<Row> {
+    let keep: Vec<(str, str)> = [("0", "All of them")]
+    for n in 1..50u64 { keep.push(("$n", if n == 1 { "The newest" } else { "The $n newest" })) }
+    let days: Vec<Row> = []
+    for d in DAYS { days.push(p.member("timer.Days", d, d)) }
+    let out: Vec<Row> = [
+        Row.Head("Which Episodes"), p.switch("timer.RecordNewOnly", "Only new ones", "No repeats."), p.switch("timer.SkipEpisodesInLibrary", "None that are in the library already")
+        p.switch("timer.RecordAnyChannel", "On any channel", if p.is_on("timer.RecordAnyChannel") { "" } else { "Now only on ${p.str("timer.ChannelName")}." })
+        p.switch("timer.RecordAnyTime", "At any time", if p.is_on("timer.RecordAnyTime") { "" } else { "Now only around ${s.time_text(unix(p.str("timer.StartDate")))}." })
+        p.pick("timer.KeepUpTo", "Keep", keep, "Older recordings are deleted.")
+    ]
+    if !p.is_on("timer.RecordAnyTime") { out.push(.Head("Days")); for d in days { out.push(d.clone()) } }
+    for r in [Row.Head("Safety Margin"), p.units("timer.PrePaddingSeconds", 60.0, "Start … minutes early", "", "0"), p.units("timer.PostPaddingSeconds", 60.0, "Stop … minutes late", "", "0")] { out.push(r.clone()) }
+    out.push(.Buttons([knob("Stop Recording", "xmark.circle", warn("Stop recording this series?", p.str("timer.Name"), "Stop Recording", call_and_leave("DELETE", "/LiveTv/SeriesTimers/${p.id}", "It won't be recorded any more.")))]))
+    out
+}
+
+/// Which programmes belong to which channel of the tuners.
+fn channels_rows(p: Panel) -> Vec<Row> {
+    let of = choices(p.each("mapping.ProviderChannels"), "Id", "Name", "None")
+    let out: Vec<Row> = [Row.Note("Choose for each channel where its programmes are in ${p.str("mapping.ProviderName")}.")]
+    let all = p.each("mapping.TunerChannels")
+    for i in 0..all.len() { out.push(p.pick("mapping.TunerChannels.$i.ProviderChannelId", word(all[i], "Name"), of)) }
+    out
+}
+
+/// The channels the user matched anew, as `(channel, channel in the guide)`.
+fn Panel.new_mappings(p: Panel) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let all = p.each("mapping.TunerChannels")
+    for i in 0..all.len() { if p.is_changed("mapping.TunerChannels.$i") { out.push((word(all[i], "Id"), word(all[i], "ProviderChannelId"))) } }
+    out
+}
+
+fn recording_rows(p: Panel) -> Vec<Row> { [
+    p.pick("livetv.GuideDays", "Days of guide to fetch", { let all = [("", "Automatic")]; for n in 1..15u64 { all.push(("$n", "$n")) }; all }, "More days let you plan further ahead, and take longer to fetch.")
+    Row.Head("Folders"), p.folder("livetv.RecordingPath", "Recordings", "The server's own choice when empty."), p.folder("livetv.MovieRecordingPath", "Films"), p.folder("livetv.SeriesRecordingPath", "Shows")
+    Row.Head("Safety Margin"), p.units("livetv.PrePaddingSeconds", 60.0, "Start … minutes early", "", "0"), p.units("livetv.PostPaddingSeconds", 60.0, "Stop … minutes late", "", "0")
+    Row.Head("Afterwards"), p.text("livetv.RecordingPostProcessor", "Program to run"), p.text("livetv.RecordingPostProcessorArguments", "With these arguments", "{path} stands for the recording.")
+    p.switch("livetv.SaveRecordingNFO", "Write descriptions beside recordings"), p.switch("livetv.SaveRecordingImages", "Keep pictures beside recordings")
+] }

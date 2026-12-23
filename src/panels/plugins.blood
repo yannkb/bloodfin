@@ -1,0 +1,151 @@
+/// Plugins: those installed, those there are, and where they come from.
+namespace bloodfin
+
+fn Panel.plugin_name(p: Panel) -> str {
+    for x in p.each("plugins") { if word(x, "Id") == p.id { return word(x, "Name") } }
+    for x in p.each("packages?") { if word(x, "guid").replace("-", "") == p.id { return word(x, "name") } }
+    "Plugin"
+}
+
+fn plugins_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Sides([("", "Installed"), ("catalog", "Catalog"), ("sources", "Repositories")])]
+    if p.side == "sources" {
+        out.push(.Note("A repository is a list of plugins on the internet. Only add those you trust: a plugin can do anything the server can."))
+        let all = p.each("repos")
+        for i in 0..all.len() {
+            let on = is_so(all[i], "Enabled")
+            out.push(.Line(Line { title: word(all[i], "Name"), detail: word(all[i], "Url"), symbol: "shippingbox", tick: .Some(on), flip: [change("repos.$i.Enabled", .Json, if on { "false" } else { "true" })], buttons: [knob("Remove", "trash", change("repos.$i", .Remove, ""))] }))
+        }
+        out.push(.Buttons([knob("Add a Repository", "plus", Msg.Ask(Question {
+            title: "Add a repository", label: "Add", blanks: [Blank { label: "Name" }, Blank { label: "Address", hint: "https://…/manifest.json" }], then: [change("repos", .Add, "{\"Name\":\"{0}\",\"Url\":\"{1}\",\"Enabled\":true}")]
+        }))]))
+        return out
+    }
+    if p.side == "catalog" {
+        let have = [word(x, "Id") for x in p.each("plugins")]
+        let all = p.each("packages")
+        let groups: Vec<str> = []
+        for x in all { let g = word(x, "category"); if !groups.contains(g) { groups.push(move g) } }
+        groups.sort()
+        if all.is_empty() { out.push(.Note("The repositories list no plugin for this server, or can't be reached.")) }
+        for g in groups {
+            out.push(.Head(if g.is_empty() { "Other" } else { g.clone() }))
+            for x in all {
+                if word(x, "category") != g { continue }
+                let id = word(x, "guid").replace("-", "")
+                let about = word(x, "overview")
+                if about.is_empty() { about = word(x, "description") }
+                out.push(.Line(Line { title: if have.contains(id) { "${word(x, "name")} · installed" } else { word(x, "name") }, detail: about.replace("\n", " "), symbol: "puzzlepiece.extension", open: [show("plugin", id)] }))
+            }
+        }
+        return out
+    }
+    if p.needs_restart() { out.push(restart_row()) }
+    for x in p.each("plugins") {
+        let state = word(x, "Status")
+        out.push(.Line(Line { title: word(x, "Name"), detail: "${word(x, "Version")} · ${plugin_state(state)}", symbol: "puzzlepiece.extension", bad: state == "Malfunctioned" || state == "NotSupported", open: [show("plugin", word(x, "Id"))] }))
+    }
+    out
+}
+
+/// The server only says so itself once a plugin was installed or removed, not when one was turned on or off.
+fn Panel.needs_restart(p: Panel) -> bool {
+    if p.is_on("info.HasPendingRestart") { return true }
+    for x in p.each("plugins") { if word(x, "Status") == "Restart" || word(x, "Status") == "Deleted" { return true } }
+    false
+}
+
+fn restart_row() -> Row {
+    Row.Buttons([main_knob("Restart the Server to Finish", "arrow.clockwise", warn("Restart the server?", "Whatever is playing stops, on every device.", "Restart", call("POST", "/System/Restart", "The server is restarting.")))])
+}
+
+fn plugin_state(s: str) -> str {
+    match s {
+        "Active" => "running", "Restart" => "changes with the next restart", "Deleted" => "goes with the next restart", "Disabled" => "turned off", "Malfunctioned" => "broken", "NotSupported" => "not made for this server"
+        "Superseded" | "Superceded" => "replaced by a newer version", _ => s.clone()
+    }
+}
+
+/// The address of a plugin's own page, which is made for the web client, or "".
+fn State.plugin_page(s: State, p: Panel) -> str {
+    for x in p.each("pages?") { if word(x, "PluginId") == p.id { return "${s.base()}/web/#/configurationpage?name=${escaped(word(x, "Name"))}" } }
+    ""
+}
+
+fn State.plugin_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if p.needs_restart() { out.push(restart_row()) }
+    let here: Option<std.json.Value> = .None
+    for x in p.each("plugins") { if word(x, "Id") == p.id && word(x, "Status") != "Superseded" && word(x, "Status") != "Superceded" { here = .Some(x.clone()) } }
+    let offered: Option<std.json.Value> = .None
+    for x in p.each("packages?") { if word(x, "guid").replace("-", "") == p.id { offered = .Some(x.clone()) } }
+
+    if here is .Some(x) {
+        let (version, state) = (word(x, "Version"), word(x, "Status"))
+        let on = state != "Disabled"
+        out.push(.Fact { name: "Installed", value: "$version, ${plugin_state(state)}" })
+        if !word(x, "Description").is_empty() { out.push(.Note(word(x, "Description"))) }
+        let path = "/Plugins/${p.id}/$version"
+        let buttons: Vec<Knob> = [main_knob("Settings", "gearshape", show("plugin-settings", p.id))]
+        // Until then the server doesn't say whether it will be on or off.
+        if state != "Restart" && state != "Deleted" { buttons.push(knob(if on { "Turn Off" } else { "Turn On" }, "power", call("POST", "$path/${if on { "Disable" } else { "Enable" }}", "This takes effect with the next restart."))) }
+        let page = s.plugin_page(p)
+        if !page.is_empty() { buttons.push(knob("Its Page in the Browser", "safari", .Visit(move page))) }
+        if is_so(x, "CanUninstall") { buttons.push(knob("Uninstall", "trash", warn("Uninstall ${word(x, "Name")}?", "Its settings are kept.", "Uninstall", call("DELETE", path, "It goes with the next restart.")))) }
+        out.push(.Buttons(move buttons))
+    }
+    if offered is .Some(x) {
+        if here.is_none() { out.push(.Note(word(x, "description"))) }
+        out.push(.Fact { name: "By", value: word(x, "owner") })
+        out.push(.Head("Versions"))
+        for v in items_of(x, "versions") {
+            let version = word(v, "version")
+            let from = word(v, "repositoryUrl")
+            let installed = here is .Some(h) && word(h, "Version") == version
+            let path = with_query("/Packages/Installed/${escaped(word(x, "name"))}", [("assemblyGuid", word(x, "guid")), ("version", version.clone()), ("repositoryUrl", from.clone())])
+            let day = word(v, "timestamp")
+            out.push(.Line(Line {
+                title: if installed { "$version · installed" } else { version.clone() }, detail: "${if day.len() >= 10 { date_text(day) } else { "" }} · ${word(v, "changelog").replace("\n", " ")}", symbol: "shippingbox"
+                buttons: if installed { [] } else { [knob("Install", "square.and.arrow.down", ask("Install ${word(x, "name")} $version?", "It comes from ${if word(v, "repositoryName").is_empty() { from } else { word(v, "repositoryName") }}. A plugin can do anything the server can.", "Install", call("POST", path, "It is being installed, and starts with the next restart.")))] }
+            }))
+        }
+    }
+    out
+}
+
+/// The settings of a plugin, whatever they are: each value in the way its kind asks for. A plugin's own page is a
+/// web page that only a browser can show.
+fn plugin_settings_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Note("These are the plugin's settings as the server keeps them. Its own page, which opens in the browser, may explain them better or have buttons of its own.")]
+    value_rows(mut out, p, "settings", p.value("settings"))
+    if out.len() == 1 { return [Row.Note("This plugin has no settings.")] }
+    out
+}
+
+fn value_rows(mut out: Vec<Row>, p: Panel, at: str, v: std.json.Value) {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            // What a dot in a name would break is left to the web client.
+            if keys[i].contains(".") { continue }
+            let path = "$at.${keys[i]}"
+            let label = worded(keys[i])
+            match values[i] {
+                .Bool { .. } => out.push(p.switch(path, label))
+                .Object { .. } => { out.push(.Head(label.clone())); value_rows(mut out, p, path, values[i]) }
+                .List { items } => {
+                    if items.len() > 0 && items[0] is .Object { .. } {
+                        for n in 0..items.len() { out.push(.Head("$label ${n + 1}")); value_rows(mut out, p, "$path.$n", items[n]) }
+                    } else { out.push(p.text(path, label, if items.len() == 0 { "Words separated by commas, if it takes words." } else { "Separated by commas." })) }
+                }
+                _ => out.push(if label.lower().contains("password") || label.lower().contains("secret") { p.secret(path, label) } else { p.text(path, label) })
+            }
+        }
+    }
+}
+
+/// `EnableAutoLogin` as `Enable auto login`.
+fn worded(name: str) -> str {
+    let s = spaced(name).replace("_", " ")
+    if s.is_empty() || !s.is_char_boundary(1) { return s }
+    "${s[0..1].upper()}${s[1..s.len()]}"
+}

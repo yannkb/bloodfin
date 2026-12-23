@@ -44,7 +44,7 @@ void jf_picture_start(uint64_t id, const uint8_t *url, size_t url_len, const uin
 void jf_sheet_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len);
 int32_t jf_sheet_crop(uint64_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst, size_t cap);
 void jf_sheets_drop(void);
-// Saves a reply as the file `path`. Its answer comes when it is done.
+// Saves a reply as the file `path`. Its answer comes when it is done, and is the number of bytes as text.
 void jf_download_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, const uint8_t *path, size_t path_len);
 int32_t jf_download_far(uint64_t id, double *done, double *all); // bytes so far and in all, below 0 when unknown; 0 when it isn't running
 void jf_http_cancel(uint64_t id);
@@ -68,6 +68,8 @@ void jf_line_close(void);
 
 // --- macOS (mac.m)
 void jf_app_setup(void);
+int32_t jf_modifiers(void); // the keys held now: 1 for Command, 2 for Shift
+int32_t jf_right_click(void); // 1 once for each right click in a window, or click with Ctrl held
 uint64_t jf_video_open(uint64_t window); // a layer for `jf_mpv_layer` behind the window's UI, 0 without a window
 void jf_video_close(void);
 void jf_layer_show(void *layer, void *surface); // from any thread
@@ -80,6 +82,7 @@ void jf_open_file(const uint8_t *path, size_t len); // in whatever app opens suc
 void jf_edit_text(uint64_t window, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len);
 int32_t jf_edited(uint64_t *len); // 1 once when the text was accepted; fetch it with `jf_edited_text`
 void jf_edited_text(uint8_t *dst, size_t cap);
+void jf_copy_text(const uint8_t *text, size_t len); // to the clipboard
 void jf_window_float(uint64_t window, int32_t on); // stays above other apps' windows
 void jf_hide_cursor(void); // until the mouse moves
 size_t jf_host_name(uint8_t *dst, size_t cap);

@@ -1,0 +1,193 @@
+/// Watching together, with a server that says what each test has it say. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+/// The server's time when the tests' clock stands at 1000 seconds.
+const THEN: f64 = 1800000000.0
+
+fn hears(mut s: State, json: str) { let _ = s.on_wire(1, std.bytes.of_str(json)) }
+
+fn group_news(mut s: State, kind: str, data: str) { hears(mut s, "{\"MessageType\":\"SyncPlayGroupUpdate\",\"Data\":{\"GroupId\":\"g\",\"Type\":\"$kind\",\"Data\":$data}}") }
+
+/// The group is told to do something, `after` seconds from now.
+fn group_order(mut s: State, command: str, after: f64, place: f64) {
+    let now = s.party.server_time(s.now)
+    let entry = s.party.entry()
+    hears(mut s, "{\"MessageType\":\"SyncPlayCommand\",\"Data\":{\"GroupId\":\"g\",\"PlaylistItemId\":\"$entry\",\"When\":\"${moment_text(now + after)}\",\"PositionTicks\":${(place * TICKS).to_i64()},\"Command\":\"$command\",\"EmittedAt\":\"${moment_text(now)}\"}}")
+}
+
+/// The group's list is the films `m` and `n`, and it is the turn of the one at `at`.
+fn group_list(mut s: State, reason: str, at: u64, start: f64) {
+    let now = moment_text(s.party.server_time(s.now))
+    group_news(mut s, "PlayQueue", "{\"Reason\":\"$reason\",\"LastUpdate\":\"$now\",\"Playlist\":[{\"ItemId\":\"m\",\"PlaylistItemId\":\"p1\"},{\"ItemId\":\"n\",\"PlaylistItemId\":\"p2\"}],\"PlayingItemIndex\":$at,\"StartPositionTicks\":${(start * TICKS).to_i64()},\"IsPlaying\":false,\"ShuffleMode\":\"Sorted\",\"RepeatMode\":\"RepeatNone\"}")
+}
+
+/// Has joined Ben's group, and knows what time it is for the server.
+fn joined() -> State {
+    let s = in_a_list()
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    act(mut s, .Party(.Join("g")))
+    assert sent(s, "/SyncPlay/Join").contains("\"GroupId\":\"g\"") && !s.party.is_on()
+    group_news(mut s, "GroupJoined", "{\"GroupId\":\"g\",\"GroupName\":\"Ben's group\",\"Participants\":[\"Ben\",\"Ann\"],\"LastUpdatedAt\":\"${moment_text(THEN)}\"}")
+    assert s.in_party() && s.party.members.len() == 2
+    let _ = s.tick()
+    let time = "\"${moment_text(THEN)}\""
+    assert answer(mut s, "/GetUtcTime", 200, "{\"RequestReceptionTime\":$time,\"ResponseTransmissionTime\":$time}")
+    assert (s.party.server_time(s.now) - THEN).abs() < 0.001
+    s
+}
+
+/// The group's film shows its first picture at 100 seconds and waits.
+fn at_the_start() -> State {
+    let s = joined()
+    group_list(mut s, "NewPlaylist", 0, 100.0)
+    assert answer(mut s, "ids=m%2Cn", 200, list_json([movie_json("m", ""), movie_json("n", "")], 2))
+    assert answer(mut s, "/Items/m/PlaybackInfo", 200, FILE)
+    let waits = false
+    for j in s.outbox { if j is .Load(l) { waits = l.paused && l.start == 100.0 } }
+    assert waits && s.player.paused
+    start_film(mut s, 6000.0)
+    s
+}
+
+/// ... and plays, since half a second ago.
+fn group_plays() -> State {
+    let s = at_the_start()
+    group_order(mut s, "Unpause", 0.5, 100.0)
+    s.now += SECOND / 2
+    let _ = s.tick()
+    s.on_news(.Flag { name: "pause", value: false })
+    s
+}
+
+/// Time passes, and mpv is this far.
+fn goes(mut s: State, seconds: f64, at: f64) {
+    s.now += (seconds * SECOND.to_f64()).to_u64()
+    s.on_clock(at, NOWHERE)
+    let _ = s.tick()
+}
+
+test "the server's times" {
+    assert (moment("2027-01-15T08:00:00.2500000Z") - THEN - 0.25).abs() < 0.000001 && moment("2027-01-15T08:00:00Z") == THEN
+    assert moment_text(THEN + 0.0421) == "2027-01-15T08:00:00.042Z" && moment_text(THEN + 0.9999) == "2027-01-15T08:00:01.000Z"
+}
+
+test "a group's film waits at its first picture and starts when everyone is to" {
+    let s = at_the_start()
+    let ready = sent(s, "/SyncPlay/Ready")
+    assert ready.contains("\"PositionTicks\":1000000000") && ready.contains("\"IsPlaying\":false") && ready.contains("\"PlaylistItemId\":\"p1\"")
+    s.outbox = []
+    group_order(mut s, "Unpause", 0.5, 100.0)
+    let _ = s.tick()
+    assert !was_told(s, "pause=no") && s.next_tick() == .Some(s.now + SECOND / 2)
+    s.now += SECOND / 2
+    let _ = s.tick()
+    assert was_told(s, "pause=no") && !was_told(s, "seek 100.000 absolute")
+}
+
+test "in a group the server is asked, and everyone does what it says" {
+    let s = group_plays()
+    s.outbox = []
+    press(mut s, .Toggle)
+    // It pauses here at once, and exactly where the others do once they are told.
+    assert !sent(s, "/SyncPlay/Pause").is_empty() && was_told(s, "pause=yes")
+    s.on_news(.Flag { name: "pause", value: true })
+    s.outbox = []
+    group_order(mut s, "Pause", 0.0, 101.0)
+    let _ = s.tick()
+    assert was_told(s, "seek 101.000 absolute")
+    s.outbox = []
+    press(mut s, .Toggle)
+    assert !sent(s, "/SyncPlay/Unpause").is_empty() && !was_told(s, "pause=no")
+    press(mut s, .SeekTo(300.0))
+    assert sent(s, "/SyncPlay/Seek").contains("\"PositionTicks\":3000000000") && !was_told(s, "seek 300.000 absolute")
+    group_order(mut s, "Seek", 0.0, 300.0)
+    let _ = s.tick()
+    assert was_told(s, "seek 300.000 absolute") && sent(s, "/SyncPlay/Ready").is_empty()
+    s.on_news(.Restarted)
+    assert sent(s, "/SyncPlay/Ready").contains("\"PositionTicks\":3000000000")
+    press(mut s, .Speed(2.0))
+    assert !was_told(s, "speed=2.000")
+}
+
+test "small gaps are made up for by speed and large ones by a jump" {
+    let s = group_plays()
+    s.outbox = []
+    // A second of patience after the start, then a tenth of a second behind for a while.
+    for n in 1..5 { goes(mut s, 0.25, 100.0 + n.to_f64() * 0.25) }
+    for n in 1..9 { goes(mut s, 0.25, 100.9 + n.to_f64() * 0.25) }
+    assert s.party.nudged && s.party.behind > 0.0
+    for n in 1..20 { goes(mut s, 0.25, 103.0 + n.to_f64() * 0.25) }
+    assert !s.party.nudged && was_told(s, "speed=1")
+    s.outbox = []
+    goes(mut s, 0.25, 90.0)
+    assert was_told(s, "seek ${decimal(s.party.expected(s.now))} absolute")
+}
+
+test "the others wait for one whose stream stalls" {
+    let s = group_plays()
+    s.outbox = []
+    s.on_news(.Flag { name: "paused-for-cache", value: true })
+    let _ = s.tick()
+    goes(mut s, 0.5, 100.0)
+    assert sent(s, "/SyncPlay/Buffering").is_empty()
+    goes(mut s, 0.6, 100.0)
+    assert sent(s, "/SyncPlay/Buffering").contains("\"PlaylistItemId\":\"p1\"")
+    s.now += 4 * SECOND
+    s.on_news(.Flag { name: "paused-for-cache", value: false })
+    let _ = s.tick()
+    assert sent(s, "/SyncPlay/Ready").contains("\"IsPlaying\":true")
+    // The group goes on from where this one is.
+    assert (s.party.expected(s.now) - s.player.position).abs() < 0.001
+}
+
+test "the end of a group's title" {
+    let s = group_plays()
+    s.on_news(.Ended { reason: .Finished, message: "", at: 6000.0 })
+    assert sent(s, "/SyncPlay/NextItem").contains("\"PlaylistItemId\":\"p1\"") && s.player.item.id == "m"
+    s.now += SECOND
+    group_list(mut s, "NextItem", 1, 0.0)
+    assert s.player.item.id == "n" && s.queue.at == 1 && s.party.awaits
+    assert answer(mut s, "/Items/n/PlaybackInfo", 200, FILE)
+    start_film(mut s, 6000.0)
+    s.on_news(.Ended { reason: .Finished, message: "", at: 6000.0 })
+    assert !sent(s, "/SyncPlay/Stop").is_empty()
+    group_order(mut s, "Stop", 0.0, 0.0)
+    assert !s.player.is_open() && s.in_party()
+}
+
+test "older news of the list doesn't count" {
+    let s = at_the_start()
+    s.now += 2 * SECOND
+    group_list(mut s, "NextItem", 1, 0.0)
+    assert s.player.item.id == "n"
+    s.now -= SECOND
+    group_list(mut s, "PreviousItem", 0, 0.0)
+    assert s.player.item.id == "n"
+}
+
+test "leaving the film, the group, and both" {
+    let s = group_plays()
+    press(mut s, .Stop)
+    assert !s.player.is_open() && s.party.is_on() && !s.in_party() && sent(s, "/SyncPlay/SetIgnoreWait").contains("true")
+    // On its own again, but still in the group.
+    group_order(mut s, "Pause", 0.0, 200.0)
+    assert !s.player.is_open()
+    act(mut s, .Party(.Follow))
+    assert s.player.item.id == "m" && sent(s, "/SyncPlay/SetIgnoreWait").contains("false")
+    act(mut s, .Party(.Leave))
+    group_news(mut s, "GroupLeft", "\"g\"")
+    assert !s.party.is_on() && s.player.is_open()
+}
+
+test "a group started during a film brings the film" {
+    let s = playing(500000000)
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    act(mut s, .Party(.New))
+    assert sent(s, "/SyncPlay/New").contains("Ann's group")
+    group_news(mut s, "GroupJoined", "{\"GroupId\":\"g\",\"GroupName\":\"Ann's group\",\"Participants\":[\"Ann\"],\"LastUpdatedAt\":\"${moment_text(THEN)}\"}")
+    // A new group says at first that nothing plays.
+    group_order(mut s, "Stop", 0.0, 0.0)
+    assert s.player.is_open()
+    let queue = sent(s, "/SyncPlay/SetNewQueue")
+    assert queue.contains("\"PlayingQueue\":[\"m\"]") && queue.contains("\"StartPositionTicks\":500000000")
+}

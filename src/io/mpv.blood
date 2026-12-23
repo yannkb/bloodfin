@@ -56,14 +56,19 @@ pub fn Mpv.is_open(m: Mpv) -> bool { m.handle != 0 }
 /// Starts a core. `options` are mpv's, as `name=value`, applied after the defaults. The result is not
 /// open when mpv or its renderer refuses to start.
 pub fn Mpv.open(options: Vec<str>) -> Mpv needs { Native } {
-    let all: Vec<str> = []
-    for o in DEFAULTS { all.push(o.clone()) }
-    for o in options { all.push(o.clone()) }
-    let m = Mpv { handle: Native.mpv_open(nul_terminated(all)) }
+    let m = Mpv.open_quiet(options)
     for name in NUMBERS { Native.mpv_observe(m.handle, 0, std.bytes.of_str(name), FORMAT_DOUBLE) }
     for name in FLAGS { Native.mpv_observe(m.handle, 0, std.bytes.of_str(name), FORMAT_FLAG) }
     for name in TEXTS { Native.mpv_observe(m.handle, 0, std.bytes.of_str(name), FORMAT_STRING) }
     m
+}
+
+/// Starts one that says nothing of what it does.
+pub fn Mpv.open_quiet(options: Vec<str>) -> Mpv needs { Native } {
+    let all: Vec<str> = []
+    for o in DEFAULTS { all.push(o.clone()) }
+    for o in options { all.push(o.clone()) }
+    Mpv { handle: Native.mpv_open(nul_terminated(all)) }
 }
 
 /// Starts or stops the news about `STATS`.

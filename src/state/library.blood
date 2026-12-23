@@ -1,0 +1,538 @@
+/// Libraries: the sides each has, the orders and conditions of their lists, and the shelves pages are made of.
+namespace bloodfin
+
+// ---------------------------------------------------------------- orders
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SortBy { Name, Random, Rating, Critics, Added, Played, Age, Plays, Released, Length, AlbumArtist, Album, Artist, NewEpisode, Folders, Number }
+
+pub fn SortBy.label(b: SortBy) -> str {
+    match b {
+        .Name => "Name", .Random => "Random", .Rating => "Rating", .Critics => "Critics' Rating", .Added => "Date Added", .Played => "Date Played", .Age => "Age Rating", .Plays => "Times Played"
+        .Released => "Release Date", .Length => "Length", .AlbumArtist => "Album Artist", .Album => "Album", .Artist => "Artist", .NewEpisode => "Newest Episode", .Folders => "Folders First", .Number => "Number"
+    }
+}
+
+/// The server's name for it in a list of `types`.
+fn SortBy.order(b: SortBy, types: str) -> str {
+    match b {
+        .Name => match types { "Episode" => "SeriesSortName,ParentIndexNumber,IndexNumber,SortName", "Audio" => "Name", _ => "SortName" }
+        .Random => "Random"
+        .Rating => "CommunityRating,SortName"
+        .Critics => "CriticRating,SortName"
+        .Added => "DateCreated,SortName"
+        .Played => if types == "Series" { "SeriesDatePlayed,SortName" } else { "DatePlayed,SortName" }
+        .Age => "OfficialRating,SortName"
+        .Plays => "PlayCount,SortName"
+        .Released => "PremiereDate,ProductionYear,SortName"
+        .Length => "Runtime,SortName"
+        .AlbumArtist => "AlbumArtist,Album,SortName"
+        .Album => "Album,AlbumArtist,ParentIndexNumber,IndexNumber,SortName"
+        .Artist => "Artist,Album,SortName"
+        .NewEpisode => "DateLastContentAdded,SortName"
+        .Folders => "IsFolder,SortName"
+        .Number => "IndexNumber,SortName"
+    }
+}
+
+/// Whether it usually starts with the highest or the newest.
+fn SortBy.falls(b: SortBy) -> bool { match b { .Rating | .Critics | .Added | .Played | .Plays | .Released | .Length | .NewEpisode | .Folders => true, _ => false } }
+
+/// The orders a side of a library offers.
+pub fn orders_of(side: str) -> Vec<SortBy> {
+    match side {
+        "genres" | "studios" | "albumartists" | "artists" | "authors" | "channels" => []
+        "series" => [.Name, .Released, .Rating, .Added, .NewEpisode, .Played, .Age, .Random]
+        "collections" => [.Name, .Released, .Rating, .Added, .Age, .Random]
+        "albums" => [.Name, .AlbumArtist, .Released, .Added, .Rating, .Critics, .Random]
+        "songs" => [.Name, .Album, .AlbumArtist, .Artist, .Added, .Played, .Plays, .Released, .Length, .Random]
+        "books" => [.Name, .Number, .Released, .Added, .Played, .Random]
+        "playlists" => [.Name, .Added, .NewEpisode, .Released, .Length, .Random]
+        "photos" | "photoalbums" => [.Name, .Added, .Released, .Random]
+        "folders" => [.Name, .Folders, .Released, .Rating, .Added, .Played, .Age, .Plays, .Length, .Random]
+        _ => [.Name, .Released, .Rating, .Critics, .Added, .Played, .Age, .Plays, .Length, .Random]
+    }
+}
+
+/// Pictures of either shape, or rows with more words.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Layout { Tall, Wide, List }
+
+/// How a list was last looked at.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Look { sort: SortBy = .Name, backwards: bool = false, layout: Layout = .Tall }
+
+// ---------------------------------------------------------------- lists
+
+/// What a list shows.
+@derive(Eq, Show)
+pub struct Filter {
+    /// Where the server has such lists.
+    path: str = "/Items"
+    parent: str = ""
+    person: str = ""
+    types: str = ""
+    /// Everything below the parent, not only its direct children.
+    recursive: bool = true
+    /// Parameters it always has.
+    fixed: Vec<(str, str)> = []
+    /// The server's name for an order the user can't change. `-` leaves it to the server.
+    order: str = ""
+    look: Look = Look {}
+    /// Conditions the user set, as `(parameter, value)`.
+    only: Vec<(str, str)> = []
+    /// Only what begins with this letter; `#` stands for all other signs.
+    letter: str = ""
+}
+
+/// Parameters whose values are words that may hold a comma.
+const WORDY: [str; 4] = ["genres", "officialRatings", "tags", "studios"]
+
+/// The conditions with all values of a parameter together.
+fn Filter.conditions(f: Filter) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, value) in f.only {
+        let known = false
+        for x in mut out { if x.0 == name { x.1 = "${x.1}${if among(WORDY, name) { "|" } else { "," }}$value"; known = true } }
+        if !known { out.push((name.clone(), value.clone())) }
+    }
+    out
+}
+
+pub fn Filter.has(f: Filter, name: str, value: str) -> bool {
+    for (n, v) in f.only { if n == name && v == value { return true } }
+    false
+}
+
+/// Asked for certain kinds the server looks in every folder below, unless told not to.
+pub fn Request.items(uid: str, f: Filter, start: u64, limit: u64) -> Request {
+    let all: Vec<(str, str)> = [
+        ("userId", uid.clone()), ("parentId", f.parent.clone()), ("personIds", f.person.clone()), ("includeItemTypes", f.types.clone()), ("recursive", if f.path != "/Items" { "" } else if f.recursive { "true" } else { "false" })
+    ]
+    if f.order == "" {
+        all.push(("sortBy", f.look.sort.order(f.types)))
+        all.push(("sortOrder", if f.look.sort.falls() != f.look.backwards { "Descending" } else { "Ascending" }))
+    } else if f.order != "-" { all.push(("sortBy", f.order.clone())) }
+    for (name, value) in f.fixed { all.push((name.clone(), value.clone())) }
+    for (name, value) in f.conditions() { all.push((name.clone(), value.clone())) }
+    if f.letter == "#" { all.push(("nameLessThan", "A")) } else { all.push(("nameStartsWith", f.letter.clone())) }
+    all.push(("startIndex", "$start"))
+    all.push(("limit", "$limit"))
+    Request.get(f.path, all)
+}
+
+/// What the titles of a library have, to choose conditions from.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Found { genres: Vec<str> = [], tags: Vec<str> = [], official_ratings: Vec<str> = [], years: Vec<i64> = [] }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Pair { name: Option<str> = .None, value: Option<str> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Spoken { audio_languages: Vec<Pair> = [], subtitle_languages: Vec<Pair> = [] }
+
+pub struct Condition { label: str, name: str, value: str }
+
+fn condition(label: str, name: str, value: str) -> Condition { Condition { label: label.clone(), name: name.clone(), value: value.clone() } }
+
+/// The conditions a list can have, under their headings.
+pub fn Page.conditions(p: Page) -> Vec<(str, Vec<Condition>)> {
+    let t = p.filter.types
+    let video = t.contains("Movie") || t.contains("Episode") || t.contains("Video")
+    let music = t == "MusicAlbum" || t == "Audio" || p.filter.path.starts_with("/Artists")
+    let out: Vec<(str, Vec<Condition>)> = []
+    if t == "Photo" || t == "PhotoAlbum" || p.filter.path != "/Items" { return [("Show", [condition("Favorites", if p.filter.path.starts_with("/Artists") || p.filter.path == "/Persons" { "filters" } else { "isFavorite" }, if p.filter.path.starts_with("/Artists") || p.filter.path == "/Persons" { "IsFavorite" } else { "true" })])] }
+    let show: Vec<Condition> = [condition(if music { "Not played" } else { "Unwatched" }, "filters", "IsUnplayed"), condition(if music { "Played" } else { "Watched" }, "filters", "IsPlayed")]
+    if video { show.push(condition("Started", "filters", "IsResumable")) }
+    show.push(condition("Favorites", "filters", "IsFavorite"))
+    out.push(("Show", move show))
+    if t == "Series" { out.push(("Status", [condition("Continuing", "seriesStatus", "Continuing"), condition("Ended", "seriesStatus", "Ended"), condition("Not released yet", "seriesStatus", "Unreleased")])) }
+    if t == "Episode" { out.push(("Episodes", [condition("Specials", "parentIndexNumber", "0"), condition("Missing on the server", "isMissing", "true"), condition("Not aired yet", "isUnaired", "true")])) }
+    if video || t == "Series" {
+        let has: Vec<Condition> = [condition("Subtitles", "hasSubtitles", "true"), condition("A trailer", "hasTrailer", "true"), condition("Extras", "hasSpecialFeature", "true"), condition("A theme song", "hasThemeSong", "true"), condition("A theme video", "hasThemeVideo", "true")]
+        out.push(("With", move has))
+    }
+    if video { out.push(("Picture", [condition("4K", "is4K", "true"), condition("HD", "isHd", "true"), condition("SD", "isHd", "false"), condition("3D", "is3D", "true"), condition("Blu-ray", "videoTypes", "BluRay"), condition("DVD", "videoTypes", "Dvd"), condition("ISO", "videoTypes", "Iso")])) }
+    let f = p.found
+    if !f.genres.is_empty() { out.push(("Genres", [condition(g, "genres", g) for g in f.genres])) }
+    if !f.official_ratings.is_empty() { out.push(("Age Rating", [condition(r, "officialRatings", r) for r in f.official_ratings])) }
+    if !p.spoken.audio_languages.is_empty() { out.push(("Sound In", [condition(x.name ?? "", "audioLanguages", x.value ?? "") for x in p.spoken.audio_languages])) }
+    if !p.spoken.subtitle_languages.is_empty() { out.push(("Subtitles In", [condition(x.name ?? "", "subtitleLanguages", x.value ?? "") for x in p.spoken.subtitle_languages])) }
+    if !f.tags.is_empty() { out.push(("Tags", [condition(x, "tags", x) for x in f.tags])) }
+    if !f.years.is_empty() { out.push(("Years", [condition("${f.years[f.years.len() - 1 - n]}", "years", "${f.years[f.years.len() - 1 - n]}") for n in 0..f.years.len()])) }
+    out
+}
+
+/// Sets a condition or drops it. Two that contradict each other don't go together.
+fn Filter.toggle(mut f: Filter, name: str, value: str) {
+    let on = !f.has(name, value)
+    let single = name.starts_with("is") || name.starts_with("has") || name == "parentIndexNumber"
+    let against = match value { "IsUnplayed" => "IsPlayed", "IsPlayed" => "IsUnplayed", _ => "" }
+    f.only = [(n.clone(), v.clone()) for (n, v) in f.only if !(n == name && (v == value || single || v == against))]
+    if on { f.only.push((name.clone(), value.clone())) }
+}
+
+// ---------------------------------------------------------------- the sides of a library
+
+/// The sides of a library, as `(name, label)`. The first shows until another was chosen.
+pub fn sides_of(v: Item) -> Vec<(str, str)> {
+    match v.collection_type ?? "" {
+        "movies" => [("movies", "Movies"), ("suggestions", "Suggestions"), ("favorites", "Favorites"), ("collections", "Collections"), ("genres", "Genres"), ("studios", "Studios"), ("playlists", "Playlists")]
+        "tvshows" => [("series", "Shows"), ("suggestions", "Suggestions"), ("upcoming", "Upcoming"), ("favorites", "Favorites"), ("genres", "Genres"), ("studios", "Networks"), ("episodes", "Episodes"), ("collections", "Collections"), ("playlists", "Playlists")]
+        "music" => [("albums", "Albums"), ("suggestions", "Suggestions"), ("albumartists", "Album Artists"), ("artists", "Artists"), ("playlists", "Playlists"), ("songs", "Songs"), ("genres", "Genres"), ("collections", "Collections")]
+        "books" => [("folders", "Folders"), ("books", "Books"), ("authors", "Authors"), ("suggestions", "Suggestions"), ("genres", "Genres"), ("collections", "Collections"), ("favorites", "Favorites")]
+        "homevideos" | "photos" => [("folders", "Folders"), ("photos", "Photos"), ("photoalbums", "Albums"), ("videos", "Videos")]
+        "musicvideos" => [("musicvideos", "Videos"), ("folders", "Folders"), ("suggestions", "Suggestions"), ("playlists", "Playlists")]
+        "boxsets" => [("collections", "Collections"), ("favorites", "Favorites"), ("genres", "Genres")]
+        "playlists" => [("playlists", "Playlists"), ("favorites", "Favorites")]
+        "livetv" => [("programs", "Programs"), ("guide", "Guide"), ("channels", "Channels"), ("recordings", "Recordings"), ("schedule", "Schedule")]
+        _ => [("mixed", "Media"), ("folders", "Folders"), ("suggestions", "Suggestions"), ("collections", "Collections"), ("playlists", "Playlists")]
+    }
+}
+
+/// Whether a side is one long list, and not shelves or a page of its own kind.
+pub fn is_list(side: str) -> bool { match side { "suggestions" | "programs" | "recordings" | "upcoming" | "schedule" | "guide" => false, _ => true } }
+
+const PHOTO_TYPES: str = "Folder,Photo,PhotoAlbum,Video"
+
+/// The kinds of titles a library is about.
+fn main_types(kind: str) -> str {
+    match kind { "movies" => "Movie", "tvshows" => "Series", "music" => "MusicAlbum", "books" => "Book,AudioBook", "musicvideos" => "MusicVideo", "homevideos" | "photos" => "Video", "boxsets" => "BoxSet", "playlists" => "Playlist", _ => "Movie,Series" }
+}
+
+/// What a side of a library lists.
+fn side_filter(v: Item, side: str) -> Filter {
+    let kind = v.collection_type ?? ""
+    let f = Filter { parent: v.id.clone() }
+    let own = main_types(kind)
+    match side {
+        "movies" | "series" | "albums" | "books" | "mixed" | "musicvideos" | "videos" => f.types = own
+        "episodes" => { f.types = "Episode"; f.fixed = [("isMissing", "false")] }
+        "songs" => f.types = "Audio"
+        "photos" => f.types = "Photo"
+        "photoalbums" => f.types = "PhotoAlbum"
+        // The server finds none in a library of films, though that is where theirs are.
+        "collections" => { f.types = "BoxSet"; f.parent = "" }
+        "favorites" => { f.types = own; f.fixed = [("isFavorite", "true")]; if kind == "boxsets" || kind == "playlists" { f.parent = "" } }
+        // They belong to no library, and what kind of media they are for says little: an empty one is always for music.
+        "playlists" => { f.types = "Playlist"; f.parent = "" }
+        "folders" => {
+            f.recursive = false
+            f.types = match kind { "books" => "Folder,AudioBook,Book", "homevideos" | "photos" => PHOTO_TYPES, "musicvideos" => "Folder,MusicVideo", _ => "Folder,Movie,Series,Video" }
+        }
+        "genres" => { f.path = "/Genres"; f.types = own }
+        "studios" => { f.path = "/Studios"; f.types = own }
+        "albumartists" => f.path = "/Artists/AlbumArtists"
+        "artists" => f.path = "/Artists"
+        "authors" => { f.path = "/Persons"; f.fixed = [("personTypes", "Author")] }
+        "channels" => { f.path = "/LiveTv/Channels"; f.parent = ""; f.fixed = [("addCurrentProgram", "true"), ("enableFavoriteSorting", "true")]; f.order = "-" }
+        _ => {}
+    }
+    f
+}
+
+fn first_look(side: str) -> Look { match side { "episodes" => Look { layout: .Wide }, "songs" | "channels" => Look { layout: .List }, _ => Look {} } }
+
+/// The shape of a list's pictures.
+pub fn Page.shape(p: Page) -> Shape {
+    let f = p.filter
+    if f.look.layout == .Wide { return .Still }
+    match f.path { "/Genres" | "/Studios" | "/LiveTv/Channels" => { return .Still }, "/Artists" | "/Artists/AlbumArtists" => { return .Square }, "/Persons" => { return .Poster }, _ => {} }
+    match f.types {
+        "MusicAlbum" | "Audio" | "MusicArtist" | "Playlist" | "PhotoAlbum" | "Photo" => .Square
+        "Video" | "MusicVideo" | "Episode" | "Folder,Photo,PhotoAlbum,Video" | "Folder,MusicVideo" => .Still
+        _ => .Poster
+    }
+}
+
+/// Opens a library at the side it was left at, or at `side`.
+fn State.open_library(mut s: State, v: Item, side: str) {
+    if s.page().kind == .Grid && s.page().library.id == v.id && (side.is_empty() || side == s.page().side) { return }
+    let all = sides_of(v)
+    let at = if side.is_empty() { (s.prefs.sides.lookup(v.id) ?? all[0].0).clone() } else { side.clone() }
+    let known = false
+    for (name, _) in all { if name == at { known = true } }
+    if !known { at = all[0].0.clone() }
+    let next = Page { kind: .Grid, title: v.name.clone(), library: v.clone(), side: at.clone(), filter: side_filter(v, at) }
+    next.filter.look = s.prefs.looks.lookup("${v.id}/$at") ?? first_look(at)
+    s.picks = []
+    if s.page().kind == .Grid && s.page().library.id == v.id {
+        // The sides are one page to the user, so Back leads out of them all.
+        let ix = s.top()
+        next.key = s.new_id()
+        s.pages[ix] = move next
+    } else {
+        let _ = s.push_page(move next)
+    }
+    if s.prefs.sides.lookup(v.id) != .Some(at.clone()) {
+        s.prefs.sides.insert(v.id.clone(), at)
+        s.outbox.push(.KeepPrefs)
+    }
+    s.load_page(s.top())
+}
+
+/// Fetches what a library's page shows.
+fn State.load_page(mut s: State, ix: u64) {
+    let side = s.pages[ix].side.clone()
+    if is_list(side) { s.load_grid(ix, 0); return }
+    s.pages[ix].error = ""
+    s.pages[ix].loading = true
+    if side == "guide" { s.load_guide(ix); return }
+    let key = s.pages[ix].key
+    s.pages[ix].waiting = s.ask_shelves(key, s.shelves_of(s.pages[ix]), false, true)
+    let (uid, parent) = (s.uid(), s.pages[ix].library.id.clone())
+    if side == "upcoming" { s.send(.Upcoming(key), Request.get("/Shows/Upcoming", [("userId", uid.clone()), ("parentId", parent.clone()), ("limit", "60")])) }
+    if side == "suggestions" && s.pages[ix].library.collection_type == .Some("movies") {
+        s.send(.Advice(key), Request.get("/Movies/Recommendations", [("userId", uid), ("parentId", parent), ("categoryLimit", "6"), ("itemLimit", "12")]))
+    }
+    if side == "schedule" { s.load_timers(ix) }
+}
+
+/// Keeps how the user looks at this list for the next time.
+fn State.keep_look(mut s: State) {
+    if s.page().library.id.is_empty() { return }
+    let key = "${s.page().library.id}/${s.page().side}"
+    let look = s.page().filter.look
+    s.prefs.looks.insert(key, look)
+    s.outbox.push(.KeepPrefs)
+}
+
+/// Asks what conditions the list can have, once.
+fn State.ask_conditions(mut s: State) {
+    let ix = s.top()
+    if s.pages[ix].asked_found { return }
+    s.pages[ix].asked_found = true
+    let f = s.pages[ix].filter.clone()
+    if f.path != "/Items" { return }
+    let key = s.pages[ix].key
+    let all: Vec<(str, str)> = [("userId", s.uid()), ("parentId", f.parent), ("includeItemTypes", f.types)]
+    s.send(.Found(key), Request.get("/Items/Filters", all))
+    s.send(.Spoken(key), Request.get("/Items/Filters2", all))
+}
+
+// ---------------------------------------------------------------- shelves
+
+/// Cards beside each other under a heading.
+pub struct Shelf { key: str, title: str = "", items: Vec<Item> }
+
+/// A shelf a page asks for, and what a click on its heading opens.
+pub struct Wanted {
+    key: str
+    title: str
+    shape: Shape
+    /// Without a path there is nothing to ask for.
+    request: Request
+    open: Vec<Msg> = []
+    /// It takes knowing the libraries to ask for it.
+    late: bool = false
+}
+
+fn wanted(key: str, title: str, shape: Shape, move request: Request) -> Wanted { Wanted { key: key.clone(), title: title.clone(), shape, request: move request } }
+
+/// Titles of some kinds in an order of the server's, the highest or the newest first.
+fn Request.top(uid: str, types: str, order: str, more: Vec<(str, str)>) -> Request {
+    let all: Vec<(str, str)> = [("userId", uid.clone()), ("includeItemTypes", types.clone()), ("recursive", "true"), ("sortBy", order.clone()), ("sortOrder", "Descending"), ("limit", "24"), ("enableTotalRecordCount", "false")]
+    for (n, v) in more { all.push((n.clone(), v.clone())) }
+    Request.get("/Items", all)
+}
+
+/// The shape of a library's own titles.
+fn library_shape(kind: str) -> Shape { match kind { "music" | "playlists" => .Square, "homevideos" | "photos" | "musicvideos" | "livetv" => .Still, _ => .Poster } }
+
+/// The shelves of a page, in their order. Those without titles don't show.
+pub fn State.shelves_of(s: State, p: Page) -> Vec<Wanted> {
+    match p.kind { .Home => s.home_shelves(), .Grid => s.side_shelves(p.library, p.side), .Detail => s.title_shelves(p.item), _ => [] }
+}
+
+fn State.side_shelves(s: State, v: Item, side: str) -> Vec<Wanted> {
+    let uid = s.uid()
+    let kind = v.collection_type ?? ""
+    let out: Vec<Wanted> = []
+    match side {
+        "suggestions" => {
+            let types = match kind { "movies" => "Movie", "tvshows" => "Episode", "music" => "Audio", "musicvideos" => "MusicVideo", "books" => "Book", _ => "Movie,Episode,Video" }
+            if kind == "books" { out.push(wanted("resume", "Continue Reading", .Poster, Request.resume(uid, "Book", v.id))) }
+            else if kind != "music" { out.push(wanted("resume", "Continue Watching", .Still, Request.resume(uid, "Video", v.id))) }
+            if kind == "tvshows" || kind.is_empty() { out.push(wanted("nextup", "Next Up", .Still, s.next_up(v.id))) }
+            out.push(wanted("latest", "Latest", library_shape(kind), Request.latest(uid, v.id)))
+            if kind == "music" || kind == "musicvideos" {
+                let shape = library_shape(kind)
+                out.push(wanted("recent", "Recently Played", shape, Request.top(uid, types, "DatePlayed", [("parentId", v.id.clone()), ("filters", "IsPlayed")])))
+                out.push(wanted("often", "Often Played", shape, Request.top(uid, types, "PlayCount", [("parentId", v.id.clone()), ("filters", "IsPlayed")])))
+            }
+            if kind == "music" {
+                for (types, title) in [("MusicAlbum", "Favorite Albums"), ("Audio", "Favorite Songs")] { out.push(wanted("loved-$types", title, .Square, Request.top(uid, types, "Random", [("parentId", v.id.clone()), ("isFavorite", "true")]))) }
+                out.push(wanted("loved-artists", "Favorite Artists", .Square, Request.get("/Artists", [("userId", uid.clone()), ("parentId", v.id.clone()), ("isFavorite", "true"), ("limit", "24")])))
+            }
+        }
+        "programs" => out = s.program_shelves()
+        "recordings" => out = s.recording_shelves()
+        "schedule" => out.push(wanted("active", "Recording Now", .Still, Request.get("/LiveTv/Recordings", [("userId", uid.clone()), ("isInProgress", "true"), ("limit", "24")])))
+        _ => {}
+    }
+    out
+}
+
+/// The parts of the home page, in the user's order.
+fn State.home_shelves(s: State) -> Vec<Wanted> {
+    let uid = s.uid()
+    let out: Vec<Wanted> = []
+    for part in s.home_parts() {
+        match part {
+            "resume" => out.push(wanted("resume", "Continue Watching", .Still, Request.resume(uid, "Video", "")))
+            "resumeaudio" => out.push(wanted("resumeaudio", "Continue Listening", .Square, Request.resume(uid, "Audio", "")))
+            "resumebook" => out.push(wanted("resumebook", "Continue Reading", .Poster, Request.resume(uid, "Book", "")))
+            "nextup" => out.push(wanted("nextup", "Next Up", .Still, s.next_up("")))
+            "smalllibrarytiles" => out.push(wanted("libraries", "Libraries", .Still, Request { path: "" }))
+            "livetv" => if s.live_view() is .Some(v) { out.push(Wanted { late: true, open: [.OpenSide { id: v.id.clone(), side: "programs" }], ..wanted("onnow", "On Now", .Still, Request.get("/LiveTv/Programs/Recommended", [("userId", uid.clone()), ("isAiring", "true"), ("limit", "24"), ("enableTotalRecordCount", "false")])) }) }
+            "activerecordings" => if s.live_view().is_some() { out.push(Wanted { late: true, ..wanted("active", "Recordings Under Way", .Still, Request.get("/LiveTv/Recordings", [("userId", uid.clone()), ("isInProgress", "true"), ("limit", "12")])) }) }
+            "latestmedia" => for v in s.views {
+                let kind = v.collection_type ?? ""
+                match kind { "playlists" | "livetv" | "boxsets" => { continue }, _ => {} }
+                if s.me.configuration.latest_items_excludes.contains(v.id) { continue }
+                out.push(Wanted { late: true, open: [.Open(v.id.clone())], ..wanted("latest-${v.id}", "Latest in ${v.name}", library_shape(kind), Request.latest(uid, v.id)) })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The library of channels, if the user has one.
+pub fn State.live_view(s: State) -> Option<Item> {
+    for v in s.views { if v.collection_type == .Some("livetv") { return .Some(v.clone()) } }
+    .None
+}
+
+/// The next episodes of the shows in progress, as the user wants them.
+fn State.next_up(s: State, parent: str) -> Request {
+    let since = if s.prefs.next_up_days == 0 { "" } else { iso_time(s.wall - s.prefs.next_up_days.to_i64() * 86400) }
+    // Episodes already started show under Continue Watching.
+    Request.get("/Shows/NextUp", [
+        ("userId", s.uid()), ("parentId", parent.clone()), ("limit", "24"), ("enableResumable", "false"), ("enableRewatching", if s.prefs.rewatching { "true" } else { "" }), ("nextUpDateCutoff", since), ("enableTotalRecordCount", "false")
+    ])
+}
+
+/// What is shown under a title besides its own list.
+fn State.title_shelves(s: State, i: Item) -> Vec<Wanted> {
+    let uid = s.uid()
+    let same = wanted("similar", if i.is("MusicArtist") { "Similar Artists" } else { "More Like This" }, i.shape(), Request.similar(uid, i.id))
+    match i.kind {
+        "MusicArtist" => {
+            let out: Vec<Wanted> = []
+            for (key, title, types, who, shape) in [("albums", "Albums", "MusicAlbum", "albumArtistIds", Shape.Square), ("appears", "Appears On", "MusicAlbum", "contributingArtistIds", .Square), ("songs", "Most Played Songs", "Audio", "artistIds", .Square), ("videos", "Music Videos", "MusicVideo", "artistIds", .Still)] {
+                out.push(wanted(key, title, shape, Request.top(uid, types, if key == "songs" { "PlayCount,SortName" } else { "PremiereDate,ProductionYear,SortName" }, [(who.clone(), i.id.clone())])))
+            }
+            out.push(move same)
+            out
+        }
+        "MusicAlbum" => {
+            let out: Vec<Wanted> = []
+            if !i.album_artists.is_empty() {
+                let a = i.album_artists[0]
+                out.push(wanted("more", "More by ${a.name}", .Square, Request.top(uid, "MusicAlbum", "PremiereDate,ProductionYear,SortName", [("albumArtistIds", a.id.clone()), ("excludeItemIds", i.id.clone())])))
+            }
+            out.push(move same)
+            out
+        }
+        "Person" => {
+            let out: Vec<Wanted> = []
+            for (types, title, shape) in [("Movie", "Movies", Shape.Poster), ("Series", "Shows", .Poster), ("Episode", "Episodes", .Still), ("Video", "Videos", .Still), ("MusicVideo", "Music Videos", .Still), ("Book", "Books", .Poster), ("MusicAlbum", "Albums", .Square), ("Audio", "Songs", .Square)] {
+                let all = Msg.OpenList { title: "$title with ${i.name}", filter: Filter { person: i.id.clone(), types: types.clone(), look: Look { sort: .Released } } }
+                out.push(Wanted { open: [move all], ..wanted("in-$types", title, shape, Request.top(uid, types, "PremiereDate,ProductionYear,SortName", [("personIds", i.id.clone())])) })
+            }
+            out
+        }
+        "Playlist" | "BoxSet" | "TvChannel" | "Program" | "Book" | "AudioBook" => if i.is("BoxSet") || i.is("Book") { [move same] } else { [] }
+        _ => {
+            let out: Vec<Wanted> = []
+            if (i.special_feature_count ?? 0) > 0 { out.push(wanted("extras", "Extras", .Still, Request.get("/Items/${i.id}/SpecialFeatures", [("userId", uid.clone())]))) }
+            if (i.local_trailer_count ?? 0) > 0 { out.push(wanted("trailers", "Trailers", .Still, Request.get("/Items/${i.id}/LocalTrailers", [("userId", uid.clone())]))) }
+            if (i.part_count ?? 0) > 1 { out.push(wanted("parts", "Further Parts", .Still, Request.get("/Videos/${i.id}/AdditionalParts", [("userId", uid.clone())]))) }
+            if !i.is("Episode") { out.push(move same) }
+            out
+        }
+    }
+}
+
+/// Asks for shelves of a page, or of the home page with 0: for those it has no place for yet, or for all `again`.
+/// `late` picks those that take knowing the libraries. Answers how many are on their way.
+fn State.ask_shelves(mut s: State, page: u64, all: Vec<Wanted>, late: bool, again: bool) -> u64 {
+    let n: u64 = 0
+    let ix = s.page_index(page) ?? 0
+    for w in all {
+        if w.request.path.is_empty() || w.late != late { continue }
+        let known = if page == 0 { shelf_in(s.home.shelves, w.key).is_some() } else { s.pages[ix].shelf(w.key).is_some() }
+        if known && !again { continue }
+        // It gets a place at once, or it would be asked for twice.
+        if !known { if page == 0 { put_shelf(mut s.home.shelves, w.key, []) } else { put_shelf(mut s.pages[ix].shelves, w.key, []) } }
+        s.send(.Shelf { page, key: w.key.clone() }, w.request.clone())
+        n += 1
+    }
+    n
+}
+
+pub fn Page.shelf(p: Page, key: str) -> Option<u64> { shelf_in(p.shelves, key) }
+
+fn shelf_in(all: Vec<Shelf>, key: str) -> Option<u64> {
+    for n in 0..all.len() { if all[n].key == key { return .Some(n) } }
+    .None
+}
+
+/// Some lists come as they are, others with their length.
+fn titles_in(body: [u8]) -> Option<Vec<Item>> {
+    if decoded<Vec<Item>>(body) is .Some(all) { return .Some(all.clone()) }
+    if decoded<Items>(body) is .Some(r) { return .Some(r.items.clone()) }
+    .None
+}
+
+fn put_shelf(mut all: Vec<Shelf>, key: str, move items: Vec<Item>) {
+    if shelf_in(all, key) is .Some(n) { all[n].items = move items } else { all.push(Shelf { key: key.clone(), items: move items }) }
+}
+
+/// The titles of a shelf arrived. Page 0 is the home page, whose shelves outlive it.
+fn State.on_shelf(mut s: State, page: u64, key: str, body: [u8]) -> bool {
+    let .Some(all) = titles_in(body) else { return false }
+    let some = [i.clone() for i in all if i.has_page() || i.opens()]
+    if page == 0 {
+        s.home.loaded = true
+        put_shelf(mut s.home.shelves, key, move some)
+    } else if s.page_index(page) is .Some(ix) {
+        s.pages[ix].waiting -= std.num.min<u64>(s.pages[ix].waiting, 1)
+        // Empty ones say nothing about the page while others are on their way.
+        if s.pages[ix].kind == .Grid && (s.pages[ix].waiting == 0 || !some.is_empty()) { s.pages[ix].loading = false }
+        put_shelf(mut s.pages[ix].shelves, key, move some)
+    }
+    true
+}
+
+/// Suggestions in groups, each with its reason.
+fn State.on_advice(mut s: State, page: u64, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    s.pages[ix].loading = false
+    let .Some(all) = decoded<std.json.Value>(body) else { return }
+    let out: Vec<Shelf> = []
+    for g in members(all) {
+        let .Some(items) = decoded<Vec<Item>>(std.bytes.of_str(std.json.encode(dig(g, ["Items"], 0)))) else { continue }
+        let name = word(g, "BaselineItemName")
+        let title = match word(g, "RecommendationType") {
+            "SimilarToRecentlyPlayed" => "Because you watched $name", "SimilarToLikedItem" => "Because you like $name", "HasDirectorFromRecentlyPlayed" | "HasLikedDirector" => "Directed by $name", _ => "With $name"
+        }
+        out.push(Shelf { key: "advice-${out.len()}", title: move title, items: items.clone() })
+    }
+    s.pages[ix].groups = move out
+}
+
+/// Episodes that will air, by day.
+fn State.on_upcoming(mut s: State, page: u64, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    s.pages[ix].loading = false
+    let out: Vec<Shelf> = []
+    for i in titles_in(body) ?? [] {
+        let day = s.day_text(unix(i.premiere_date ?? ""))
+        if out.is_empty() || out[out.len() - 1].title != day { out.push(Shelf { key: "day-${out.len()}", title: day, items: [] }) }
+        let last = out.len() - 1
+        out[last].items.push(i.clone())
+    }
+    s.pages[ix].groups = move out
+}

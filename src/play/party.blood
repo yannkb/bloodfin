@@ -1,0 +1,525 @@
+/// Watching together: the server keeps the devices of a group at the same place in the same title. What the user
+/// does is asked of the server, and this app then does what the server tells everyone.
+namespace bloodfin
+
+/// How far off, in seconds, nobody notices, is made up for by speed, and is jumped over.
+const IN_STEP: f64 = 0.02
+const OUT_OF_STEP: f64 = 0.08
+const LOST: f64 = 2.0
+/// A wait shorter than this doesn't hold up the others.
+const HOLD_UP: u64 = SECOND
+/// After a jump it gets this long to settle before the next.
+const SETTLE_IN: u64 = 5 * SECOND
+/// The server's clock is asked a few times in a row, then now and then. The best of the last answers counts.
+const PROBES: u64 = 8
+const PROBES_SOON: u64 = 3
+const PROBE_EVERY: u64 = 60 * SECOND
+pub const NO_CHANNELS: str = "A channel can't be watched together."
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Circle { group_id: str = "", group_name: str = "", participants: Vec<str> = [], last_updated_at: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct PartyEntry { item_id: str = "", playlist_item_id: str = "" }
+
+/// What the group plays.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PartyQueue {
+    reason: str = ""
+    last_update: str = ""
+    playlist: Vec<PartyEntry> = []
+    playing_item_index: i64 = -1
+    start_position_ticks: i64 = 0
+    is_playing: bool = false
+    shuffle_mode: str = "Sorted"
+    repeat_mode: str = "RepeatNone"
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PartyOrder { playlist_item_id: str = "", when: str = "", position_ticks: Option<i64> = .None, command: str = "", emitted_at: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PartyState { state: str = "" }
+
+// The same message carries something else for each type of news.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct NewsType { @std.Json(rename: "Type") kind: str = "" }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidType { data: NewsType = NewsType {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct NewsCircle { data: Circle = Circle {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidCircle { data: NewsCircle = NewsCircle {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct NewsWord { data: str = "" }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidWord { data: NewsWord = NewsWord {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct NewsQueue { data: PartyQueue = PartyQueue {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidQueue { data: NewsQueue = NewsQueue {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct NewsState { data: PartyState = PartyState {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidPartyState { data: NewsState = NewsState {} }
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidPartyOrder { data: PartyOrder = PartyOrder {} }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct ServerClock { request_reception_time: str = "", response_transmission_time: str = "" }
+
+/// One look at the server's clock, in seconds: what it is ahead of ours, and how long the way there and back took.
+@derive(Copy)
+struct Probe { ahead: f64, delay: f64 }
+
+/// What everyone in the group was told to do last.
+@derive(Copy, Eq, Show)
+pub enum Step { None, Play, Pause, Seek }
+
+@derive(Eq, Show)
+pub enum PartyAct { New, Join(str), Leave, Halt, Follow }
+
+pub struct Party {
+    /// The group this app is in, "" for none.
+    id: str = ""
+    name: str = ""
+    members: Vec<str> = []
+    /// Those that could be joined.
+    circles: Vec<Circle> = []
+    /// What was said before it was joined doesn't count.
+    since: f64 = 0.0
+    /// The server's word for what it does: Idle, Waiting, Paused or Playing.
+    state: str = ""
+    /// This app plays what the group plays, and the others wait for it.
+    follows: bool = true
+    /// It was started while something played, which the others are to see too.
+    brings: bool = false
+
+    entries: Vec<PartyEntry> = []
+    at: u64 = 0
+    updated: f64 = 0.0
+    shuffled: bool = false
+    /// Where the title starts, and whether it was moving on from there when that was said.
+    starts: f64 = 0.0
+    moves: bool = false
+    said: u64 = 0
+    /// Its titles, as far as the server has told about them, and whether the one whose turn it is has to be opened.
+    known: Vec<Item> = []
+    unknown: Vec<str> = []
+    opens: bool = false
+    /// The version and tracks this user chose for a title before asking for it.
+    wished: str = ""
+    how: Choices = Choices {}
+
+    /// From `when` on, by the server's clock, everyone is at `place`; and when to see to that here.
+    step: Step = .None
+    when: f64 = 0.0
+    place: f64 = 0.0
+    due: Option<u64> = .None
+    /// The server is to hear once the picture is there.
+    awaits: bool = false
+    /// It was told that this app has to wait for its stream.
+    held_up: bool = false
+
+    probes: Vec<Probe> = []
+    probed: u64 = 0
+    probe_at: Option<u64> = .None
+    ahead: Option<f64> = .None
+    /// How far this app is behind the group, in seconds, evened out, and whether its speed makes up for that now.
+    behind: f64 = 0.0
+    nudged: bool = false
+    patient_until: u64 = 0
+}
+
+pub fn Party.is_on(p: Party) -> bool { !p.id.is_empty() }
+
+/// Whether the group decides what this app plays.
+pub fn State.in_party(s: State) -> bool { s.party.is_on() && s.party.follows }
+
+/// Whether this app is ready and others aren't.
+pub fn State.waits_for_others(s: State) -> bool { s.in_party() && s.player.started && s.player.paused && s.party.state == "Waiting" && !s.party.awaits && !s.party.held_up }
+
+fn Party.entry(p: Party) -> str { if p.at < p.entries.len() { p.entries[p.at].playlist_item_id.clone() } else { "" } }
+
+fn Party.server_time(p: Party, now: u64) -> f64 { now.to_f64() / SECOND.to_f64() + (p.ahead ?? 0.0) }
+
+/// Where the group is now.
+fn Party.expected(p: Party, now: u64) -> f64 { if p.step == .Play { p.place + std.num.max<f64>(p.server_time(now) - p.when, 0.0) } else { p.place } }
+
+/// A time of the server's in seconds since 1970, with its fraction.
+pub fn moment(iso: str) -> f64 {
+    let whole = unix(iso).to_f64()
+    if iso.len() < 21 || iso.byte(19) != '.' { return whole }
+    let part: f64 = 0.0
+    let unit: f64 = 0.1
+    for i in 20..iso.len() {
+        let c = iso.byte(i)
+        if c < '0' || c > '9' { break }
+        part += (c - '0').to_f64() * unit
+        unit = unit / 10.0
+    }
+    whole + part
+}
+
+pub fn moment_text(at: f64) -> str {
+    let ms = (at * 1000.0 + 0.5).to_i64()
+    let rest = (ms % 1000).to_u64()
+    let day = iso_time(ms / 1000)
+    "${day[0..day.len() - 1]}.${if rest < 10 { "00" } else if rest < 100 { "0" } else { "" }}${rest}Z"
+}
+
+// ---------------------------------------------------------------- joining and leaving
+
+/// A request about the group. What comes of it arrives over the live connection.
+fn State.ask_party(mut s: State, what: str, body: str) { s.send(.Party, Request { method: "POST", path: "/SyncPlay/$what", body: body.clone() }) }
+
+fn State.ask_circles(mut s: State) { s.send(.Circles, Request { path: "/SyncPlay/List" }) }
+
+fn State.on_party_act(mut s: State, a: PartyAct) {
+    s.close_menus()
+    s.player.menu = .None
+    if !s.wire.up { s.toast("There is no live connection to the server right now, and watching together needs one."); return }
+    match a {
+        .New => {
+            s.party.brings = s.player.is_open() && !s.player.is_live()
+            let who = if s.session is .Some(x) { x.user_name.clone() } else { "" }
+            s.ask_party("New", "{\"GroupName\":${std.json.encode("$who's group")}}")
+        }
+        .Join(id) => s.ask_party("Join", "{\"GroupId\":${std.json.encode(id)}}")
+        .Leave => s.ask_party("Leave", "")
+        .Halt => s.halt_party()
+        .Follow => {
+            s.party.follows = true
+            s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":false}")
+            s.party.opens = true
+            s.open_party_title()
+        }
+    }
+}
+
+/// Leaves without a word, for something that can't be done in a group.
+fn State.leave_party(mut s: State) {
+    if !s.party.is_on() { return }
+    s.ask_party("Leave", "")
+    s.party = Party {}
+    s.set("speed", "1")
+}
+
+/// Ends the playback here. The others go on, and no longer wait for this app.
+fn State.halt_party(mut s: State) {
+    if !s.in_party() { return }
+    s.party.follows = false
+    s.party.due = .None
+    s.party.awaits = false
+    s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":true}")
+    s.end_playback()
+    if !s.has_deck() { s.close_playing() }
+    s.say("The group goes on without you. “Watch Together” takes you back in.")
+}
+
+fn State.on_joined(mut s: State, c: Circle) {
+    let again = s.party.id == c.group_id
+    if again { s.party.members = c.participants.clone(); return }
+    let brings = s.party.brings
+    // Another device can't be in it for this one.
+    if s.remote.is_on() { s.play_here() }
+    s.party = Party { id: c.group_id.clone(), name: c.group_name.clone(), members: c.participants.clone(), since: moment(c.last_updated_at), brings, probe_at: .Some(s.now) }
+    s.set_speed(1.0)
+    if !brings {
+        s.end_playback()
+        s.say("You are in “${c.group_name}”. What anyone in it plays, all of you see.")
+        return
+    }
+    let list: Vec<Item> = if s.queue.is_list() { s.queue.items.clone() } else { [s.player.item.clone()] }
+    let first = if s.queue.is_list() { s.queue.at } else { 0 }
+    s.play_for_all(list, first, s.player.position, s.player.way.choices())
+    s.say("Others can join “${c.group_name}” now and see the same.")
+}
+
+/// No longer in a group. What plays goes on by itself.
+fn State.on_party_over(mut s: State, why: str) {
+    if !s.party.is_on() { return }
+    let name = s.party.name.clone()
+    s.party = Party {}
+    s.set_speed(1.0)
+    s.say(if why.is_empty() { "You left “$name”." } else { why.clone() })
+}
+
+// ---------------------------------------------------------------- asking the group
+
+/// Has everyone play these titles, from the one at `n` on and `at` seconds into that.
+fn State.play_for_all(mut s: State, items: Vec<Item>, n: u64, at: f64, how: Choices) {
+    if items.is_empty() { return }
+    for i in items { if i.is("TvChannel") { s.say(NO_CHANNELS); return } }
+    s.party.follows = true
+    s.party.wished = items[n].id.clone()
+    s.party.how = how.clone()
+    for i in items { if in_list(s.party.known, i.id).is_none() { s.party.known.push(i.clone()) } }
+    let ids = std.text.join([std.json.encode(i.id) for i in items], ",")
+    s.ask_party("SetNewQueue", "{\"PlayingQueue\":[$ids],\"PlayingItemPosition\":$n,\"StartPositionTicks\":${(at * TICKS).to_i64()}}")
+}
+
+fn State.queue_for_all(mut s: State, items: Vec<Item>, next: bool) {
+    for i in items { if in_list(s.party.known, i.id).is_none() { s.party.known.push(i.clone()) } }
+    let ids = std.text.join([std.json.encode(i.id) for i in items], ",")
+    s.ask_party("Queue", "{\"ItemIds\":[$ids],\"Mode\":\"${if next { "QueueNext" } else { "Queue" }}\"}")
+}
+
+/// A request about one entry of its list.
+fn State.ask_entry(mut s: State, what: str, entry: str) { s.ask_party(what, "{\"PlaylistItemId\":${std.json.encode(entry)}}") }
+
+/// Tells the server that this app waits for its stream, or that it could go on.
+fn State.tell_party(mut s: State, what: str, moving: bool) {
+    s.ask_party(what, "{\"When\":\"${moment_text(s.party.server_time(s.now))}\",\"PositionTicks\":${(s.player.position * TICKS).to_i64()},\"IsPlaying\":$moving,\"PlaylistItemId\":${std.json.encode(s.party.entry())}}")
+}
+
+// ---------------------------------------------------------------- what the server says
+
+/// News about the group. True when it was some.
+fn State.on_party_news(mut s: State, body: [u8]) {
+    let .Some(news) = decoded<SaidType>(body) else { return }
+    match news.data.kind {
+        "GroupJoined" => if decoded<SaidCircle>(body) is .Some(x) { s.on_joined(x.data.data) }
+        "GroupLeft" => s.on_party_over("")
+        "NotInGroup" => s.on_party_over("The group is over.")
+        "GroupDoesNotExist" => { s.on_party_over("The group is over."); s.toast("This group no longer exists.") }
+        "LibraryAccessDenied" => s.toast("You can't join: your account may not see what the group plays.")
+        "UserJoined" => if decoded<SaidWord>(body) is .Some(x) {
+            if !among_names(s.party.members, x.data.data) { s.party.members.push(x.data.data.clone()) }
+            s.say("${x.data.data} joined.")
+        }
+        "UserLeft" => if decoded<SaidWord>(body) is .Some(x) {
+            s.party.members = [m.clone() for m in s.party.members if m != x.data.data]
+            s.say("${x.data.data} left.")
+        }
+        "StateUpdate" => if decoded<SaidPartyState>(body) is .Some(x) { s.party.state = x.data.data.state.clone() }
+        "PlayQueue" => if decoded<SaidQueue>(body) is .Some(x) { s.on_party_queue(x.data.data) }
+        _ => {}
+    }
+}
+
+fn among_names(all: Vec<str>, name: str) -> bool {
+    for x in all { if x == name { return true } }
+    false
+}
+
+fn State.on_party_queue(mut s: State, q: PartyQueue) {
+    let when = moment(q.last_update)
+    if !s.party.is_on() || when < s.party.updated { return }
+    let before = s.party.entry()
+    s.party.updated = when
+    s.party.brings = false
+    s.party.entries = q.playlist.clone()
+    s.party.at = std.num.max<i64>(q.playing_item_index, 0).to_u64()
+    s.party.shuffled = q.shuffle_mode == "Shuffle"
+    s.queue.repeat = repeat_of(q.repeat_mode)
+    let anew = among(["NewPlaylist", "SetCurrentItem", "NextItem", "PreviousItem"], q.reason)
+    if anew || s.party.entry() != before {
+        s.party.opens = true
+        s.party.starts = q.start_position_ticks.to_f64() / TICKS
+        s.party.moves = q.is_playing
+        s.party.said = s.now
+        s.party.step = .None
+        s.party.due = .None
+    }
+    s.open_party_title()
+}
+
+/// Takes over the group's list once all of its titles are known, and opens the one whose turn it is.
+fn State.open_party_title(mut s: State) {
+    let missing: Vec<str> = []
+    for e in s.party.entries { if missing.len() < SENT_MOST && in_list(s.party.known, e.item_id).is_none() && !among_names(s.party.unknown, e.item_id) && !among_names(missing, e.item_id) { missing.push(e.item_id.clone()) } }
+    if !missing.is_empty() { let uid = s.uid(); s.send(.PartyTitles(missing.clone()), Request.titles(uid, missing)); return }
+    if !s.party.follows { return }
+    let list = [Item { playlist_item_id: .Some(e.playlist_item_id.clone()), ..in_list(s.party.known, e.item_id) ?? Item { id: e.item_id.clone(), name: "Unknown title", kind: "Video" } } for e in s.party.entries]
+    if list.is_empty() || s.party.at >= list.len() { return }
+    let first = list[s.party.at].clone()
+    s.queue = Queue { items: move list, at: s.party.at, repeat: s.queue.repeat }
+    if !s.party.opens { s.neighbours(); return }
+    s.party.opens = false
+    s.party.awaits = true
+    s.party.held_up = false
+    s.party.behind = 0.0
+    s.party.nudged = false
+    let gone = if s.party.moves { (s.now - s.party.said).to_f64() / SECOND.to_f64() } else { 0.0 }
+    let at = if s.party.step == .None { s.party.starts + gone } else { s.party.expected(s.now) }
+    let how = if s.party.wished == first.id { s.party.how.clone() } else { Choices {} }
+    s.begin(move first, move how, .Some(at))
+    s.neighbours()
+}
+
+fn State.on_party_titles(mut s: State, ids: Vec<str>, body: [u8]) {
+    let all = titles_in(body) ?? []
+    for id in ids { if in_list(all, id) is .Some(i) { s.party.known.push(i.clone()) } else { s.party.unknown.push(id.clone()) } }
+    s.open_party_title()
+}
+
+/// Something everyone in the group is to do at the same time.
+fn State.on_party_order(mut s: State, o: PartyOrder) {
+    if !s.party.is_on() || moment(o.emitted_at) < s.party.since { return }
+    if o.command == "Stop" {
+        s.party.step = .None
+        s.party.due = .None
+        // A group starts out with nothing to play, and says so.
+        if !s.party.follows || s.party.brings || !s.player.is_open() { return }
+        s.end_playback()
+        if !s.has_deck() { s.close_playing() }
+        return
+    }
+    if o.playlist_item_id != s.party.entry() { return }
+    s.party.step = match o.command { "Unpause" => .Play, "Pause" => .Pause, _ => .Seek }
+    s.party.when = moment(o.when)
+    s.party.place = (o.position_ticks ?? 0).to_f64() / TICKS
+    s.party.held_up = false
+    s.plan_step()
+}
+
+/// Works out when to do what the group was told, once the server's clock is known.
+fn State.plan_step(mut s: State) {
+    if s.party.step == .None || s.party.ahead.is_none() { return }
+    let from_now = s.party.when - s.party.server_time(s.now)
+    // Another clock can be wrong by a lot; nobody is told to wait for minutes.
+    s.party.due = .Some(if from_now > 0.0 && from_now < 30.0 { s.now + (from_now * SECOND.to_f64()).to_u64() } else { s.now })
+    // It is to start from the right picture, and there is time to get there.
+    if s.party.step == .Play && from_now > 0.0 && s.player.started && s.player.paused && (s.player.position - s.party.place).abs() > 0.05 { s.seek_here(s.party.place) }
+}
+
+/// Does what the group was told, now that it is time.
+fn State.take_step(mut s: State) {
+    s.stop_nudging()
+    s.party.behind = 0.0
+    s.party.patient_until = s.now + SECOND
+    let off = (s.player.position - s.party.expected(s.now)).abs()
+    match s.party.step {
+        .Play => {
+            if off > 0.4 { s.seek_here(s.party.expected(s.now)) }
+            s.set("pause", "no")
+        }
+        .Pause => {
+            s.set("pause", "yes")
+            if off > 0.05 { s.seek_here(s.party.place) }
+        }
+        .Seek => {
+            s.set("pause", "yes")
+            s.party.awaits = true
+            s.seek_here(s.party.place)
+        }
+        .None => {}
+    }
+}
+
+/// The picture is there, after opening or after a jump: the others may go on.
+fn State.party_ready(mut s: State) {
+    if !s.in_party() || !s.party.awaits { return }
+    s.party.awaits = false
+    s.tell_party("Ready", false)
+}
+
+/// The title has ended here. The first to say so takes everyone on.
+fn State.end_for_all(mut s: State) {
+    if s.queue.repeat != .Off || s.party.at + 1 < s.party.entries.len() { let e = s.party.entry(); s.ask_entry("NextItem", e) } else { s.ask_party("Stop", "") }
+}
+
+// ---------------------------------------------------------------- keeping in step
+
+fn State.tick_party(mut s: State) {
+    if !s.party.is_on() { return }
+    if s.party.probe_at is .Some(at) && at <= s.now {
+        s.party.probe_at = .None
+        s.send(.Clock(s.now), Request { path: "/GetUtcTime" })
+    }
+    if !s.party.follows || !s.player.started || s.player.over { return }
+    if s.party.due is .Some(at) && at <= s.now {
+        s.party.due = .None
+        s.take_step()
+    }
+    if s.party.step != .Play || s.party.due.is_some() || s.party.awaits { return }
+    // The server has the others wait while this one can't go on, and tells them when it can.
+    let busy = s.player.is_busy()
+    if busy && !s.party.held_up && s.player.busy_since is .Some(t) && s.now >= t + HOLD_UP {
+        s.party.held_up = true
+        s.stop_nudging()
+        s.tell_party("Buffering", !s.player.paused)
+    }
+    if !busy && s.party.held_up {
+        s.party.held_up = false
+        s.tell_party("Ready", !s.player.paused)
+        // From here on the others follow this one.
+        s.party.place = s.player.position
+        s.party.when = s.party.server_time(s.now)
+        s.party.behind = 0.0
+        s.party.patient_until = s.now + SETTLE_IN
+    }
+    if !busy { s.keep_in_step() }
+}
+
+/// Makes up for a small distance with a little more or less speed, and for a large one with a jump.
+fn State.keep_in_step(mut s: State) {
+    if s.player.paused || s.party.ahead.is_none() || s.now < s.party.patient_until || s.now < s.player.held { return }
+    let gap = s.party.expected(s.now) - s.player.position
+    if gap.abs() > LOST {
+        s.stop_nudging()
+        s.party.patient_until = s.now + SETTLE_IN
+        s.seek_here(s.party.expected(s.now))
+        return
+    }
+    // The clock of a film moves from picture to picture, so one look is off by up to one of them.
+    s.party.behind = s.party.behind * 0.75 + gap * 0.25
+    let far = s.party.behind.abs()
+    if s.party.nudged { if far < IN_STEP { s.stop_nudging() }; return }
+    if far < OUT_OF_STEP { return }
+    s.party.nudged = true
+    // In music a change of speed is easier to hear.
+    let most = if s.player.item.is_music() { 0.03 } else { 0.1 }
+    s.set("speed", decimal(1.0 + std.num.clamp<f64>(s.party.behind / 2.0, -most, most)))
+}
+
+fn State.stop_nudging(mut s: State) {
+    if !s.party.nudged { return }
+    s.party.nudged = false
+    s.set("speed", "1")
+}
+
+/// The server said what time it is.
+fn State.on_clock_said(mut s: State, sent: u64, body: [u8]) {
+    s.party.probed += 1
+    s.party.probe_at = .Some(s.now + (if s.party.probed < PROBES_SOON { SECOND } else { PROBE_EVERY }))
+    let .Some(c) = decoded<ServerClock>(body) else { return }
+    let (left, back) = (sent.to_f64() / SECOND.to_f64(), s.now.to_f64() / SECOND.to_f64())
+    let (came, went) = (moment(c.request_reception_time), moment(c.response_transmission_time))
+    s.party.probes.push(Probe { ahead: ((came - left) + (went - back)) / 2.0, delay: (back - left) - (went - came) })
+    if s.party.probes.len() > PROBES { s.party.probes = s.party.probes.slice(1, s.party.probes.len()) }
+    let best = s.party.probes[0]
+    for p in s.party.probes { if p.delay < best.delay { best = p } }
+    let first = s.party.ahead.is_none()
+    s.party.ahead = .Some(best.ahead)
+    s.ask_party("Ping", "{\"Ping\":${(std.num.max<f64>(best.delay, 0.0) * 500.0 + 0.5).to_i64()}}")
+    if first { s.plan_step() }
+}
+
+fn State.party_tick_at(s: State) -> Option<u64> {
+    if !s.party.is_on() { return .None }
+    let at = s.party.probe_at
+    if s.party.due is .Some(d) && s.player.started { at = .Some(std.num.min<u64>(at ?? d, d)) }
+    if s.in_party() && s.party.step == .Play && !s.party.held_up && s.player.busy_since is .Some(t) { at = .Some(std.num.min<u64>(at ?? t + HOLD_UP, t + HOLD_UP)) }
+    at
+}
+
+// ---------------------------------------------------------------- its menu
+
+fn State.may_party(s: State) -> bool { s.me.policy.sync_play_access != "None" }
+
+fn State.party_choices(s: State) -> Vec<Choice> {
+    let p = s.party
+    if p.is_on() {
+        let out: Vec<Choice> = [heading(p.name), heading(std.text.join(p.members, ", ")), rule()]
+        if p.follows && s.player.is_open() { out.push(choice("Stop watching along", "the others go on", false, .Party(.Halt))) }
+        if !p.follows && !p.entries.is_empty() { out.push(choice("Watch along again", "", false, .Party(.Follow))) }
+        out.push(choice("Leave the group", "", false, .Party(.Leave)))
+        return out
+    }
+    let out: Vec<Choice> = [heading("Everyone sees the same at the same time")]
+    for c in p.circles { out.push(choice(c.group_name, std.text.join(c.participants, ", "), false, .Party(.Join(c.group_id.clone())))) }
+    if s.me.policy.sync_play_access == "CreateAndJoinGroups" { out.push(choice("Start a new group", if s.player.is_open() { "with what plays now" } else { "" }, false, .Party(.New))) } else if p.circles.is_empty() { out.push(heading("Nobody has started a group.")) }
+    out
+}

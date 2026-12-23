@@ -1,0 +1,32 @@
+/// The song of a show or a film, softly behind its pages.
+namespace bloodfin
+
+/// Part of the usual volume.
+const THEME_VOLUME: f64 = 0.45
+
+/// A song, and the title it belongs to: the pages of a show and all its episodes share one. Without a song `id` is "".
+@derive(Eq, Show)
+pub struct Theme { owner: str = "", id: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct ThemeSongs { items: Vec<Item> = [], owner_id: str = "" }
+
+fn State.ask_theme(mut s: State, ix: u64) {
+    if !s.prefs.theme_songs || s.pages[ix].theme.is_some() { return }
+    let i = s.pages[ix].item.clone()
+    if !among(["Movie", "Series", "Season", "Episode", "MusicArtist", "BoxSet"], i.kind) { return }
+    s.send(.Theme(s.pages[ix].key), Request.get("/Items/${i.id}/ThemeSongs", [("userId", s.uid()), ("inheritFromParent", "true"), ("sortBy", "Random")]))
+}
+
+fn State.on_theme(mut s: State, page: u64, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    let .Some(r) = decoded<ThemeSongs>(body) else { return }
+    s.pages[ix].theme = .Some(if r.items.is_empty() { Theme {} } else { Theme { owner: r.owner_id.clone(), id: r.items[0].id.clone() } })
+}
+
+/// Settles which one plays now. Until a page knows its own, the one before goes on.
+fn State.tick_theme(mut s: State) {
+    let quiet = !s.prefs.theme_songs || s.prefs.muted || s.deck().is_open() || s.pages.is_empty() || s.quit_by.is_some() || !(s.page().kind == .Detail || s.page().kind == .Panel)
+    let next = if quiet { Theme {} } else if s.page().theme is .Some(t) { t.clone() } else if s.page().loading { return } else { Theme {} }
+    if next.owner != s.theme.owner { s.theme = move next }
+}

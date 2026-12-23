@@ -1,0 +1,339 @@
+/// What plays after the current title: the rest of a list the user started, or the next episode.
+namespace bloodfin
+
+/// How many titles a list starts with at most.
+pub const LIST_MOST: u64 = 300
+/// So many seconds before its end the next title is opened, so that it follows without a gap.
+const EARLY: f64 = 45.0
+
+/// The titles of a list and which one plays. Empty when something plays by itself.
+pub struct Queue {
+    items: Vec<Item> = []
+    at: u64 = 0
+    /// The list's own order while it is shuffled.
+    plain: Vec<Item> = []
+    repeat: Repeat = .Off
+    /// The server knows it as it is.
+    told: bool = false
+    /// So many trailers come first.
+    trailers: u64 = 0
+    /// The version and the tracks chosen for a title that has still to come.
+    wished: str = ""
+    how: Choices = Choices {}
+}
+
+/// The next title, opened early.
+pub struct Ahead {
+    /// 0 when it couldn't be, and has to be asked for afresh when it is its turn.
+    key: u64
+    item: Item
+    how: Choices
+    way: Way = Way {}
+    start: f64 = 0.0
+    /// Its tracks are to be like those of the title before.
+    follows: bool = false
+    has_way: bool = false
+    has_start: bool = false
+    /// mpv will go on to it by itself.
+    queued: bool = false
+}
+
+pub fn Queue.is_list(q: Queue) -> bool { q.items.len() > 1 }
+
+/// Whether this is a trailer, and what the user asked for is still to come.
+pub fn Queue.is_before(q: Queue) -> bool { q.at < q.trailers }
+
+fn Queue.how_for(q: Queue, id: str) -> Choices { if q.wished == id { q.how.clone() } else { Choices {} } }
+
+/// Whether to ask first if anyone is still watching: so many episodes went by without a sign of it.
+fn State.asks_first(s: State) -> bool { s.prefs.still_there > 0 && s.unattended + 1 >= s.prefs.still_there && s.player.next is .Some(n) && n.is("Episode") }
+
+/// Whether another title follows by itself.
+fn State.goes_on(s: State) -> bool { s.player.next.is_some() && !s.player.declined && (s.prefs.autoplay || s.queue.is_list()) }
+
+// ---------------------------------------------------------------- lists
+
+/// Plays a list from its title `at` on: `from` so many seconds into that, or from where it was left.
+pub fn State.play_list(mut s: State, move items: Vec<Item>, at: u64, shuffled: bool, from: Option<f64>, how: Choices = Choices {}) {
+    let list = [i.clone() for i in items if i.is_playable() && !i.is("TvChannel")]
+    if list.is_empty() {
+        s.say("There is nothing to play here.")
+        return
+    }
+    let start = 0u64
+    if at < items.len() { for n in 0..list.len() { if list[n].id == items[at].id { start = n } } }
+    // Mixed, any of them may come first.
+    let order = if shuffled { mixed_up(list, s.now % list.len(), s.now) } else { list.clone() }
+    if shuffled { start = 0 }
+    if s.remote.is_on() {
+        s.play_there(order, start, from ?? s.last_known(order[start]), "PlayNow", how)
+        return
+    }
+    if s.in_party() { s.play_for_all(order, start, from ?? s.last_known(order[start]), how); return }
+    let first = order[start].clone()
+    if start == 0 && s.wants_trailers(first, from ?? s.last_known(first)) {
+        s.ask_trailers(order, if shuffled { list } else { [] }, how)
+        return
+    }
+    s.queue = Queue { items: move order, at: start, plain: if shuffled { move list } else { [] }, repeat: s.queue.repeat }
+    s.begin(move first, how.clone(), from)
+}
+
+/// Whether something may be shown before a title that starts `from` so many seconds into it.
+fn State.wants_trailers(s: State, i: Item, from: f64) -> bool { s.prefs.trailers && from < 1.0 && !i.is_music() && !i.is_channel() && !i.is("Trailer") }
+
+fn State.ask_trailers(mut s: State, items: Vec<Item>, plain: Vec<Item>, how: Choices) {
+    let (id, uid) = (items[0].id.clone(), s.uid())
+    s.send(.Intros { items: items.clone(), plain: plain.clone(), how: how.clone() }, Request.get("/Items/$id/Intros", [("userId", move uid)]))
+}
+
+/// Plays titles from their start, after what the server has to show before the first of them.
+fn State.play_after(mut s: State, before: Vec<Item>, items: Vec<Item>, plain: Vec<Item>, how: Choices) {
+    let all = [i.clone() for i in before]
+    let trailers = all.len()
+    for i in items { all.push(i.clone()) }
+    let first = all[0].clone()
+    let chosen = if trailers == 0 { how.clone() } else { Choices {} }
+    s.queue = Queue { items: if all.len() > 1 { move all } else { [] }, plain: plain.clone(), repeat: s.queue.repeat, trailers, wished: items[0].id.clone(), how: how.clone() }
+    s.begin(move first, move chosen, .Some(0.0))
+}
+
+/// Fetches everything in a list or a library and plays it.
+fn State.play_all(mut s: State, i: Item, shuffled: bool) {
+    let request = Request.everything_in(s.uid(), i, shuffled)
+    s.send(.Gathered(if shuffled { .Shuffled } else { .All }), move request)
+}
+
+/// Adds titles behind the current one, or at the end of the list.
+pub fn State.enqueue(mut s: State, items: Vec<Item>, next: bool) {
+    let more = [i.clone() for i in items if i.is_playable()]
+    if more.is_empty() { return }
+    if s.remote.is_on() { s.play_there(more, 0, 0.0, if next { "PlayNext" } else { "PlayLast" }, Choices {}); return }
+    if !s.player.is_open() {
+        s.play_list(move more, 0, false, .None)
+        return
+    }
+    if s.in_party() { s.queue_for_all(more, next); return }
+    if s.queue.items.is_empty() { s.queue.items = [s.player.item.clone()] }
+    let count = more.len()
+    let to = if next { s.queue.at + 1 } else { s.queue.items.len() }
+    let list = s.queue.items.slice(0, to)
+    for i in more { list.push(i.clone()) }
+    for i in s.queue.items.slice(to, s.queue.items.len()) { list.push(i.clone()) }
+    s.queue.items = move list
+    if !s.queue.plain.is_empty() { for i in more { s.queue.plain.push(i.clone()) } }
+    s.neighbours()
+    s.say(if count == 1 { "Added “${more[0].name}”" } else { "Added $count titles" })
+}
+
+/// Takes title `n` out of the list.
+pub fn State.dequeue(mut s: State, n: u64) {
+    if n >= s.queue.items.len() || n == s.queue.at { return }
+    if s.in_party() { s.ask_party("RemoveFromPlaylist", "{\"PlaylistItemIds\":[${std.json.encode(s.queue.items[n].playlist_item_id ?? "")}]}"); return }
+    let _ = try s.queue.items.remove(n)
+    if n < s.queue.at { s.queue.at -= 1 }
+    s.neighbours()
+}
+
+/// Swaps title `n` of the list with the one before or after it.
+fn State.move_in_queue(mut s: State, n: u64, up: bool) {
+    let to = if up { n - std.num.min<u64>(n, 1) } else { n + 1 }
+    if n >= s.queue.items.len() || to >= s.queue.items.len() || to == n { return }
+    if s.in_party() { s.ask_party("MovePlaylistItem", "{\"PlaylistItemId\":${std.json.encode(s.queue.items[n].playlist_item_id ?? "")},\"NewIndex\":$to}"); return }
+    s.queue.items.swap(n, to)
+    if s.queue.at == n { s.queue.at = to } else if s.queue.at == to { s.queue.at = n }
+    s.neighbours()
+}
+
+/// Leaves only the current title in the list.
+fn State.clear_queue(mut s: State) {
+    if s.in_party() { s.ask_party("RemoveFromPlaylist", "{\"ClearPlaylist\":true,\"ClearPlayingItem\":false}"); return }
+    s.queue = Queue { items: [s.player.item.clone()], repeat: s.queue.repeat }
+    s.neighbours()
+}
+
+/// Mixes what comes after the current title, or puts the list back in its own order.
+fn State.shuffle(mut s: State, on: bool) {
+    if s.in_party() { s.ask_party("SetShuffleMode", "{\"Mode\":\"${if on { "Shuffle" } else { "Sorted" }}\"}"); return }
+    if !s.queue.is_list() || on == !s.queue.plain.is_empty() { return }
+    let here = s.queue.items[s.queue.at].clone()
+    if on {
+        s.queue.plain = s.queue.items.clone()
+        s.queue.items = mixed_up(s.queue.plain, s.queue.at, s.now)
+        s.queue.at = 0
+    } else {
+        s.queue.items = std.mem.take(mut s.queue.plain)
+        s.queue.at = 0
+        for n in 0..s.queue.items.len() { if s.queue.items[n].id == here.id { s.queue.at = n } }
+    }
+    s.neighbours()
+}
+
+/// The titles with the one at `at` first and the others in any order.
+fn mixed_up(items: Vec<Item>, at: u64, start: u64) -> Vec<Item> {
+    let rest = [items[n].clone() for n in 0..items.len() if n != at]
+    let seed = start | 1
+    let n = rest.len()
+    while n > 1 {
+        seed = mixed(seed)
+        rest.swap(n - 1, seed % n)
+        n -= 1
+    }
+    let out = [items[at].clone()]
+    for i in rest { out.push(i.clone()) }
+    out
+}
+
+/// The next number that looks random (xorshift64).
+@overflow(wrap)
+fn mixed(x: u64) -> u64 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+
+fn State.set_repeat(mut s: State, how: Repeat) {
+    if s.in_party() { s.ask_party("SetRepeatMode", "{\"Mode\":\"${how.mode()}\"}"); return }
+    s.queue.repeat = how
+    s.neighbours()
+}
+
+/// Works out the titles beside the current one, and forgets an early one that no longer follows.
+fn State.neighbours(mut s: State) {
+    s.queue.told = false
+    s.report_soon()
+    let q = s.queue
+    if q.is_list() {
+        let (n, at, around) = (q.items.len(), q.at, q.repeat == .All)
+        let next: Option<Item> = if at + 1 < n { .Some(q.items[at + 1].clone()) } else if around { .Some(q.items[0].clone()) } else { .None }
+        let previous: Option<Item> = if at > 0 { .Some(q.items[at - 1].clone()) } else if around { .Some(q.items[n - 1].clone()) } else { .None }
+        s.player.next = move next
+        s.player.previous = move previous
+    } else if !q.items.is_empty() {
+        s.player.next = .None
+        s.player.previous = .None
+    }
+    let keep = s.player.ahead is .Some(a) && s.player.next is .Some(n) && a.item.id == n.id && s.queue.repeat != .One
+    if !keep { s.drop_ahead() }
+}
+
+/// Moves on to the next or the previous title. An episode starts where it was left.
+fn State.go_to(mut s: State, forward: bool) {
+    if s.in_party() { let e = s.party.entry(); s.ask_entry(if forward { "NextItem" } else { "PreviousItem" }, e); return }
+    let .Some(item) = (if forward { s.player.next.clone() } else { s.player.previous.clone() }) else { return }
+    let n = s.queue.items.len()
+    if s.queue.is_list() { s.queue.at = if forward { (s.queue.at + 1) % n } else { (s.queue.at + n - 1) % n } }
+    let how = s.queue.how_for(item.id)
+    let from: Option<f64> = if s.queue.trailers > 0 { .Some(0.0) } else { .None }
+    // The trailers are over, and don't come back.
+    if s.queue.trailers > 0 && !s.queue.is_before() {
+        s.queue.items = s.queue.items.slice(s.queue.trailers, n)
+        s.queue.at -= s.queue.trailers
+        s.queue.trailers = 0
+        // A single episode is followed by the next of its show, not by the end of a list.
+        if s.queue.items.len() < 2 { s.queue = Queue { repeat: s.queue.repeat } }
+    }
+    s.begin(move item, move how, from)
+}
+
+fn State.jump(mut s: State, n: u64) {
+    if n >= s.queue.items.len() || n == s.queue.at { return }
+    if s.in_party() { let e = (s.queue.items[n].playlist_item_id ?? "").clone(); s.ask_entry("SetPlaylistItem", e); return }
+    s.queue.at = n
+    let item = s.queue.items[n].clone()
+    s.drop_ahead()
+    s.begin(move item, Choices {}, .None)
+}
+
+/// Takes the tracks most like those of `was`, another episode's: whoever switched to another language wants to stay
+/// with it. True when the server has to be asked again for them, as what it converts has only one track of a kind.
+fn Way.follow(mut w: Way, was: Way) -> bool {
+    let (audio, subtitle) = (w.audio, w.subtitle)
+    if was.audio is .Some(ix) && was.source.stream(ix) is .Some(t) && w.source.like(t) is .Some(n) { w.audio = .Some(n) }
+    if was.subtitle is .Some(ix) && ix >= 0 {
+        if was.source.stream(ix) is .Some(t) && w.source.like(t) is .Some(n) { w.subtitle = .Some(n) }
+    } else { w.subtitle = .Some(-1) }
+    w.transcoding && (w.audio != audio || w.subtitle != subtitle)
+}
+
+/// The choices that ask for exactly this.
+fn Way.choices(w: Way) -> Choices { Choices { version: w.source.id.clone(), audio: w.audio, subtitle: w.subtitle } }
+
+// ---------------------------------------------------------------- opening the next title early
+
+/// Asks how to play the next title once this one nears its end.
+fn State.prepare_next(mut s: State) {
+    let p = s.player
+    let total = p.total()
+    if !p.started || p.ahead.is_some() || p.scrub.is_some() || total <= 0.0 || !s.goes_on() || s.queue.repeat == .One || s.in_party() || s.asks_first() { return }
+    if total - p.position > EARLY * p.speed || p.duration <= 0.0 { return }
+    let .Some(item) = p.next else { return }
+    let key = s.new_id()
+    let how = s.queue.how_for(item.id)
+    let request = Request.playback(s.uid(), item, how, s.prefs.bitrate, 0.0)
+    let places = item.keeps_place()
+    let place = Request.user_data(s.uid(), item.id)
+    s.player.ahead = .Some(Ahead { key, item: item.clone(), how: move how, follows: s.is_followed_by(item), has_start: !places })
+    s.send(.Playback(key), move request)
+    if places { s.send(.Place(key), move place) }
+}
+
+/// Whether `next` should play with tracks like those the user chose for this one.
+fn State.is_followed_by(s: State, next: Item) -> bool { s.player.chose && next.series_id.is_some() && next.series_id == s.player.item.series_id }
+
+fn State.ahead_way(mut s: State, body: [u8]) {
+    let base = s.base()
+    if s.player.ahead is .Some(a) {
+        let next = a.clone()
+        match read_way(body, base, next.item, next.how) {
+            .Ok(found) => {
+                let way = found.clone()
+                if next.follows && way.follow(if s.player.ready { s.player.way } else { s.player.was }) {
+                    next.follows = false
+                    next.how = way.choices()
+                    s.send(.Playback(next.key), Request.playback(s.uid(), next.item, next.how, s.prefs.bitrate, 0.0))
+                } else {
+                    next.way = move way
+                    next.has_way = true
+                }
+            }
+            // Asked again when it is its turn, and then the reason shows.
+            .Err(_) => next.key = 0
+        }
+        s.player.ahead = .Some(move next)
+    }
+    s.queue_ahead()
+}
+
+fn State.ahead_place(mut s: State, data: Option<UserData>) {
+    if s.player.ahead is .Some(a) {
+        let next = a.clone()
+        next.start = if data is .Some(d) { s.place_from(next.item.id, d) } else { s.last_known(next.item) }
+        next.has_start = true
+        s.player.ahead = .Some(move next)
+    }
+    s.queue_ahead()
+}
+
+/// Hands the next title to mpv once everything about it is known.
+fn State.queue_ahead(mut s: State) {
+    let .Some(a) = s.player.ahead else { return }
+    if !a.has_way || !a.has_start || a.queued || s.player.over { return }
+    let next = Ahead { queued: true, ..a.clone() }
+    let load = Load { follow: true, ..s.load(next.item, next.way, next.start) }
+    s.player.ahead = .Some(move next)
+    s.outbox.push(.Load(move load))
+}
+
+/// What is known already about `id`, when that is the title being opened early.
+fn State.take_ahead(mut s: State, id: str) -> Option<Ahead> {
+    let taken = std.mem.replace(mut s.player.ahead, .None)
+    if taken is .Some(a) && a.key != 0 && a.item.id == id { return .Some(a.clone()) }
+    .None
+}
+
+/// Something else follows, or nothing.
+fn State.drop_ahead(mut s: State) {
+    if s.player.ahead is .Some(a) && a.queued { s.outbox.push(.Command(["playlist-clear"])) }
+    s.player.ahead = .None
+}

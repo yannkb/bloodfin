@@ -1,0 +1,150 @@
+/// Files fetched from the server into the user's Downloads folder, one after another.
+namespace bloodfin
+
+@derive(Copy, Eq, Show)
+pub enum Loading { Waiting, Running, Done, Failed }
+
+pub struct Download {
+    /// Its request; also what the list knows it by.
+    id: u64
+    item: Item
+    /// The file's name, and where it lies once it is there.
+    name: str
+    path: str = ""
+    /// Whoever asked for it may have left for another account by the time it is its turn.
+    url: str = ""
+    token: str = ""
+    how: Loading = .Waiting
+    /// In bytes; `all` is 0 while unknown.
+    done: f64 = 0.0
+    all: f64 = 0.0
+    why: str = ""
+    /// It is to be opened when it is there.
+    open: bool = false
+}
+
+/// Fetches the file of a title.
+fn State.download(mut s: State, id: str) {
+    let .Some(i) = s.find(id) else { return }
+    s.close_menus()
+    s.fetch_file(i, false)
+    s.say("Downloading “${i.name}”")
+}
+
+fn State.fetch_file(mut s: State, i: Item, open: bool) {
+    for d in mut s.downloads {
+        if d.item.id != i.id || d.how == .Failed { continue }
+        // It is there or on its way already.
+        if open && d.how == .Done { s.outbox.push(.OpenFile { path: d.path.clone(), in_finder: false }) }
+        if open { d.open = true }
+        return
+    }
+    if open { s.say("Opening “${i.name}”") }
+    let id = s.new_id()
+    s.downloads.push(Download { id, item: i.clone(), name: file_name(i), url: "${s.base()}/Items/${i.id}/Download", token: s.token(), open })
+    s.next_download()
+}
+
+/// What to call the file: as on the server where that is known.
+pub fn file_name(i: Item) -> str {
+    let on_server = if i.path is .Some(p) { last_piece(p.replace("\\", "/"), "/") } else if !i.media_sources.is_empty() { "" } else { "" }
+    if !on_server.is_empty() { return safe_name(on_server) }
+    let end = i.container ?? (if i.media_sources.is_empty() { "" } else { (i.media_sources[0].container ?? "").clone() })
+    let name = if i.is("Episode") { together([(i.series_name ?? "").clone(), i.episode_code(), i.name.clone()]).replace(" · ", " - ") } else if i.is("Audio") { together([i.artists(), i.name.clone()]).replace(" · ", " - ") } else { i.name.clone() }
+    // The server may name several kinds of one container.
+    let kind: str = end.split(",")[0]
+    safe_name(if kind.is_empty() { name } else { "$name.$kind" })
+}
+
+/// A name no folder can be left by.
+fn safe_name(s: str) -> str {
+    let t = s.replace("/", "-").replace(":", "-").replace("\u{0}", "")
+    if t.starts_with(".") { "_$t" } else if t.is_empty() { "Download" } else { t }
+}
+
+/// Starts the next one when none is under way.
+fn State.next_download(mut s: State) {
+    for d in s.downloads { if d.how == .Running { return } }
+    for n in 0..s.downloads.len() {
+        if s.downloads[n].how != .Waiting { continue }
+        s.downloads[n].how = .Running
+        let d = s.downloads[n].clone()
+        let id = d.id
+        s.tags.insert(id, .Fetched)
+        s.outbox.push(.Fetch { id, url: d.url.clone(), token: d.token.clone(), name: d.name.clone() })
+        return
+    }
+}
+
+/// A download ended with a file of `size` bytes, or else there is a reason.
+fn State.on_fetched(mut s: State, id: u64, why: str, size: f64) {
+    for n in 0..s.downloads.len() {
+        if s.downloads[n].id != id { continue }
+        s.downloads[n].how = if why.is_empty() { .Done } else { .Failed }
+        s.downloads[n].why = why.clone()
+        if why.is_empty() { s.downloads[n].all = size; s.downloads[n].done = size }
+        let d = s.downloads[n].clone()
+        if why.is_empty() {
+            if d.open { s.outbox.push(.OpenFile { path: d.path.clone(), in_finder: false }) } else { s.fetched += 1 }
+            // One word at the end does for many.
+            if s.fetched > 0 && s.fetched_part().is_none() {
+                s.say(if s.fetched == 1 { "Downloaded “${d.item.name}”" } else { "Downloaded ${s.fetched} files" })
+                s.fetched = 0
+            }
+        } else { s.toast("“${d.item.name}” couldn't be downloaded. $why") }
+    }
+    s.next_download()
+}
+
+/// Takes one off the list, stopping it when it is under way. A file that is there stays.
+fn State.drop_download(mut s: State, id: u64) {
+    for d in s.downloads { if d.id == id && d.how == .Running { let _ = s.tags.remove(id); s.outbox.push(.Cancel(id)) } }
+    s.downloads = [d.clone() for d in s.downloads if d.id != id]
+    s.next_download()
+}
+
+/// Whether the user may fetch its file. Its own answer from the server has to say so, and lists leave it out.
+fn State.may_download(s: State, i: Item) -> bool { i.can_download == .Some(true) && s.me.policy.enable_content_downloading && !i.is_list() && !i.is_channel() && !i.is_program() }
+
+/// What the list says about one: how far it is, how large it was, or what went wrong.
+pub fn Download.detail(d: Download) -> str {
+    match d.how {
+        .Waiting => "Waiting"
+        .Running => if d.all > 0.0 { "${size_text(d.done.to_i64())} of ${size_text(d.all.to_i64())}" } else if d.done > 0.0 { size_text(d.done.to_i64()) } else { "Starting" }
+        .Done => if d.all > 0.0 { size_text(d.all.to_i64()) } else { "Done" }
+        .Failed => d.why.clone()
+    }
+}
+
+/// Whether one is under way.
+fn State.is_fetching(s: State) -> bool {
+    for d in s.downloads { if d.how == .Running { return true } }
+    false
+}
+
+/// Takes over how far one has come. True when that changes what shows.
+fn State.on_far(mut s: State, id: u64, done: f64, all: f64) -> bool {
+    for d in mut s.downloads {
+        if d.id != id { continue }
+        let (was, now) = (d.percent(), part_of(done, all))
+        d.done = done
+        d.all = all
+        return was != now
+    }
+    false
+}
+
+fn Download.percent(d: Download) -> u64 { part_of(d.done, d.all) }
+
+fn part_of(done: f64, all: f64) -> u64 { if all <= 0.0 { 0 } else { (done / all * 100.0).to_u64() } }
+
+/// How far all of them are, 0 to 1, or None when nothing is under way.
+pub fn State.fetched_part(s: State) -> Option<f32> {
+    let (n, sum): (u64, f64) = (0, 0.0)
+    for d in s.downloads {
+        if d.how == .Done || d.how == .Failed { continue }
+        n += 1
+        if d.all > 0.0 { sum += d.done / d.all }
+    }
+    if n == 0 { .None } else { .Some((sum / n.to_f64()).to_f32()) }
+}

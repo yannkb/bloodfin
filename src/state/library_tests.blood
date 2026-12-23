@@ -1,0 +1,190 @@
+/// What lists ask the server for, and files that are fetched from it.
+namespace bloodfin
+
+fn asks(f: Filter) -> str { Request.items("u", f, 0, 100).path }
+
+test "conditions of a list go to the server together" {
+    let f = Filter { parent: "lib", types: "Movie" }
+    assert asks(f).starts_with("/Items?userId=u&parentId=lib&includeItemTypes=Movie&recursive=true&") && asks(f).ends_with("&sortBy=SortName&sortOrder=Ascending&startIndex=0&limit=100")
+    f.toggle("genres", "Drama")
+    f.toggle("genres", "Sci-Fi, Fantasy")
+    f.toggle("years", "1999")
+    f.toggle("years", "2004")
+    // Words may hold a comma, numbers don't.
+    assert asks(f).contains("&genres=Drama%7CSci-Fi%2C%20Fantasy&years=1999%2C2004&")
+    f.toggle("genres", "Drama")
+    assert asks(f).contains("&genres=Sci-Fi%2C%20Fantasy&")
+}
+
+test "conditions that contradict each other don't go together" {
+    let f = Filter {}
+    f.toggle("filters", "IsUnplayed")
+    f.toggle("filters", "IsFavorite")
+    f.toggle("filters", "IsPlayed")
+    assert f.only == [("filters", "IsFavorite"), ("filters", "IsPlayed")]
+    f.toggle("isHd", "true")
+    f.toggle("isHd", "false")
+    assert f.has("isHd", "false") && !f.has("isHd", "true")
+    f.toggle("isHd", "false")
+    assert f.only.len() == 2
+}
+
+test "orders start with what one wants to see first" {
+    let f = Filter { types: "Movie" }
+    f.look = Look { sort: .Added }
+    assert asks(f).contains("sortBy=DateCreated%2CSortName&sortOrder=Descending")
+    f.look = Look { sort: .Added, backwards: true }
+    assert asks(f).contains("sortOrder=Ascending")
+    f.order = "-"
+    assert !asks(f).contains("sortBy")
+}
+
+test "a letter, and all other signs" {
+    assert asks(Filter { letter: "E" }).contains("nameStartsWith=E")
+    assert asks(Filter { letter: "#" }).contains("nameLessThan=A")
+}
+
+test "days there and back" {
+    assert unix("2026-12-23T04:38:45.6012345Z") == 1798000725
+    assert unix("1970-01-01T00:00:00Z") == 0 && unix("soon") == 0 && unix("2026-13-01T00:00:00Z") == 0
+    for at in [951782400i64, 1709208000, 1709251199, 1735689599, 1798000725, 4102444800] { assert unix(iso_time(at)) == at }
+    assert iso_time(1709208000) == "2024-02-29T12:00:00Z"
+}
+
+test "a server's message without its tags" {
+    assert without_tags("<p>Hello <b>you</b></p><p>1 &lt; 2</p>") == "Hello you\n1 &lt; 2"
+    assert without_tags("3 < 4") == "3 < 4"
+}
+
+test "a downloaded file has a name that stays in its folder" {
+    assert file_name(Item { name: "x", path: .Some("/media/Films/Low Orbit (2011).mkv") }) == "Low Orbit (2011).mkv"
+    assert file_name(Item { name: "x", path: .Some("D:\\Films\\Low Orbit.mkv") }) == "Low Orbit.mkv"
+    assert file_name(Item { name: "../a:b", container: .Some("mov,mp4") }) == "_..-a-b.mov"
+    assert file_name(Item { kind: "Episode", name: "Slack Water", series_name: .Some("Harbour Lights"), index_number: .Some(4), parent_index_number: .Some(2), container: .Some("mkv") }) == "Harbour Lights - S2:E4 - Slack Water.mkv".replace(":", "-")
+}
+
+/// The files that were asked for since the start, as `name token`.
+fn fetches(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in s.outbox { if j is .Fetch { name, token, .. } { out.push("$name $token") } }
+    out
+}
+
+fn film(id: str) -> Item { Item { id: id.clone(), name: "Film $id", kind: "Movie", container: .Some("mkv") } }
+
+test "files come one after another, and a failure doesn't hold up the next" {
+    let s = signed_in()
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("c"), false)
+    assert s.downloads.len() == 3 && fetches(s) == ["Film a.mkv tok"]
+    let (a, b) = (s.downloads[0].id, s.downloads[1].id)
+    assert s.on_far(a, 50.0, 200.0) && s.fetched_part() == .Some(0.25 / 3.0)
+    s.on_reply(a, 200, std.bytes.of_str("200"))
+    assert s.downloads[0].how == .Done && fetches(s).len() == 2
+    s.on_reply(b, 404, [])
+    assert s.downloads[1].how == .Failed && fetches(s) == ["Film a.mkv tok", "Film b.mkv tok", "Film c.mkv tok"]
+    // One that is called off makes room as well.
+    s.fetch_file(film("d"), false)
+    s.drop_download(s.downloads[2].id)
+    assert s.downloads.len() == 3 && fetches(s).len() == 4
+}
+
+test "downloads go on when another account takes over" {
+    let s = signed_in()
+    s.accounts = [Session { server: "http://srv", server_name: "Srv", user_id: "boss", user_name: "Boss", token: "tok2" }]
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let (a, b) = (s.downloads[0].id, s.downloads[1].id)
+    act(mut s, .SwitchTo(0))
+    assert s.uid() == "boss"
+    s.on_reply(a, 200, std.bytes.of_str("9"))
+    // The next one still has the right of whoever asked for it.
+    assert s.downloads[0].how == .Done && fetches(s) == ["Film a.mkv tok", "Film b.mkv tok"]
+    // A token that is no longer good for the file says nothing about the account in use.
+    s.on_reply(b, 401, [])
+    assert s.downloads[1].how == .Failed && s.uid() == "boss"
+}
+
+test "signing out of another account leaves this one alone" {
+    let s = signed_in()
+    s.accounts = [Session { server: "http://srv", server_name: "Srv", user_id: "boss", user_name: "Boss", token: "tok2" }, Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" }]
+    act(mut s, .SignOutOf(0))
+    assert s.accounts.len() == 1 && s.uid() == "u"
+    // The server had forgotten it already.
+    assert answer(mut s, "/Sessions/Logout", 401, "")
+    assert s.uid() == "u" && s.accounts.len() == 1
+}
+
+/// The labels of a title's menu, for a user with these rights.
+fn menu_of(i: Item, policy: Policy) -> Vec<str> {
+    let s = signed_in()
+    s.me.policy = policy.clone()
+    let all = s.title_choices(TitleMenu { item: i.clone(), x: 0.0, y: 0.0, full: true })
+    [c.label.clone() for c in all if !c.label.is_empty()]
+}
+
+test "a title's menu offers what the user may do" {
+    let i = Item { id: "m", name: "Film", kind: "Movie", can_delete: .Some(false), can_download: .Some(true), media_sources: [Source { id: "v1" }] }
+    let guest = menu_of(i, Policy {})
+    assert guest.contains("Play") && guest.contains("Add to a Playlist…") && guest.contains("About the File")
+    for x in ["Edit…", "Subtitles…", "Download", "Delete…", "Add to a Collection…", "Refresh Metadata…"] { assert !guest.contains(x) }
+    let helper = menu_of(i, Policy { enable_subtitle_management: true, enable_content_downloading: true })
+    assert helper.contains("Subtitles…") && helper.contains("Download") && !helper.contains("Edit…")
+    let boss = menu_of(Item { can_delete: .Some(true), ..i.clone() }, Policy { is_administrator: true, enable_content_downloading: true })
+    for x in ["Edit…", "Download", "Delete…", "Add to a Collection…", "Refresh Metadata…"] { assert boss.contains(x) }
+    assert !boss.contains("Subtitles…") && !boss.contains("Split the Versions…")
+}
+
+test "a forgotten password is replaced by the PIN from the server's file" {
+    let s = State {}
+    s.form = Form { stage: .Account, url: "http://srv", server: "srv", user: "ann" }
+    act(mut s, .ForgotPassword)
+    let .Some(q) = s.question else { assert false; return }
+    assert q.blanks[0].value == "ann"
+    s.on_blank(0, " Ann \"B\" ")
+    act(mut s, .Answer)
+    assert sent(s, "/Users/ForgotPassword") == "POST http://srv/Users/ForgotPassword {\"EnteredUsername\":\"Ann \\\"B\\\"\"}"
+    assert answer(mut s, "/Users/ForgotPassword", 200, "{\"Action\":\"PinCode\",\"PinFile\":\"/data/passwordreset1.json\"}")
+    let .Some(p) = s.question else { assert false; return }
+    assert p.text.contains("/data/passwordreset1.json")
+    s.on_blank(0, "AB-CD")
+    act(mut s, .Answer)
+    assert answer(mut s, "/Users/ForgotPassword/Pin", 404, "Error processing request.")
+    // It asks once more, and still says where to look.
+    let .Some(again) = s.question else { assert false; return }
+    assert again.title.contains("too old") && again.text.contains("/data/passwordreset1.json") && s.form.password.is_empty()
+    s.on_blank(0, "AB-CE")
+    act(mut s, .Answer)
+    assert answer(mut s, "/Users/ForgotPassword/Pin", 200, "{\"Success\":true,\"UsersReset\":[\"Ann\"]}")
+    assert s.question.is_none() && s.form.user == "Ann" && s.form.password == "AB-CE"
+}
+
+test "an episode can show its show's picture instead of its own" {
+    let i = Item { id: "e", kind: "Episode", image_tags: Map.new(), parent_backdrop_item_id: .Some("show"), parent_backdrop_image_tags: ["b"] }
+    i.image_tags.insert("Primary", "p")
+    let .Some(own) = i.still() else { assert false; return }
+    let .Some(show) = i.of_show() else { assert false; return }
+    assert own.path.starts_with("/Items/e/Images/Primary") && show.path.starts_with("/Items/show/Images/Backdrop/0")
+    i.parent_backdrop_item_id = .None
+    let .Some(left) = i.of_show() else { assert false; return }
+    assert left.path == own.path
+}
+
+test "a file's address works in another player" {
+    let s = signed_in()
+    act(mut s, .CopyAddress("m"))
+    let copied = ""
+    for j in s.outbox { if j is .Copy(t) { copied = t.clone() } }
+    assert copied == "http://srv/Items/m/Download?ApiKey=tok"
+}
+
+test "long words get lines of their own size" {
+    assert folded("a short text\nof two lines", 10) == "a short text\nof two lines"
+    assert folded("in /var/lib/jellyfin/data/x.json now", 14) == "in /var/lib/\njellyfin/data/\nx.json now"
+    assert folded("aaaaaaaaaaaaaaa", 6) == "aaaaaa\naaaaaa\naaa"
+    assert folded("ééé/ééé", 5) == "ééé/\nééé"
+    // One that just fits stays whole.
+    assert folded("abcdef abcdef", 6) == "abcdef abcdef"
+}

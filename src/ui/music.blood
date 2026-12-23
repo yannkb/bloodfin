@@ -1,0 +1,249 @@
+/// The bar at the bottom that controls music or another device, and the page with its queue and its lyrics.
+namespace bloodfin
+
+const DECK_H: f32 = 76.0
+const QUEUE_ROW: f32 = 52.0
+
+/// Whether the bar shows.
+pub fn State.has_deck(s: State) -> bool { s.remote.is_on() || (s.player.is_open() && s.player.item.is_music()) }
+
+/// How much of the window's bottom it takes.
+pub fn State.foot(s: State) -> f32 { if s.has_deck() { DECK_H } else { 0.0 } }
+
+fn deck_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    if !s.has_deck() { return }
+    let p = s.deck()
+    v.col("deck", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+        if p.menu != .None { menu_backdrop(mut v, .Player(.CloseMenu)) }
+        let st = v.style(ui.Style { overlay: true, bg: .Some(veil(PANEL, 0.82)), frost: 1.0, pad: ui.Insets.xy(14.0, 0.0) })
+        v.row("bar", ui.Box { style: st, w: .Fill, h: .Fixed { pt: DECK_H }, gap: 12.0, align: .Center }) { mut v =>
+            let side = std.num.clamp<f32>(s.w * 0.27, 200.0, 380.0)
+            v.row("title", ui.Box { w: .Fixed { pt: side }, h: .Fill, gap: 10.0, align: .Center }) { mut v => deck_title(mut v, s, mut want) }
+            let mid = s.w - 52.0 - 2.0 * side
+            v.col("middle", ui.Box { w: .Fixed { pt: mid }, h: .Fill, align: .Center, justify: .Center }) { mut v => if p.is_open() { deck_middle(mut v, s, std.num.min<f32>(mid, 680.0)) } }
+            v.row("tools", ui.Box { w: .Fixed { pt: side }, h: .Fill, gap: 2.0, align: .Center, justify: .End }) { mut v => deck_tools(mut v, s, side) }
+        }
+    }
+}
+
+/// What plays. A click leads to its page.
+fn deck_title(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let p = s.deck()
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(veil(0xffffff, 0.08)), radius: 9.0, pad: ui.Insets.all(6.0) })
+    v.row("what", ui.Box { style: st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        v.on_click(.ShowPlaying("queue"))
+        v.describe(0, if p.is_open() { "Now playing: ${p.item.card_title()}" } else { "Playing on ${s.remote.name}" })
+        if p.is_open() {
+            let shape: Shape = if p.item.is_music() { .Square } else { .Still }
+            picture_box(mut v, s, mut want, "cover", p.item.art(shape), ui.Size { w: if shape == .Square { 50.0 } else { 80.0 }, h: if shape == .Square { 50.0 } else { 45.0 } }, 6.0, p.item.symbol())
+        } else { icon(mut v, "device", "hifispeaker.fill", 22.0, MUTED) }
+        v.col("words", ui.Box { gap: 0.0 }) { mut v =>
+            fill_line(mut v, "title", if p.is_open() { p.item.card_title() } else { "Nothing is playing" }, 13.0, ui.FACE_SEMIBOLD, TEXT)
+            let by = p.item.card_detail()
+            if p.is_open() && !by.is_empty() { fill_line(mut v, "detail", by, 12.0, ui.FACE_REGULAR, MUTED) }
+            if s.remote.is_on() { fill_line(mut v, "where", "on ${s.remote.name}", 11.0, ui.FACE_MEDIUM, ACCENT_HOVER) }
+        }
+    }
+}
+
+/// The buttons, and the timeline with its times.
+fn deck_middle(mut v: ui.View<Msg>, s: State, w: f32) {
+    let p = s.deck()
+    let up = IconLook { side: 32.0, size: 14.0, up: true }
+    // A book is gone back in; songs are mixed and repeated.
+    let songs = p.item.is("Audio")
+    v.row("buttons", ui.Box { w: .Hug, h: .Fixed { pt: 38.0 }, gap: 6.0, align: .Center }) { mut v =>
+        if songs { icon_button(mut v, "shuffle", "shuffle", if s.is_shuffled() { "In their own order" } else { "Shuffle" }, IconLook { on: s.is_shuffled(), ..up }, .Player(.Shuffle(!s.is_shuffled()))) }
+        else { icon_button(mut v, "rewind", jump_symbol(true, s.prefs.back), "Back ${s.prefs.back.to_u64()} s", IconLook { size: 16.0, ..up }, .Player(.Back)) }
+        icon_button(mut v, "previous", "backward.end.fill", "Previous (⌘←)", IconLook { size: 15.0, ..up }, .Player(.Previous))
+        icon_button(mut v, "toggle", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Play (Space)" } else { "Pause (Space)" }, IconLook { side: 38.0, size: 21.0, up: true }, .Player(.Toggle))
+        icon_button(mut v, "next", "forward.end.fill", "Next (⌘→)", IconLook { size: 15.0, ..up }, .Player(.Next))
+        if songs {
+            let r = s.line_up().repeat
+            let (symbol, help, next): (str, str, Repeat) = match r { .Off => ("repeat", "Repeat all", .All), .All => ("repeat", "Repeat this song", .One), .One => ("repeat.1", "Don't repeat", .Off) }
+            icon_button(mut v, "repeat", symbol, help, IconLook { on: r != .Off, ..up }, .Player(.Repeat(next)))
+        } else { icon_button(mut v, "forward", jump_symbol(false, s.prefs.forward), "Forward ${s.prefs.forward.to_u64()} s", IconLook { size: 16.0, ..up }, .Player(.Forward)) }
+    }
+    if p.is_live() || p.total() <= 0.0 { return }
+    v.row("times", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, gap: 8.0, align: .Center }) { mut v =>
+        let time = v.style(ui.Style { font: ui.Font.aligned(11.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(ink(MUTED)) })
+        v.text_box("at", clock_text(p.shown_at()), .Fixed { pt: 46.0 }, .Fixed { pt: line_h(11.0) }, time)
+        timeline(mut v, s, w - 108.0)
+        let rest = type_style(mut v, 11.0, ui.FACE_TABULAR_MONO, MUTED)
+        v.text_box("total", clock_text(p.total()), .Fixed { pt: 46.0 }, .Fixed { pt: line_h(11.0) }, rest)
+    }
+}
+
+fn deck_tools(mut v: ui.View<Msg>, s: State, w: f32) {
+    let p = s.deck()
+    let up = IconLook { side: 30.0, size: 14.0, up: true, left: true }
+    let side = if s.page().kind == .Playing { s.page().side.clone() } else { "" }
+    let room = w - 5.0 * 32.0
+    if s.remote.is_on() && p.is_open() && !p.item.is_music() {
+        if !p.way.source.streams("Audio").is_empty() { room -= 32.0; menu_button(mut v, s, "audio", "waveform", "Sound", up, [.Audio], 300.0) }
+        if !p.way.source.streams("Subtitle").is_empty() { room -= 32.0; menu_button(mut v, s, "subtitles", "captions.bubble", "Subtitles", up, [.Subtitle], 300.0) }
+    }
+    if !p.lyrics.is_empty() { icon_button(mut v, "lyrics", "quote.bubble", "Lyrics", IconLook { on: side == "lyrics", ..up }, .ShowPlaying("lyrics")) }
+    icon_button(mut v, "queue", "list.bullet", "Queue", IconLook { on: side == "queue", ..up }, .ShowPlaying("queue"))
+    if !s.remote.is_on() { menu_button(mut v, s, "more", "gearshape", "Settings", up, [.More, .Speed, .Device], 280.0) }
+    volume(mut v, s, up, room > VOLUME_W + 10.0)
+    if s.remote.is_on() { icon_button(mut v, "close", "xmark", "Play on this Mac again", IconLook { size: 12.0, ..up }, .PlayOn("")) } else { icon_button(mut v, "close", "xmark", "Stop", IconLook { size: 12.0, ..up }, .Player(.Stop)) }
+}
+
+// ---------------------------------------------------------------- the page
+
+/// The record at the left, and at the right what follows, what is sung, or the other device's remote control.
+fn playing_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let left = std.num.clamp<f32>(s.w * 0.36, 230.0, 460.0)
+    v.row("playing", ui.Box { w: .Fill, h: .Fill, gap: 34.0, pad: ui.Insets { left: PAD, top: BAR_H + 14.0, bottom: s.foot() } }) { mut v =>
+        v.col("left", ui.Box { w: .Fixed { pt: left }, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v => record(mut v, s, mut want, left) }
+        v.col("right", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            playing_head(mut v, s)
+            match s.page().side { "lyrics" => sung(mut v, s), "remote" => remote_keys(mut v, s), _ => queue_list(mut v, s, mut want) }
+        }
+    }
+}
+
+fn record(mut v: ui.View<Msg>, s: State, mut want: Wants, w: f32) {
+    let p = s.deck()
+    let i = p.item
+    if !p.is_open() {
+        icon(mut v, "icon", "hifispeaker.fill", 60.0, HOVER)
+        centered(mut v, "none", "Nothing is playing on ${s.remote.name}.", 15.0, ui.FACE_MEDIUM, MUTED)
+        centered(mut v, "hint", "Play something here, and it starts there.", 13.0, ui.FACE_REGULAR, FAINT)
+        return
+    }
+    let high = s.h - BAR_H - s.foot() - 200.0
+    if i.is_music() {
+        let side = std.num.max<f32>(std.num.min<f32>(w, high), 120.0)
+        picture_box(mut v, s, mut want, "cover", i.cover(800), ui.Size { w: side, h: side }, 14.0, i.symbol())
+    } else {
+        let wide = std.num.max<f32>(std.num.min<f32>(w, high * 16.0 / 9.0), 160.0)
+        picture_box(mut v, s, mut want, "still", i.still(), ui.Size { w: wide, h: wide * 9.0 / 16.0 }, 14.0, i.symbol())
+    }
+    v.col("words", ui.Box { w: .Fixed { pt: w }, gap: 4.0, align: .Center }) { mut v =>
+        centered(mut v, "title", i.card_title(), 20.0, ui.FACE_BOLD, TEXT)
+        let by = if i.artist_items.is_empty() { i.album_artists } else { i.artist_items }
+        if !i.is_music() { centered(mut v, "detail", i.card_detail(), 14.0, ui.FACE_REGULAR, MUTED) }
+        else if !by.is_empty() {
+            v.row("by", ui.Box { w: .Hug, gap: 10.0 }) { mut v => for n in 0..std.num.min<u64>(by.len(), 3) { link(mut v, "by-$n", by[n].name, 14.0, .OpenNamed { id: by[n].id.clone(), name: by[n].name.clone(), kind: "MusicArtist" }) } }
+        }
+        if i.album_id is .Some(album) && i.album is .Some(name) && !name.is_empty() { link(mut v, "album", name, 13.0, .OpenNamed { id: album.clone(), name: name.clone(), kind: "MusicAlbum" }) }
+    }
+    v.row("doing", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        let liked = i.user_data.is_favorite
+        icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { size: 18.0, on: liked }, .SetFavorite { id: i.id.clone(), on: !liked })
+        icon_button(mut v, "menu", "ellipsis", "More", IconLook { size: 17.0 }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })
+    }
+}
+
+/// What shows below it, and what can be done with the queue.
+fn playing_head(mut v: ui.View<Msg>, s: State) {
+    let side = s.page().side
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets { right: PAD } }) { mut v =>
+        chip(mut v, "queue", "", "Queue", side == "queue", .TurnPlaying("queue"))
+        if s.deck().item.is_music() { chip(mut v, "lyrics", "", "Lyrics", side == "lyrics", .TurnPlaying("lyrics")) }
+        if s.remote.is_on() { chip(mut v, "remote", "", "Remote Control", side == "remote", .TurnPlaying("remote")) }
+        gap_x(mut v, "gap")
+        if side == "queue" && s.line_up().items.len() > 1 {
+            button(mut v, "keep", .Quiet, "", "Save as a Playlist…", s.keep_queue())
+            if !s.remote.is_on() { button(mut v, "clear", .Quiet, "", "Clear", .ClearQueue) }
+        }
+    }
+}
+
+/// Makes a playlist of what is in the queue.
+fn State.keep_queue(s: State) -> Msg {
+    let all = s.line_up().items
+    let ids = std.text.join(["\"${i.id}\"" for i in all], ",")
+    Msg.Ask(Question {
+        title: "Save the queue as a playlist", label: "Save", blanks: [Blank { label: "Name" }, seen_by(false)]
+        then: [call("POST", "/Playlists", "Saved.", "{\"Name\":\"{0}\",\"UserId\":\"${s.uid()}\",\"MediaType\":\"${if all.is_empty() || all[0].is_music() { "Audio" } else { "Video" }}\",\"IsPublic\":{1},\"Ids\":[$ids]}")]
+    })
+}
+
+fn queue_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let q = s.line_up()
+    let one: Vec<Item> = if q.items.is_empty() && s.deck().is_open() { [s.deck().item.clone()] } else { [] }
+    let n = if one.is_empty() { q.items.len() } else { 1 }
+    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { right: PAD - 8.0, bottom: 20.0 } }) { mut v =>
+        if n == 0 { line(mut v, "none", "The queue is empty.", 14.0, ui.FACE_REGULAR, MUTED); return }
+        let (first, last) = s.rows(n, QUEUE_ROW)
+        v.col("list", ui.Box { w: .Fill, h: .Fixed { pt: n.to_f32() * QUEUE_ROW } }) { mut v =>
+            v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * QUEUE_ROW })
+            for at in first..last { v.col_ix(at, ui.Box { h: .Fixed { pt: QUEUE_ROW } }) { mut v => queue_row(mut v, s, mut want, if one.is_empty() { q.items[at] } else { one[0] }, at, n) } }
+        }
+    }
+}
+
+fn queue_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, count: u64) {
+    let at = s.line_up().at
+    let here = n == at
+    let st = v.style(ui.Style { bg: .Some(if here { veil(ACCENT, 0.2) } else { ui.Color.clear() }), hover_bg: .Some(veil(0xffffff, 0.08)), radius: 9.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("row", ui.Box { style: st, h: .Fixed { pt: QUEUE_ROW - 2.0 }, gap: 10.0, align: .Center }) { mut v =>
+        let id = v.scope_id()
+        let over = v.hover_within(id)
+        if over { want.pointed = i.id.clone() }
+        v.on_click(if here { .Player(.Toggle) } else { .Player(.Jump(n)) })
+        v.describe(if here { ui.SELECTED } else { 0 }, "${i.name}, ${i.card_detail()}")
+        let shape: Shape = if i.is_music() { .Square } else { .Still }
+        picture_box(mut v, s, mut want, "picture", i.art(shape), ui.Size { w: if shape == .Square { 38.0 } else { 67.0 }, h: 38.0 }, 5.0, i.symbol())
+        v.col("words", ui.Box { gap: 0.0 }) { mut v =>
+            // What has played already steps back.
+            fill_line(mut v, "title", i.card_title(), 13.0, ui.FACE_MEDIUM, if here { ACCENT_HOVER } else if n < at { MUTED } else { TEXT })
+            let by = i.card_detail()
+            if !by.is_empty() { fill_line(mut v, "detail", by, 12.0, ui.FACE_REGULAR, if n < at { FAINT } else { MUTED }) }
+        }
+        if here { icon(mut v, "plays", if s.deck().paused { "speaker.fill" } else { "speaker.wave.2.fill" }, 12.0, ACCENT_HOVER) }
+        line(mut v, "length", clock_text(i.seconds()), 12.0, ui.FACE_TABULAR_MONO, MUTED)
+        // The place of these is kept free, so nothing moves when the pointer comes.
+        v.row("tools", ui.Box { w: .Fixed { pt: 84.0 }, h: .Fixed { pt: 28.0 }, justify: .End }) { mut v =>
+            if !over || s.remote.is_on() || count < 2 { return }
+            let small = IconLook { side: 28.0, size: 11.0, left: true }
+            if n > 0 { icon_button(mut v, "up", "chevron.up", "Move up", small, .MoveInQueue { n, up: true }) }
+            if n + 1 < count { icon_button(mut v, "down", "chevron.down", "Move down", small, .MoveInQueue { n, up: false }) }
+            if !here { icon_button(mut v, "drop", "xmark", "Take out", small, .DropFromQueue(n)) }
+        }
+    }
+}
+
+/// The words of the song. Those with a time lead there.
+fn sung(mut v: ui.View<Msg>, s: State) {
+    let p = s.deck()
+    let now = p.lyric_at()
+    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { right: PAD, top: 30.0, bottom: s.h * 0.5 } }) { mut v =>
+        if p.lyrics.is_empty() { line(mut v, "none", "There are no lyrics for this song.", 14.0, ui.FACE_REGULAR, MUTED); return }
+        for n in 0..p.lyrics.len() {
+            let l = p.lyrics[n]
+            let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if l.start.is_some() { veil(0xffffff, 0.08) } else { ui.Color.clear() }), radius: 8.0, pad: ui.Insets.xy(10.0, 5.0) })
+            v.row_ix(n, ui.Box { style: st, w: .Fill, h: .Hug }) { mut v =>
+                if l.start is .Some(t) {
+                    v.on_click(.Player(.SeekTo(t.to_f64() / TICKS)))
+                    v.describe(if now == .Some(n) { ui.SELECTED } else { 0 }, l.text)
+                }
+                para(mut v, "text", if l.text.trim().is_empty() { "♪" } else { l.text.clone() }, 21.0, ui.FACE_SEMIBOLD, if l.start.is_none() || now == .Some(n) { TEXT } else { FAINT })
+            }
+        }
+    }
+}
+
+/// The keys of the other device's remote control, as many as it understands.
+fn remote_keys(mut v: ui.View<Msg>, s: State) {
+    let r = s.remote
+    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets { top: 20.0, right: PAD, bottom: 20.0 } }) { mut v =>
+        if r.can("Select") {
+            v.row("up", ui.Box { w: .Hug, gap: 6.0 }) { mut v => remote_key(mut v, r, "Back", "arrow.uturn.backward", "Back"); remote_key(mut v, r, "MoveUp", "chevron.up", "Up"); remote_key(mut v, r, "GoHome", "house", "Home") }
+            v.row("mid", ui.Box { w: .Hug, gap: 6.0 }) { mut v => remote_key(mut v, r, "MoveLeft", "chevron.left", "Left"); remote_key(mut v, r, "Select", "circle.inset.filled", "Select"); remote_key(mut v, r, "MoveRight", "chevron.right", "Right") }
+            v.row("down", ui.Box { w: .Hug, gap: 6.0 }) { mut v => remote_key(mut v, r, "GoToSearch", "magnifyingglass", "Search"); remote_key(mut v, r, "MoveDown", "chevron.down", "Down"); remote_key(mut v, r, "GoToSettings", "gearshape", "Settings") }
+        }
+        v.row("rest", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            if r.can("ToggleFullscreen") { button(mut v, "full", .Plain, "arrow.up.left.and.arrow.down.right", "Full Screen", .SendKey("ToggleFullscreen")) }
+            if r.can("DisplayMessage") { button(mut v, "message", .Plain, "text.bubble", "Send a Message…", ask_text("Send a message to ${r.name}", "", "Send", "Message", "", call("POST", "/Sessions/${r.id}/Message", "Sent.", "{\"Header\":\"\",\"Text\":\"{0}\",\"TimeoutMs\":8000}"))) }
+            if r.can("SendString") { button(mut v, "text", .Plain, "keyboard", "Type a Text…", ask_text("Type a text on ${r.name}", "It goes into the field that is chosen there.", "Type", "Text", "", call("POST", "/Sessions/${r.id}/Command", "", "{\"Name\":\"SendString\",\"Arguments\":{\"String\":\"{0}\"}}"))) }
+        }
+    }
+}
+
+fn remote_key(mut v: ui.View<Msg>, r: Remote, name: str, symbol: str, help: str) {
+    if r.can(name) { icon_button(mut v, name, symbol, help, IconLook { side: 54.0, size: 20.0 }, .SendKey(name.clone())) } else { v.spacer(name, .Fixed { pt: 54.0 }, .Fixed { pt: 54.0 }) }
+}

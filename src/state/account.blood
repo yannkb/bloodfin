@@ -5,18 +5,120 @@ namespace bloodfin
 pub fn State.enter(mut s: State, move session: Session) {
     s.session = .Some(move session)
     s.form = Form {}
+    s.me = User {}
+    s.home_choice = []
+    let uid = s.uid()
+    s.wire = Wire { open_at: .Some(s.now) }
+    s.send(.Me, Request.me())
+    s.send(.Wishes, Request.wishes(uid))
     s.go_home()
 }
+
+// ---------------------------------------------------------------- a forgotten password
+
+/// What the server says about a PIN it was to make.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PinMade { action: str = "", pin_file: Option<str> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PinUsed { success: bool = false, users_reset: Vec<str> = [] }
+
+fn forgot_question(name: str) -> Question {
+    Question {
+        title: "Forgot your password?", text: "The server writes a PIN into a file on its own disk. Whoever can read that file can set a new password.", label: "Make a PIN"
+        blanks: [Blank { label: "User name", value: name.clone() }], then: [.MakePin("")]
+    }
+}
+
+fn State.on_pin_made(mut s: State, x: PinMade) {
+    match x.action {
+        "PinCode" => {
+            s.form.pin_file = (x.pin_file ?? "").clone()
+            s.ask(pin_question("Type the PIN", s.form.pin_file))
+        }
+        "InNetworkRequired" => s.toast("The server only does this for devices on its own network.")
+        _ => s.toast("Ask whoever runs the server to set a new password for you.")
+    }
+}
+
+fn pin_question(title: str, file: str) -> Question {
+    Question { title: title.clone(), text: "It is in this file on the server:\n$file", label: "Set the Password", blanks: [Blank { label: "PIN", hint: "AB-CD-EF-01" }], then: [.UsePin("")] }
+}
+
+/// The server makes the PIN itself the new password.
+fn State.on_pin_used(mut s: State, pin: str, x: PinUsed) {
+    if !x.success || x.users_reset.is_empty() { s.ask(pin_question("That isn't the PIN, or it is too old", s.form.pin_file)); return }
+    s.form.user = x.users_reset[0].clone()
+    s.form.password = pin.clone()
+    s.form.error = ""
+    s.say("The PIN is now the password of ${x.users_reset[0]}. Change it once you are signed in.")
+}
+
+/// Whether both are the same user on the same server.
+fn Session.is_same(a: Session, b: Session) -> bool { a.server == b.server && a.user_id == b.user_id }
+
+/// Remembers who just signed in, in place of an older sign-in of theirs.
+fn State.keep_session(mut s: State, x: Session) {
+    s.accounts = [a.clone() for a in s.accounts if !a.is_same(x)]
+    s.accounts.push(x.clone())
+    s.outbox.push(.KeepAccounts)
+}
+
+/// Forgets the one that is in use.
+fn State.forget_session(mut s: State) {
+    if s.session is .Some(x) { s.accounts = [a.clone() for a in s.accounts if !a.is_same(x)] }
+    s.outbox.push(.KeepAccounts)
+}
+
+fn State.switch_to(mut s: State, n: u64) {
+    if n >= s.accounts.len() { return }
+    let next = s.accounts[n].clone()
+    if s.session.is_some() { s.leave("") }
+    // The one used last comes first at the next start.
+    s.accounts = [a.clone() for a in s.accounts if !a.is_same(next)]
+    s.accounts.push(next.clone())
+    s.prefs.server = next.server.clone()
+    s.outbox.push(.KeepAccounts)
+    s.outbox.push(.KeepPrefs)
+    s.enter(move next)
+}
+
+fn State.sign_out_of(mut s: State, n: u64) {
+    if n >= s.accounts.len() { return }
+    let a = s.accounts[n].clone()
+    let here = s.session is .Some(x) && x.is_same(a)
+    // Its own server has to hear it, with its own token.
+    let id = s.new_id()
+    s.tags.insert(id, .Elsewhere)
+    s.outbox.push(.Http { id, url: "${a.server}/Sessions/Logout", request: Request.logout(), token: a.token.clone() })
+    s.accounts = [b.clone() for b in s.accounts if !b.is_same(a)]
+    s.outbox.push(.KeepAccounts)
+    if here { s.session = .Some(a.clone()); s.leave("") }
+}
+
+pub fn State.server_name(s: State) -> str { if s.session is .Some(x) { x.server_name.clone() } else { "" } }
 
 /// Back to the form, for example because the server no longer knows the token.
 fn State.leave(mut s: State, why: str) {
     if s.player.is_open() { s.outbox.push(.ClosePlayer) }
+    s.outbox.push(.CloseWire)
+    s.wire = Wire {}
+    s.remote = Remote {}
+    s.peers = []
     let server = s.base()
     let name = if s.session is .Some(x) { x.server_name.clone() } else { "" }
     let user = if s.session is .Some(x) { x.user_name.clone() } else { "" }
-    s.outbox.push(.KeepSession(.None))
     s.session = .None
+    s.me = User {}
+    s.question = .None
+    s.title_menu = .None
+    s.photos = Photos {}
+    s.picks = []
+    s.batch = Batch {}
+    s.party = Party {}
     s.tags = Map.new()
+    // Downloads go on: they have their own tokens.
+    for d in s.downloads { if d.how == .Running { s.tags.insert(d.id, .Fetched) } }
     s.reports = []
     s.marks = Map.new()
     s.pages = []

@@ -74,10 +74,51 @@ static void answer_quit(void) {
                                                    forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
 }
 
+// Blood's view, which lies in the window beside our video layer.
+static NSView *ui_view(NSWindow *w) {
+    for (NSView *v in w.contentView.subviews)
+        if ([v.layer isKindOfClass:CAMetalLayer.class]) return v;
+    return nil;
+}
+
+// What a click means can depend on them, so the loop looks when they change.
+static void follow_modifiers(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
+        jf_wake();
+        return e;
+    }];
+}
+
+static bool right_clicked;
+
+// The toolkit passes on no right clicks, and one with Ctrl held is a plain click to it.
+static void follow_right_clicks(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+        if (e.type == NSEventTypeLeftMouseDown && !(e.modifierFlags & NSEventModifierFlagControl)) return e;
+        if (!ui_view(e.window)) return e;
+        right_clicked = true;
+        jf_wake();
+        return nil;
+    }];
+}
+
+int32_t jf_modifiers(void) {
+    NSEventModifierFlags f = NSEvent.modifierFlags;
+    return (f & NSEventModifierFlagCommand ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0);
+}
+
+int32_t jf_right_click(void) {
+    bool was = right_clicked;
+    right_clicked = false;
+    return was;
+}
+
 void jf_app_setup(void) {
     if (media_keys) return;
     media_keys = [NSMutableArray array];
     follow_fullscreen();
+    follow_right_clicks();
+    follow_modifiers();
     answer_quit();
     MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
     [c.togglePlayPauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { return press(JF_KEY_TOGGLE, 0); }];
@@ -148,9 +189,7 @@ int32_t jf_window_fullscreen(uint64_t window) {
 static NSView *video;
 
 uint64_t jf_video_open(uint64_t window) {
-    NSView *root = window_of(window).contentView, *ui = nil;
-    for (NSView *v in root.subviews)
-        if (!ui && [v.layer isKindOfClass:CAMetalLayer.class]) ui = v;
+    NSView *root = window_of(window).contentView, *ui = ui_view(window_of(window));
     if (!ui) return 0;
     jf_video_close();
     CALayer *l = [CALayer layer];
@@ -239,6 +278,11 @@ void jf_edited_text(uint8_t *dst, size_t cap) {
 }
 
 void jf_hide_cursor(void) { [NSCursor setHiddenUntilMouseMoves:YES]; }
+
+void jf_copy_text(const uint8_t *bytes, size_t len) {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:text(bytes, len) forType:NSPasteboardTypeString];
+}
 
 // `SecItemDelete`, which the toolkit uses, refuses an entry made by another build (-25244): signed only
 // locally, each build is a different app to macOS. This older call has no such rule, and asks nothing.

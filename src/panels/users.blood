@@ -1,0 +1,147 @@
+/// The server's users: who they are, what they may do and see.
+namespace bloodfin
+
+fn portrait(id: str, tag: str, side: u32) -> Option<Picture> {
+    if tag.is_empty() { return .None }
+    .Some(Picture { path: with_query("/UserImage", [("userId", id.clone()), ("tag", tag.clone()), ("format", "Jpg")]), w: side, h: side })
+}
+
+fn State.users_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Buttons([main_knob("New User", "plus", show("new-user"))])]
+    for u in p.each("users") {
+        let what: Vec<str> = []
+        if is_so(u, "Policy.IsAdministrator") { what.push("Administrator") }
+        if is_so(u, "Policy.IsDisabled") { what.push("Disabled") }
+        if !is_so(u, "HasPassword") { what.push("No password") }
+        let seen = word(u, "LastActivityDate")
+        what.push(if seen.is_empty() { "Never here" } else { "Last here ${s.when(seen)}" })
+        let id = word(u, "Id")
+        out.push(.Line(Line { title: word(u, "Name"), detail: std.text.join(what, " · "), symbol: "person.fill", picture: portrait(id, word(u, "PrimaryImageTag"), 160), bad: is_so(u, "Policy.IsDisabled"), open: [show("user", id)] }))
+    }
+    out
+}
+
+const NAME_RULE: str = "Letters, digits, spaces and - _ . @ + '"
+
+fn new_user_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [p.text("draft.Name", "Name", NAME_RULE), p.secret("draft.Password", "Password", "Without one, anyone who can reach the server can sign in."), Row.Head("Libraries"), p.switch("draft.All", "All libraries")]
+    if !p.is_on("draft.All") { for f in p.each("folders") { out.push(p.member("draft.Folders", word(f, "Id"), word(f, "Name"))) } }
+    out
+}
+
+fn State.user_rows(s: State, p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Sides([("", "Profile"), ("access", "Access"), ("limits", "Parental Control"), ("password", "Password")])]
+    let rest = match p.side { "access" => user_access(p), "limits" => user_limits(p), "password" => user_password(p), _ => s.user_profile(p) }
+    for r in move rest { out.push(move r) }
+    out
+}
+
+fn State.user_profile(s: State, p: Panel) -> Vec<Row> {
+    let (id, me) = (p.str("user.Id"), p.str("user.Id") == s.uid())
+    let folders = p.each("folders")
+    let out: Vec<Row> = [
+        p.text("user.Name", "Name", NAME_RULE)
+        p.switch("user.Policy.IsAdministrator", "Administrator", "May change everything on this server.")
+        // The server keeps EnableLyricManagement but never says that a user has it (12.4), so a switch would always look off.
+        p.switch("user.Policy.EnableCollectionManagement", "May edit collections"), p.switch("user.Policy.EnableSubtitleManagement", "May edit subtitles")
+        Row.Head("Live TV"), p.switch("user.Policy.EnableLiveTvAccess", "May watch live TV"), p.switch("user.Policy.EnableLiveTvManagement", "May manage recordings")
+        Row.Head("Playback"), p.switch("user.Policy.EnableMediaPlayback", "May play titles"), p.switch("user.Policy.EnableVideoPlaybackTranscoding", "May have video converted")
+        p.switch("user.Policy.EnableAudioPlaybackTranscoding", "May have sound converted"), p.switch("user.Policy.EnablePlaybackRemuxing", "May have files repackaged", "Another kind of file with the same picture and sound. That takes the server little work.")
+        p.switch("user.Policy.ForceRemoteSourceTranscoding", "Always convert streams from elsewhere", "Such as live TV.")
+        p.units("user.Policy.RemoteClientBitrateLimit", 1000000.0, "Limit away from home, in Mbps", "", "The server's")
+        Row.Head("Watching Together"), p.pick("user.Policy.SyncPlayAccess", "SyncPlay groups", [("CreateAndJoinGroups", "May start and join them"), ("JoinGroups", "May join them"), ("None", "Not allowed")])
+        Row.Head("Deleting"), p.switch("user.Policy.EnableContentDeletion", "May delete from all libraries"),
+    ]
+    if !p.is_on("user.Policy.EnableContentDeletion") { for f in folders { out.push(p.member("user.Policy.EnableContentDeletionFromFolders", word(f, "Id"), "May delete from ${word(f, "Name")}")) } }
+    let more: Vec<Row> = [
+        Row.Head("Remote Control"), p.switch("user.Policy.EnableRemoteControlOfOtherUsers", "May control the devices of others"), p.switch("user.Policy.EnableSharedDeviceControl", "May control shared devices", "Such as TVs that anyone at home can play to.")
+        Row.Head("Account"), p.switch("user.Policy.EnableContentDownloading", "May download"), p.switch("user.Policy.EnableRemoteAccess", "May connect from outside your network")
+        p.switch("user.Policy.IsHidden", "Hidden", "Leaves the name out of the sign-in page."), p.switch("user.Policy.IsDisabled", "Disabled", "Signs the user out everywhere, and keeps them out.")
+        p.text("user.Policy.LoginAttemptsBeforeLockout", "Wrong passwords before it is disabled", "0 is the server's own choice, -1 never does."), p.text("user.Policy.MaxActiveSessions", "Devices at once", "0 is no limit."),
+    ]
+    for r in move more { out.push(move r) }
+    for (docs, field, label) in [("logins?", "AuthenticationProviderId", "Signs in through"), ("resets?", "PasswordResetProviderId", "Password is reset by")] {
+        if p.each(docs).len() > 1 { out.push(p.pick("user.Policy.$field", label, choices(p.each(docs), "Id", "Name"))) }
+    }
+    out.push(.Buttons(picture_buttons(id, !p.str("user.PrimaryImageTag").is_empty())))
+    if !me { out.push(.Buttons([knob("Delete This User", "trash", warn("Delete ${p.str("user.Name")}?", "What they watched and their playlists go with them.", "Delete", call_and_leave("DELETE", "/Users/$id", "Deleted.")))])) }
+    out
+}
+
+/// Changing the picture of a user.
+fn picture_buttons(id: str, has: bool) -> Vec<Knob> {
+    let out: Vec<Knob> = [knob("Choose a Picture", "photo", Msg.PickFile(Call { requests: [Request { method: "POST", path: "/UserImage?userId=$id", body: "{0}", kind: "image" }], said: "The picture was changed." }))]
+    if has { out.push(knob("Remove the Picture", "", call("DELETE", "/UserImage?userId=$id", "The picture was removed."))) }
+    out
+}
+
+fn user_access(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Head("Libraries"), p.switch("user.Policy.EnableAllFolders", "All libraries", "Also those added later.")]
+    if !p.is_on("user.Policy.EnableAllFolders") { for f in p.each("folders") { out.push(p.member("user.Policy.EnabledFolders", word(f, "Id"), word(f, "Name"))) } }
+    let channels = p.each("channels?")
+    if !channels.is_empty() {
+        out.push(.Head("Channels"))
+        out.push(p.switch("user.Policy.EnableAllChannels", "All channels"))
+        if !p.is_on("user.Policy.EnableAllChannels") { for c in channels { out.push(p.member("user.Policy.EnabledChannels", word(c, "Id"), word(c, "Name"))) } }
+    }
+    out.push(.Head("Devices"))
+    if p.is_on("user.Policy.IsAdministrator") { out.push(.Note("An administrator may use any device.")); return out }
+    out.push(p.switch("user.Policy.EnableAllDevices", "Any device"))
+    if !p.is_on("user.Policy.EnableAllDevices") { for d in p.each("devices?") { out.push(p.member("user.Policy.EnabledDevices", word(d, "Id"), "${word(d, "Name")} · ${word(d, "AppName")}")) } }
+    out
+}
+
+/// Kinds of titles that may have no age rating.
+const UNRATED: [(str, str); 7] = [("Movie", "Movies"), ("Series", "Shows"), ("Music", "Music"), ("Book", "Books"), ("Trailer", "Trailers"), ("LiveTvProgram", "Live TV"), ("ChannelContent", "Channels")]
+
+fn user_limits(p: Panel) -> Vec<Row> {
+    // Ratings that let in the same titles are one choice.
+    let ages: Vec<(str, str)> = [("{\"MaxParentalRating\":null,\"MaxParentalSubRating\":null}", "Everything")]
+    for r in p.each("ratings") {
+        let score = word(r, "RatingScore.score")
+        if score.is_empty() { continue }
+        let value = "{\"MaxParentalRating\":$score,\"MaxParentalSubRating\":${if word(r, "RatingScore.subScore").is_empty() { "null" } else { word(r, "RatingScore.subScore") }}}"
+        let last = ages.len() - 1
+        if ages[last].0 == value { ages[last].1.push(" / ${word(r, "Name")}") } else { ages.push((move value, word(r, "Name"))) }
+    }
+    let (most, sub) = (p.str("user.Policy.MaxParentalRating"), p.str("user.Policy.MaxParentalSubRating"))
+    let now = "{\"MaxParentalRating\":${if most.is_empty() { "null" } else { most }},\"MaxParentalSubRating\":${if sub.is_empty() { "null" } else { sub }}}"
+    let out: Vec<Row> = [
+        Row.Head("Age Rating"), field_row("user.Policy", "Highest allowed", "Titles rated higher don't show.", .Pick { now: move now, of: move ages, how: .Merge })
+        Row.Head("Hide When Unrated"),
+    ]
+    for (value, label) in UNRATED { out.push(p.member("user.Policy.BlockUnratedItems", value, label)) }
+    out.push(.Head("Tags"))
+    out.push(p.text("user.Policy.AllowedTags", "Only with one of", "Separated by commas. Everything when empty."))
+    out.push(p.text("user.Policy.BlockedTags", "Never with", "Separated by commas."))
+    out.push(.Head("Hours"))
+    let hours = p.each("user.Policy.AccessSchedules")
+    if hours.is_empty() { out.push(.Note("Allowed at any time.")) }
+    for i in 0..hours.len() {
+        out.push(.Line(Line { title: spaced_day(word(hours[i], "DayOfWeek")), detail: "${clock_of(amount(hours[i], "StartHour") * 3600.0)} to ${clock_of(amount(hours[i], "EndHour") * 3600.0)}", symbol: "clock", buttons: [knob("Remove", "trash", change("user.Policy.AccessSchedules.$i", .Remove, ""))] }))
+    }
+    let days = [(d.clone(), spaced_day(d)) for d in ["Everyday", "Weekday", "Weekend", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]]
+    let half = [("${n.to_f64() / 2.0}", clock_of(n.to_f64() * 1800.0)) for n in 0..49u64]
+    out.push(.Buttons([knob("Allow Hours", "plus", Msg.Ask(Question {
+        title: "When is it allowed?", label: "Add"
+        blanks: [Blank { label: "Days", value: "Everyday", kind: .Pick(move days) }, Blank { label: "From", value: "8", kind: .Pick(half.clone()) }, Blank { label: "To", value: "20", kind: .Pick(move half) }]
+        then: [change("user.Policy.AccessSchedules", .Add, "{\"DayOfWeek\":\"{0}\",\"StartHour\":{1},\"EndHour\":{2}}")]
+    }))]))
+    out
+}
+
+fn spaced_day(d: str) -> str { match d { "Everyday" => "Every day", "Weekday" => "Monday to Friday", "Weekend" => "Weekends", _ => d.clone() } }
+
+fn user_password(p: Panel) -> Vec<Row> {
+    let id = p.str("user.Id")
+    let has = p.is_on("user.HasPassword")
+    let out: Vec<Row> = [Row.Note(if has { "Set a new password if this one was forgotten." } else { "This user has no password: anyone who can reach the server can sign in as them." })]
+    let set = Msg.Ask(Question {
+        title: "New password for ${p.str("user.Name")}", label: "Set", blanks: [Blank { label: "New password", kind: .Secret }]
+        then: [call("POST", "/Users/Password?userId=$id", "The password was changed.", "{\"NewPw\":\"{0}\"}")]
+    })
+    let buttons: Vec<Knob> = [main_knob("Set a Password", "key", move set)]
+    if has { buttons.push(knob("Remove the Password", "", warn("Remove the password?", "Anyone who can reach the server can then sign in as ${p.str("user.Name")}.", "Remove", call("POST", "/Users/Password?userId=$id", "The password was removed.", "{\"ResetPassword\":true}")))) }
+    out.push(.Buttons(move buttons))
+    out
+}

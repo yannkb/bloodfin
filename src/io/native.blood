@@ -32,6 +32,8 @@ pub extern service Native {
     fn line_close() = "jf_line_close"
 
     fn app_setup() = "jf_app_setup"
+    fn right_click() -> i32 = "jf_right_click"
+    fn modifiers() -> i32 = "jf_modifiers"
     fn video_open(window: u64) -> u64 = "jf_video_open"
     fn video_close() = "jf_video_close"
     fn window_player(window: u64, on: i32, controls: i32) = "jf_window_player"
@@ -45,6 +47,7 @@ pub extern service Native {
     fn edit_text(window: u64, title: [u8], text: [u8]) = "jf_edit_text"
     fn edited(mut len: u64) -> i32 = "jf_edited"
     fn edited_text(mut dst: [u8]) = "jf_edited_text"
+    fn copy_text(text: [u8]) = "jf_copy_text"
     fn keychain_remove(service: [u8], account: [u8]) = "jf_keychain_remove"
     fn now_playing(title: [u8], artist: [u8], duration: f64, position: f64, rate: f64, video: i32) = "jf_now_playing"
     fn now_playing_art(image: [u8]) = "jf_now_playing_art"

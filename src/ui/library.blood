@@ -1,0 +1,385 @@
+/// A library: its sides, what narrows and orders its lists, and the lists as cards or rows.
+namespace bloodfin
+
+const LETTERS: [str; 27] = ["#", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"]
+const TRACK_H: f32 = 48.0
+const LIST_H: f32 = 68.0
+
+/// How the page's long list is laid out.
+pub fn Page.cells(p: Page, w: f32) -> Cells {
+    if p.kind == .Detail && !p.item.is("BoxSet") { return Cells { cols: 1, w: w - 2.0 * PAD, row_h: TRACK_H } }
+    if p.filter.look.layout == .List { return Cells { cols: 1, w: w - 2.0 * PAD, row_h: if p.filter.types == "Audio" { TRACK_H } else { LIST_H } } }
+    cells_across(w, if p.kind == .Detail { .Poster } else { p.shape() })
+}
+
+fn grid_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let p = s.page()
+    if p.side == "guide" { guide_page(mut v, s, mut want); return }
+    body(mut v, s, BAR_H + 14.0, 18.0) { mut v =>
+        grid_head(mut v, s)
+        if p.side == "schedule" { schedule(mut v, s, mut want) } else if is_list(p.side) { long_list(mut v, s, mut want) } else { side_shelves(mut v, s, mut want) }
+    }
+    if is_list(p.side) && p.kind == .Grid && p.filter.look.sort == .Name && p.filter.order.is_empty() && (p.total > PAGE_SIZE / 2 || !p.filter.letter.is_empty()) { letters(mut v, s) }
+}
+
+fn long_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let p = s.page()
+    if trouble(mut v, s, !p.items.is_empty(), p.loading) { return }
+    if p.items.is_empty() { empty_grid(mut v, s) } else { item_grid(mut v, s, mut want, p.items) }
+}
+
+fn side_shelves(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let p = s.page()
+    let some = s.has_shelves(p.shelves) || s.has_shelves(p.groups)
+    if trouble(mut v, s, some, p.loading) { return }
+    if !some { empty_grid(mut v, s); return }
+    shelves(mut v, s, mut want, s.shelves_of(p), p.shelves)
+    let shape: Shape = if p.side == "upcoming" { .Still } else { .Poster }
+    for g in p.groups { shelf(mut v, s, mut want, g.key, g.title, g.items, shape, []) }
+}
+
+fn schedule(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let p = s.page()
+    shelves(mut v, s, mut want, s.shelves_of(p), p.shelves)
+    if trouble(mut v, s, !p.timers.is_empty() || !p.repeats.is_empty(), p.loading) { return }
+    v.row("rows", ui.Box { w: .Fixed { pt: s.w }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => rows_view(mut v, s, mut want, s.schedule_rows(p), std.num.min<f32>(s.w - 2.0 * PAD, PANEL_W)) }
+}
+
+// ---------------------------------------------------------------- above the list
+
+/// The library's name with what can be done with all of it, and below that its sides and what orders them.
+fn grid_head(mut v: ui.View<Msg>, s: State) {
+    let p = s.page()
+    let sides = if p.library.id.is_empty() { [] } else { sides_of(p.library) }
+    v.col("head", ui.Box { w: .Fixed { pt: s.w }, gap: 12.0 }) { mut v =>
+        v.row("name", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            line(mut v, "title", p.title, 24.0, ui.FACE_BOLD, TEXT)
+            if is_list(p.side) && p.total > 0 { line(mut v, "count", "${p.total}", 14.0, ui.FACE_REGULAR, FAINT) }
+            if p.loading && !p.items.is_empty() && p.restart { spinner(mut v, "spin", 13.0) }
+            gap_x(mut v, "gap")
+            if is_list(p.side) { list_buttons(mut v, s) }
+        }
+        if sides.len() > 1 { strip(mut v, s, "sides", sides.len(), 104.0, 32.0) { mut v, n => side_chip(mut v, p.library.id, sides[n].0, sides[n].1, sides[n].0 == p.side) } }
+    }
+}
+
+fn side_chip(mut v: ui.View<Msg>, library: str, side: str, label: str, on: bool) {
+    let st = v.style(ui.Style { bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.08) }), hover_bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.15) }), corners: .Capsule, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("side", ui.Box { style: st, w: .Fixed { pt: 104.0 + GAP - 8.0 }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+        v.on_click(.OpenSide { id: library.clone(), side: side.clone() })
+        v.describe(if on { ui.SELECTED } else { 0 }, label)
+        let words = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: .Some(ink(if on { BG } else { TEXT })) })
+        v.text_box("label", label, .Fill, .Fixed { pt: line_h(13.0) }, words)
+    }
+}
+
+/// Playing all of a list, making a new one, and what narrows, orders and arranges it.
+fn list_buttons(mut v: ui.View<Msg>, s: State) {
+    let p = s.page()
+    let f = p.filter
+    let plays = match p.side { "movies" | "musicvideos" | "videos" | "songs" | "albums" | "mixed" | "favorites" | "episodes" => true, _ => p.library.id.is_empty() && !f.parent.is_empty() && f.fixed.is_empty() && !in_photos(p) }
+    if plays && !p.items.is_empty() {
+        icon_button(mut v, "play-all", "play.fill", "Play all", IconLook { side: 32.0, size: 14.0 }, .PlayList(false))
+        icon_button(mut v, "shuffle", "shuffle", "Shuffle", IconLook { side: 32.0, size: 14.0 }, .PlayList(true))
+    }
+    if in_photos(p) {
+        icon_button(mut v, "slides", "play.rectangle", "Slideshow", IconLook { side: 32.0, size: 14.0 }, .Slides { id: "", mixed: false })
+        icon_button(mut v, "slides-mixed", "shuffle", "Mixed slideshow", IconLook { side: 32.0, size: 14.0 }, .Slides { id: "", mixed: true })
+    }
+    if p.side == "playlists" { chip(mut v, "new", "plus", "New Playlist", false, new_playlist(s.uid(), if p.library.collection_type == .Some("music") { "Audio" } else { "Video" })) }
+    if p.side == "collections" && s.me.policy.collects() { chip(mut v, "new", "plus", "New Collection", false, ask_text("New collection", "", "Create", "Name", "", call("POST", "/Collections?name={0}", "Created."))) }
+    if f.order.is_empty() || f.path == "/LiveTv/Channels" {
+        let n = f.only.len()
+        v.stack("filter", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
+            chip(mut v, "chip", "line.3.horizontal.decrease", if n == 0 { "Filter" } else { "Filter · $n" }, n > 0, .Menu(.Filter))
+            if p.menu == .Filter { menu_with(mut v, s.condition_choices(p), 260.0, s.h - 150.0, Anchor { w: 60.0, h: 30.0, left: true }, .Some(s.filter.clone())) }
+        }
+    }
+    let orders = if p.library.id.is_empty() { orders_of(if f.types == "MusicAlbum" { "albums" } else if f.recursive { "movies" } else { "folders" }) } else { orders_of(p.side) }
+    if !orders.is_empty() && f.order.is_empty() {
+        let up = f.look.sort.falls() == f.look.backwards
+        v.stack("sort", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
+            chip(mut v, "chip", if up { "arrow.up" } else { "arrow.down" }, f.look.sort.label(), false, .Menu(.Sort))
+            if p.menu == .Sort {
+                // Choosing the same one again turns it round.
+                let all = [choice(b.label(), if b == f.look.sort { if up { "↑" } else { "↓" } } else { "" }, b == f.look.sort, .Sort(b)) for b in orders]
+                menu(mut v, move all, 210.0, s.h - 150.0, Anchor { w: 60.0, h: 30.0, left: true })
+            }
+        }
+    }
+    let shape = Page { filter: Filter { look: Look {}, ..f.clone() } }.shape()
+    let layouts: Vec<Layout> = if shape == .Poster { [.Tall, .Wide, .List] } else { [.Tall, .List] }
+    for l in layouts {
+        let (symbol, help) = match l { .Tall => (if shape == .Poster { "rectangle.grid.3x2" } else { "square.grid.2x2" }, "Pictures"), .Wide => ("rectangle.grid.2x2", "Wide pictures"), .List => ("list.bullet", "List") }
+        icon_button(mut v, "layout-$l", symbol, help, IconLook { side: 30.0, size: 14.0, on: f.look.layout == l, left: true }, .Arrange(l))
+    }
+}
+
+/// Whether the list has photos, or folders and albums with some.
+fn in_photos(p: Page) -> bool {
+    if p.library.collection_type is .Some(kind) && (kind == "homevideos" || kind == "photos") { return p.side != "videos" }
+    for i in p.items { if i.is("Photo") { return true } }
+    false
+}
+
+fn new_playlist(uid: str, media: str) -> Msg {
+    Msg.Ask(Question {
+        title: "New playlist", label: "Create", blanks: [Blank { label: "Name" }, seen_by(false)]
+        then: [call("POST", "/Playlists", "Created.", "{\"Name\":\"{0}\",\"UserId\":\"$uid\",\"MediaType\":\"$media\",\"IsPublic\":{1}}")]
+    })
+}
+
+/// Asks who a playlist is for.
+fn seen_by(all: bool) -> Blank { Blank { label: "Who sees it", value: if all { "true" } else { "false" }, kind: .Pick([("false", "Only you"), ("true", "Everyone on this server")]) } }
+
+/// How many of one kind of condition show before something is looked for.
+const CONDITIONS_SHOWN: u64 = 30
+
+/// What the list can be narrowed down by, the chosen ones ticked.
+fn State.condition_choices(s: State, p: Page) -> Vec<Choice> {
+    let like = s.filter.trim().lower()
+    let out: Vec<Choice> = []
+    if !p.filter.only.is_empty() && like.is_empty() { out.push(choice("Show everything", "", false, .NoConditions)) }
+    for (title, all) in p.conditions() {
+        let some = [c.clone() for c in all if like.is_empty() || c.label.lower().contains(like)]
+        if some.is_empty() { continue }
+        out.push(heading(title))
+        for n in 0..some.len() {
+            let c = some[n]
+            let on = p.filter.has(c.name, c.value)
+            if n < CONDITIONS_SHOWN || on { out.push(choice(c.label, "", on, .Condition { name: c.name.clone(), value: c.value.clone() })) }
+        }
+        if some.len() > CONDITIONS_SHOWN { out.push(heading("${some.len() - CONDITIONS_SHOWN} more: type to find them")) }
+    }
+    if out.is_empty() { out.push(heading("Nothing like that")) }
+    out
+}
+
+/// The letters at the right edge, to jump to where names begin with one.
+fn letters(mut v: ui.View<Msg>, s: State) {
+    let now = s.page().filter.letter
+    let h = std.num.min<f32>((s.h - BAR_H - 60.0 - s.foot()) / LETTERS.len().to_f32(), 19.0)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("letters", ui.Box { style: layer, w: .Fill, h: .Fill, justify: .End, align: .Center, pad: ui.Insets { top: BAR_H + 40.0, bottom: s.foot() } }) { mut v =>
+        v.col("all", ui.Box { w: .Fixed { pt: 22.0 } }) { mut v =>
+            for n in 0..LETTERS.len() {
+                let on = now == LETTERS[n]
+                let st = v.style(ui.Style { bg: .Some(if on { ink(ACCENT) } else { ui.Color.clear() }), hover_bg: .Some(if on { ink(ACCENT) } else { veil(0xffffff, 0.2) }), radius: 5.0 })
+                v.col_ix(n, ui.Box { style: st, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.Letter(LETTERS[n].clone()))
+                    v.describe(if on { ui.SELECTED } else { 0 }, "Names with ${LETTERS[n]}")
+                    line(mut v, "letter", LETTERS[n], std.num.min<f32>(h * 0.62, 11.0), ui.FACE_SEMIBOLD, if on { 0xffffff } else { MUTED })
+                }
+            }
+        }
+    }
+}
+
+fn empty_grid(mut v: ui.View<Msg>, s: State) {
+    let p = s.page()
+    let narrowed = !p.filter.only.is_empty() || !p.filter.letter.is_empty()
+    notice(mut v, s, "empty", "film.stack", "Nothing to show", if narrowed { "No title matches these filters." } else { "There is nothing here yet." }, if narrowed && !p.filter.only.is_empty() { .Some(.NoConditions) } else { .None }, "Show Everything")
+}
+
+// ---------------------------------------------------------------- the list
+
+/// The page's long list, as cards or as rows.
+fn item_grid(mut v: ui.View<Msg>, s: State, mut want: Wants, items: Vec<Item>) {
+    let p = s.page()
+    let g = p.cells(s.w)
+    let shape = if p.kind == .Detail { Shape.Poster } else { p.shape() }
+    let rows = g.rows(items.len())
+    let (first, last) = s.rows(rows, g.row_h)
+    v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: rows.to_f32() * g.row_h } }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * g.row_h })
+        for r in first..last {
+            if g.cols == 1 && g.row_h < 100.0 {
+                v.col_ix(r, ui.Box { h: .Fixed { pt: g.row_h }, pad: ui.Insets.xy(PAD - 8.0, 0.0) }) { mut v => item_row(mut v, s, mut want, items[r], r, g.row_h) }
+                continue
+            }
+            v.row_ix(r, ui.Box { h: .Fixed { pt: g.row_h }, gap: GAP, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+                for i in r * g.cols..std.num.min<u64>((r + 1) * g.cols, items.len()) {
+                    v.col_ix(i, ui.Box { w: .Fixed { pt: g.w } }) { mut v => card(mut v, s, mut want, items[i], shape, g.w) }
+                }
+            }
+        }
+    }
+}
+
+/// What a row begins with: its number where the order counts, else its picture.
+fn State.row_number(s: State, i: Item, n: u64) -> str {
+    let p = s.page()
+    if p.kind != .Detail || !p.item.is("MusicAlbum") { return "" }
+    let track = i.index_number ?? (n + 1).to_i64()
+    if (i.parent_index_number ?? 1) > 1 || (n > 0 && (p.items[p.items.len() - 1].parent_index_number ?? 1) > 1) { "${i.parent_index_number ?? 1}·$track" } else { "$track" }
+}
+
+/// One title of a list on a line: its picture or number, its names, what is known about it, and its menu.
+fn item_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, h: f32) {
+    let here = s.player.is_open() && s.player.item.id == i.id
+    let picks = s.is_picking() && i.can_pick()
+    let st = v.style(ui.Style { bg: .Some(if here || s.has_pick(i.id) { veil(ACCENT, 0.2) } else { ui.Color.clear() }), hover_bg: .Some(veil(0xffffff, 0.08)), radius: 9.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("row", ui.Box { style: st, h: .Fixed { pt: h - 2.0 }, gap: 12.0, align: .Center }) { mut v =>
+        let id = v.scope_id()
+        let over = v.hover_within(id)
+        if over { want.pointed = i.id.clone() }
+        // A song goes on with those after it.
+        v.on_click(if i.is("Audio") { .PlayHere(n) } else { .Open(i.id.clone()) })
+        v.describe(0, "${i.name}, ${i.card_detail()}")
+        let number = s.row_number(i, n)
+        if picks { v.col("pick-place", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => pick_mark(mut v, s.has_pick(i.id), 20.0) } }
+        if !number.is_empty() && !picks {
+            v.col("number", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if here { icon(mut v, "icon", if s.player.paused { "speaker.fill" } else { "speaker.wave.2.fill" }, 12.0, ACCENT_HOVER) } else if over { icon(mut v, "icon", "play.fill", 12.0, TEXT) } else { line(mut v, "text", number, 13.0, ui.FACE_TABULAR_MONO, FAINT) }
+            }
+        } else if number.is_empty() {
+            let side = h - 12.0
+            let shape = i.shape()
+            let w = match shape { .Still => (side * 16.0 / 9.0).round(), .Poster => (side / 1.5).round(), _ => side }
+            v.stack("art", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: side } }) { mut v =>
+                picture_box(mut v, s, mut want, "picture", i.art(shape), ui.Size { w, h: side }, 5.0, i.symbol())
+                if over && i.plays_from_card() && !picks {
+                    let dim = v.style(ui.Style { bg: .Some(veil(0x000000, 0.55)), radius: 5.0 })
+                    v.col("play", ui.Box { style: dim, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.on_click(if i.is("Audio") { .PlayHere(n) } else { .Play { id: i.id.clone(), resume: true } })
+                        v.describe(0, "Play ${i.name}")
+                        icon(mut v, "icon", "play.fill", 14.0, 0xffffff)
+                    }
+                }
+            }
+        }
+        v.col("words", ui.Box { gap: 0.0 }) { mut v =>
+            fill_line(mut v, "title", if i.is("Episode") { i.card_title() } else { i.name.clone() }, 13.0, ui.FACE_MEDIUM, if here { ACCENT_HOVER } else { TEXT })
+            let by = if i.is_program() { s.air_text(i) } else { i.card_detail() }
+            // Who made it goes without saying on their own record.
+            if !by.is_empty() && !(s.page().item.is("MusicAlbum") && by == s.page().item.artists()) { fill_line(mut v, "detail", by, 12.0, ui.FACE_REGULAR, MUTED) }
+        }
+        if s.w > 900.0 {
+            let more = s.row_facts(i)
+            if !more.is_empty() { let words = type_style(mut v, 12.0, ui.FACE_REGULAR, MUTED); v.text_box("facts", more, .Fixed { pt: std.num.min<f32>(s.w * 0.3, 340.0) }, .Fixed { pt: line_h(12.0) }, words) }
+        }
+        if i.is_program() && i.timer_id.is_some() { icon(mut v, "records", "record.circle.fill", 13.0, BAD) }
+        if i.user_data.is_favorite { icon(mut v, "loved", "heart.fill", 12.0, ACCENT) }
+        if i.user_data.played && !i.is_music() { icon(mut v, "seen", "checkmark", 11.0, MUTED) }
+        if i.seconds() > 0.0 && !i.is_program() {
+            let time = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(ink(MUTED)) })
+            v.text_box("length", if i.is_music() { clock_text(i.seconds()) } else { runtime_text(i.seconds()) }, .Fixed { pt: 58.0 }, .Fixed { pt: line_h(12.0) }, time)
+        }
+        // Its place is kept free, so nothing moves when the pointer comes.
+        v.stack("more", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v => if over && i.has_menu() { icon_button(mut v, "menu", "ellipsis", "More", IconLook { side: 28.0, size: 13.0, left: true }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }) } }
+    }
+}
+
+/// What a row says further to the right: the record of a song, the age rating and the score of a film.
+fn State.row_facts(s: State, i: Item) -> str {
+    if i.is_music() { return if s.page().item.is("MusicAlbum") { "" } else { (i.album ?? "").clone() } }
+    if i.is_program() { return (i.episode_title ?? "").clone() }
+    let score = if i.community_rating is .Some(x) { "★ ${one_decimal(x)}" } else { "" }
+    let video = i.is("Movie") || i.is("Series") || i.is("Episode") || i.is("Video")
+    if video { together([(i.official_rating ?? "").clone(), score]) } else { "" }
+}
+
+// ---------------------------------------------------------------- the guide
+
+const GUIDE_ROW: f32 = 58.0
+const SIGN_W: f32 = 168.0
+
+/// Channels down, time across. Everything in it lies on a line of its channel, as long as it lasts.
+fn guide_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    body(mut v, s, BAR_H + 14.0, 12.0) { mut v =>
+        grid_head(mut v, s)
+        guide_when(mut v, s)
+        guide_list(mut v, s, mut want)
+    }
+}
+
+/// Which time the guide shows.
+fn guide_when(mut v: ui.View<Msg>, s: State) {
+    let p = s.page()
+    let g = p.guide
+    v.row("when", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        v.stack("day", ui.Box { w: .Fixed { pt: SIGN_W - 6.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+            chip(mut v, "chip", "calendar", s.day_text(g.from), false, .Menu(.Days))
+            if p.menu == .Days {
+                // The same hour of the days the server usually knows.
+                let all: Vec<Choice> = [choice("Now", "", false, .GuideTo(s.wall))]
+                for d in 0..14i64 { let at = g.from + ((s.wall + s.zone) / 86400 - (g.from + s.zone) / 86400 + d) * 86400; all.push(choice(s.day_text(at), "", at == g.from, .GuideTo(at))) }
+                menu(mut v, move all, 210.0, s.h - 200.0, Anchor { w: 60.0, h: 30.0 })
+            }
+        }
+        icon_button(mut v, "earlier", "chevron.left", "Earlier", IconLook { side: 28.0, size: 12.0 }, .GuideTo(g.from - GUIDE_SPAN / 2))
+        icon_button(mut v, "later", "chevron.right", "Later", IconLook { side: 28.0, size: 12.0 }, .GuideTo(g.from + GUIDE_SPAN / 2))
+        if s.wall < g.from || s.wall >= g.from + GUIDE_SPAN { chip(mut v, "now", "", "Now", false, .GuideTo(s.wall)) }
+    }
+}
+
+fn guide_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let p = s.page()
+    let g = p.guide
+    let w = s.w - 2.0 * PAD - SIGN_W
+    let each = w / GUIDE_SPAN.to_f32()
+    if trouble(mut v, s, !g.channels.is_empty(), p.loading) { return }
+    if g.channels.is_empty() { empty_grid(mut v, s); return }
+    v.stack("times", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        for n in 0..(GUIDE_SPAN / GUIDE_STEP) {
+            let _ = v.paint_text(s.time_text(g.from + n * GUIDE_STEP), .{ at: ui.Rect.new(PAD + SIGN_W + n.to_f32() * GUIDE_STEP.to_f32() * each, 0.0, 70.0, 16.0), color: ink(MUTED), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+        }
+    }
+    let (first, last) = s.rows(g.channels.len(), GUIDE_ROW)
+    v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: g.channels.len().to_f32() * GUIDE_ROW } }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * GUIDE_ROW })
+        for r in first..last { v.row_ix(r, ui.Box { h: .Fixed { pt: GUIDE_ROW }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => guide_row(mut v, s, mut want, g.channels[r], w, each) } }
+    }
+}
+
+fn guide_row(mut v: ui.View<Msg>, s: State, mut want: Wants, c: Item, w: f32, each: f32) {
+    let g = s.page().guide
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(veil(0xffffff, 0.1)), radius: 8.0 })
+    v.row("channel", ui.Box { style: st, w: .Fixed { pt: SIGN_W - 6.0 }, h: .Fixed { pt: GUIDE_ROW - 4.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        let id = v.scope_id()
+        if v.hover_within(id) { want.pointed = c.id.clone() }
+        v.on_click(.Open(c.id.clone()))
+        v.describe(0, c.name)
+        picture_box(mut v, s, mut want, "sign", c.sign(), ui.Size { w: 56.0, h: 40.0 }, 6.0, "tv")
+        v.col("words", ui.Box { gap: 0.0 }) { mut v =>
+            fill_line(mut v, "name", c.name, 12.0, ui.FACE_MEDIUM, TEXT)
+            if c.channel_number is .Some(n) { fill_line(mut v, "number", n, 11.0, ui.FACE_REGULAR, FAINT) }
+        }
+        if c.user_data.is_favorite { icon(mut v, "loved", "heart.fill", 10.0, ACCENT) }
+    }
+    v.spacer("between", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+    let clip = v.style(ui.Style { clip_children: true })
+    let .Some(all) = g.shows.get_view(c.id) else { return }
+    v.row("shows", ui.Box { style: clip, w: .Fixed { pt: w }, h: .Fixed { pt: GUIDE_ROW - 4.0 } }) { mut v =>
+        let at = g.from
+        for n in 0..all.len() {
+            let i = all[n]
+            let from = std.num.max<i64>(unix(i.start_date ?? ""), at)
+            let to = std.num.min<i64>(unix(i.end_date ?? ""), g.from + GUIDE_SPAN)
+            if to <= from { continue }
+            if from > at { v.spacer("gap-$n", .Fixed { pt: (from - at).to_f32() * each }, .Fixed { pt: 1.0 }) }
+            at = to
+            let wide = (to - from).to_f32() * each
+            v.col_ix(n, ui.Box { w: .Fixed { pt: wide }, h: .Fill, pad: ui.Insets { right: 2.0 } }) { mut v => program_cell(mut v, s, mut want, i, wide - 2.0) }
+        }
+    }
+}
+
+fn program_cell(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, w: f32) {
+    let on = s.is_on(i)
+    let st = v.style(ui.Style { bg: .Some(if on { veil(ACCENT, 0.32) } else { veil(0xffffff, 0.14) }), hover_bg: .Some(if on { veil(ACCENT, 0.45) } else { veil(0xffffff, 0.24) }), radius: 6.0, clip_children: true, pad: ui.Insets.xy(8.0, 6.0) })
+    v.col("cell", ui.Box { style: st, w: .Fixed { pt: std.num.max<f32>(w, 1.0) }, h: .Fill }) { mut v =>
+        let id = v.scope_id()
+        if v.hover_within(id) { want.pointed = i.id.clone() }
+        v.on_click(.Open(i.id.clone()))
+        v.describe(0, "${i.name}, ${s.air_text(i)}")
+        // A short one has no room for words.
+        if w >= 40.0 {
+            v.row("top", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+                if i.timer_id.is_some() || i.series_timer_id.is_some() { icon(mut v, "records", "record.circle.fill", 10.0, BAD) }
+                fill_line(mut v, "name", i.name, 12.0, ui.FACE_MEDIUM, TEXT)
+            }
+            fill_line(mut v, "detail", i.episode_title ?? s.air_text(i), 11.0, ui.FACE_REGULAR, MUTED)
+        }
+    }
+}

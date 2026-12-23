@@ -1,0 +1,575 @@
+/// Pages made of rows: the list of them at the side, the rows in their groups, the bar that saves changes, and
+/// the questions they ask.
+namespace bloodfin
+
+const SIDE_W: f32 = 212.0
+const PANEL_W: f32 = 780.0
+/// Rows of one height, so those out of sight can be left out.
+const LINE_H: f32 = 56.0
+const MONO_H: f32 = 16.0
+const FACT_H: f32 = 34.0
+const FIELD_H: f32 = 30.0
+const FIELD_W: f32 = 300.0
+const SAVE_H: f32 = 56.0
+
+fn panel_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let p = s.page().panel
+    let side: f32 = if is_section(section_of(p.name)) { SIDE_W } else { 0.0 }
+    let w = std.num.min<f32>(s.w - side - 2.0 * PAD, PANEL_W)
+    let st = v.style(ui.Style { fade_enter: true })
+    let pad = ui.Insets { left: side + PAD, right: PAD, top: BAR_H + 16.0, bottom: s.foot() + (if p.asks_to_save() { SAVE_H + 30.0 } else { 36.0 }) }
+    v.scroll("page-${s.page().key}", ui.Box { style: st, w: .Fill, h: .Fill, gap: 10.0, pad }) { mut v =>
+        let has = s.has_docs(p)
+        v.row("head", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v =>
+            fill_line(mut v, "title", if has || is_section(p.name) { s.title_of(p) } else { "" }, 24.0, ui.FACE_BOLD, TEXT)
+        }
+        if has {
+            rows_view(mut v, s, mut want, s.rows_of(p), w)
+        } else if p.failed.is_empty() {
+            v.col("loading", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 260.0 }, align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 24.0) }
+        } else {
+            v.col("failed", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 260.0 }, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                icon(mut v, "icon", "exclamationmark.triangle", 30.0, FAINT)
+                centered(mut v, "why", p.failed, 13.0, ui.FACE_REGULAR, MUTED)
+                button(mut v, "again", .Plain, "", "Try Again", .Reload)
+            }
+        }
+    }
+    if side > 0.0 { side_list(mut v, s) }
+    if p.asks_to_save() && s.has_docs(p) { save_bar(mut v, s, side) }
+}
+
+/// Whether the bar with Save shows: something was changed, or the page makes something new.
+fn Panel.asks_to_save(p: Panel) -> bool { !p.changed.is_empty() || p.name.starts_with("new-") }
+
+// ---------------------------------------------------------------- the list at the side
+
+fn side_list(mut v: ui.View<Msg>, s: State) {
+    let here = section_of(s.page().panel.name)
+    // It starts under the top bar: that one is see-through, and rows would show behind its buttons.
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    let st = v.style(ui.Style { overlay: true, bg: .Some(ink(PANEL)) })
+    v.col("side-place", ui.Box { style: layer, w: .Fixed { pt: SIDE_W }, h: .Fill, pad: ui.Insets { top: BAR_H } }) { mut v =>
+    v.scroll("side", ui.Box { style: st, w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 1.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 6.0, bottom: 20.0 } }) { mut v =>
+        for (title, all) in s.sections() {
+            v.row("group-$title", ui.Box { h: .Fixed { pt: 30.0 }, align: .End, pad: ui.Insets { left: 9.0, bottom: 4.0 } }) { mut v => line(mut v, "title", title, 11.0, ui.FACE_SEMIBOLD, FAINT) }
+            for x in all {
+                let on = x.name == here
+                let one = v.style(ui.Style { bg: .Some(if on { veil(ACCENT, 0.28) } else { ui.Color.clear() }), hover_bg: .Some(if on { veil(ACCENT, 0.28) } else { veil(0xffffff, 0.08) }), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0) })
+                v.row("side-${x.name}", ui.Box { style: one, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+                    v.on_click(.Show { name: x.name.clone(), id: "" })
+                    v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), x.label)
+                    icon(mut v, "icon", x.symbol, 13.0, if on { TEXT } else { MUTED })
+                    fill_line(mut v, "label", x.label, 13.0, ui.FACE_REGULAR, TEXT)
+                }
+            }
+        }
+    }
+    }
+}
+
+// ---------------------------------------------------------------- rows
+
+/// Rows inside a frame of their own, together with those beside them.
+fn Row.is_framed(r: Row) -> bool { match r { .Line(_) | .Edit(_) | .Fact { .. } => true, _ => false } }
+
+/// Draws the rows. `y` runs along with where each is in the window: exactly for those of one height, about for
+/// the others, which are always drawn.
+fn rows_view(mut v: ui.View<Msg>, s: State, mut want: Wants, rows: Vec<Row>, w: f32) {
+    v.col("list", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        let y = s.page().list_y
+        let i: u64 = 0
+        while i < rows.len() {
+            if rows[i].is_framed() {
+                let end = i
+                while end < rows.len() && rows[end].is_framed() { end += 1 }
+                y = framed(mut v, s, mut want, rows, i, end, w, y)
+                i = end
+                continue
+            }
+            if rows[i] is .Text(_) {
+                let end = i
+                while end < rows.len() && rows[end] is .Text(_) { end += 1 }
+                mono(mut v, s, rows, i, end, w, y)
+                y += (end - i).to_f32() * MONO_H
+                i = end
+                continue
+            }
+            y = loose(mut v, s, mut want, rows[i], i, w, y)
+            i += 1
+        }
+    }
+}
+
+/// Whether something at `y` of height `h` is in the window or less than a window's height from it.
+fn State.is_near(s: State, y: f32, h: f32) -> bool { y + h > -s.h && y < 2.0 * s.h }
+
+fn framed(mut v: ui.View<Msg>, s: State, mut want: Wants, rows: Vec<Row>, from: u64, to: u64, w: f32, y: f32) -> f32 {
+    let at = y
+    let st = v.style(ui.Style { bg: .Some(ink(PANEL)), border_w: 1.0, border: .Some(veil(0xffffff, 0.14)), radius: 10.0 })
+    let rule = v.style(ui.Style { bg: .Some(veil(0xffffff, 0.13)) })
+    v.col_ix(from, ui.Box { style: st, w: .Fixed { pt: w } }) { mut v =>
+        // Rows left out, as one space.
+        let gone: f32 = 0.0
+        for i in from..to {
+            if i > from {
+                if gone > 0.0 { gone += 1.0 } else { v.row_at("rule", i, ui.Box { h: .Fixed { pt: 1.0 }, pad: ui.Insets.xy(14.0, 0.0) }) { mut v => v.rect("rule", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } }) } }
+                at += 1.0
+            }
+            match rows[i] {
+                .Line(x) => {
+                    if s.is_near(at, LINE_H) {
+                        if gone > 0.0 { v.spacer("gone-$i", .Fill, .Fixed { pt: gone }) }
+                        gone = 0.0
+                        line_row(mut v, s, mut want, x, i, w)
+                    } else { gone += LINE_H }
+                    at += LINE_H
+                }
+                .Fact { name, value } => {
+                    if gone > 0.0 { v.spacer("gone-$i", .Fill, .Fixed { pt: gone }) }
+                    gone = 0.0
+                    fact_row(mut v, name, value, i)
+                    at += FACT_H
+                }
+                .Edit(e) => {
+                    if gone > 0.0 { v.spacer("gone-$i", .Fill, .Fixed { pt: gone }) }
+                    gone = 0.0
+                    at += edit_row(mut v, s, e, i, w, at)
+                }
+                _ => {}
+            }
+        }
+        if gone > 0.0 { v.spacer("gone", .Fill, .Fixed { pt: gone }) }
+    }
+    at
+}
+
+fn fact_row(mut v: ui.View<Msg>, name: str, value: str, i: u64) {
+    v.row_ix(i, ui.Box { h: .Fixed { pt: FACT_H }, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        line(mut v, "name", name, 13.0, ui.FACE_REGULAR, MUTED)
+        let st = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Right), color: .Some(ink(TEXT)) })
+        v.text_box("value", value, .Fill, .Fixed { pt: line_h(13.0) }, st)
+    }
+}
+
+fn line_row(mut v: ui.View<Msg>, s: State, mut want: Wants, x: Line, i: u64, w: f32) {
+    let opens = !x.open.is_empty()
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if opens { veil(0xffffff, 0.06) } else { ui.Color.clear() }), radius: 9.0, pad: ui.Insets { left: 14.0, right: 10.0 } })
+    v.row_ix(i, ui.Box { style: st, h: .Fixed { pt: LINE_H }, gap: 12.0, align: .Center }) { mut v =>
+        if opens {
+            v.on_click(x.open[0].clone())
+            v.describe(0, x.title)
+        }
+        if x.picture is .Some(p) {
+            let wide = if p.w > p.h { 64.0f32 } else { 36.0f32 }
+            picture_box(mut v, s, mut want, "picture", x.picture, ui.Size { w: wide, h: 36.0 }, if x.symbol.starts_with("person") { 18.0 } else { 5.0 }, x.symbol)
+        } else if !x.symbol.is_empty() {
+            v.col("symbol", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", x.symbol, 15.0, if x.bad { BAD } else { MUTED }) }
+        }
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            fill_line(mut v, "title", x.title, 13.0, ui.FACE_MEDIUM, if x.bad { BAD } else { TEXT })
+            if !x.detail.is_empty() { fill_line(mut v, "detail", x.detail, 12.0, ui.FACE_REGULAR, MUTED) }
+            if x.part is .Some(part) { v.col("part", ui.Box { h: .Fixed { pt: 7.0 }, justify: .End }) { mut v => part_line(mut v, std.num.min<f32>(w * 0.5, 320.0), part.to_f32(), x.bad) } }
+        }
+        for n in 0..x.buttons.len() { knob_view(mut v, x.buttons[n], n) }
+        if x.tick is .Some(on) && !x.flip.is_empty() { switch_view(mut v, x.title, on, x.flip[0].clone()) }
+        if opens { icon(mut v, "more", "chevron.right", 11.0, FAINT) }
+    }
+}
+
+/// How much of something is done or used.
+fn part_line(mut v: ui.View<Msg>, w: f32, part: f32, bad: bool) {
+    let track = v.style(ui.Style { bg: .Some(veil(0xffffff, 0.3)), corners: .Capsule, clip_children: true })
+    let full = v.style(ui.Style { bg: .Some(ink(if bad { BAD } else { ACCENT })), corners: .Capsule })
+    v.stack("bar", ui.Box { style: track, w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 } }) { mut v =>
+        v.rect("full", ui.Box { style: full, w: .Fixed { pt: std.num.clamp<f32>(w * part, 3.0, w) }, h: .Fill })
+    }
+}
+
+/// A small button at the end of a row: its symbol, or its label when it has none.
+fn knob_view(mut v: ui.View<Msg>, k: Knob, n: u64) {
+    if k.symbol.is_empty() { button(mut v, "knob-$n", .Quiet, "", k.label, k.msg.clone()) } else { icon_button(mut v, "knob-$n", k.symbol, k.label, IconLook { side: 28.0, size: 13.0, left: true }, k.msg.clone()) }
+}
+
+fn switch_view(mut v: ui.View<Msg>, label: str, on: bool, move flip: Msg) {
+    v.stack("switch", ui.Box { w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 22.0 } }) { mut v =>
+        let st = v.style(ui.Style { font: ui.Font.sized(0.0, 0), bg: .Some(if on { ink(ACCENT) } else { ink(HOVER) }), hover_bg: .Some(if on { ink(ACCENT_HOVER) } else { ink(FAINT) }), corners: .Capsule })
+        v.button_box("hit", label, .Fill, .Fill, st, move flip)
+        v.describe_switch(on)
+        let disc = v.style(ui.Style { bg: .Some(ink(0xffffff)), corners: .Circle })
+        v.row("art", ui.Box { h: .Fill, align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0, 0.0) }) { mut v => v.rect("disc", ui.Box { style: disc, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 } }) }
+        v.decorative()
+    }
+}
+
+// ---------------------------------------------------------------- values
+
+/// How many lines `text` takes in `w` points, about.
+fn lines_in(mut v: ui.View<Msg>, text: str, size: f32, w: f32) -> f32 { std.num.max<f32>((v.measure_text(text, ui.Font.sized(size, ui.FACE_REGULAR)) / std.num.max<f32>(w - 12.0, 60.0)).ceil(), 1.0) }
+
+/// A value with what changes it. Answers how high the row is, about.
+fn edit_row(mut v: ui.View<Msg>, s: State, e: Edit, i: u64, w: f32, y: f32) -> f32 {
+    let room: f32 = match e.input { .Switch { .. } => 60.0, .Pick { .. } => 260.0, .Long(_) => 80.0, _ => FIELD_W + 20.0 }
+    let h: f32 = 22.0 + 18.0 + (if e.note.is_empty() { 0.0 } else { lines_in(mut v, e.note, 12.0, w - 28.0 - room) * line_h(12.0) })
+    v.row_ix(i, ui.Box { min_h: 44.0, gap: 16.0, align: .Center, pad: ui.Insets.xy(14.0, 7.0) }) { mut v =>
+        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+            para(mut v, "label", e.label, 13.0, ui.FACE_REGULAR, TEXT)
+            if e.input is .Long(text) && !text.is_empty() { let first = text.lines(); para(mut v, "now", if first.len() > 3 { "${first[0]}\n${first[1]}\n…" } else { text }, 12.0, ui.FACE_REGULAR, MUTED) }
+            if !e.note.is_empty() { para(mut v, "note", e.note, 12.0, ui.FACE_REGULAR, FAINT) }
+        }
+        match e.input {
+            .Switch { on, flip } => switch_view(mut v, e.label, on, flip.clone())
+            .Text { now, hint, how, secret } => entry(mut v, "field", e.label, now, hint, secret, FIELD_W, { move text => .Edit { path: e.path.clone(), how, text: move text } }, .Save)
+            .Long(_) => button(mut v, "edit", .Plain, "", "Edit…", .Write { path: e.path.clone(), title: e.label.clone() })
+            .Pick { now, of, how } => pick(mut v, s, "pick", e.label, now, of, s.page().panel.open == e.path, y > s.h * 0.5, .Choose(e.path.clone()), std.num.clamp<f32>(if y > s.h * 0.5 { y - BAR_H - 20.0 } else { s.h - y - 60.0 }, 150.0, 420.0)) { value => .Edit { path: e.path.clone(), how, text: value.clone() } }
+            .Folder(now) => {
+                v.row("folder", ui.Box { w: .Fixed { pt: FIELD_W }, gap: 8.0, align: .Center }) { mut v =>
+                    let st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(ink(MUTED)) })
+                    v.text_box("path", now, .Fill, .Fixed { pt: line_h(12.0) }, st)
+                    button(mut v, "choose", .Plain, "", "Choose…", .Ask(Question { title: e.label.clone(), label: "Use This Folder", blanks: [Blank { label: "Folder on the server", value: now.clone(), kind: .Folder }], then: [change(e.path, .Text, "{0}")] }))
+                }
+            }
+        }
+    }
+    std.num.max<f32>(h, 44.0)
+}
+
+fn small_field_style(empty: bool, secret: bool) -> ui.Style {
+    let look = field_style(FIELD_H, 13.0, if secret && !empty { ui.FACE_MONO } else { ui.FACE_REGULAR }, if empty || secret { ui.Color.clear() } else { ink(TEXT) })
+    ui.Style { bg: .Some(ink(BG)), hover_bg: .Some(ink(BG)), pressed_bg: .Some(ink(BG)), radius: 6.0, pad: ui.Insets.xy(9.0, (FIELD_H - line_h(13.0)) / 2.0), ..look }
+}
+
+/// A small text field called `label`, with `hint` in it while it is empty. Enter sends `enter`.
+fn entry(mut v: ui.View<Msg>, key: str, label: str, value: str, hint: str, secret: bool, w: f32, send: |move str| -> Msg, move enter: Msg) {
+    v.stack("$key-box", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: FIELD_H } }) { mut v =>
+        let st = v.style(small_field_style(value.is_empty(), secret))
+        v.field(key, label, value, ui.FieldSpec { h: .Fixed { pt: FIELD_H }, style: st }, { move text => send(move text) })
+        // Else VoiceOver, and any app that reads the screen, would get the secret itself.
+        if secret { v.describe(0, masked(value)) }
+        v.on_key(.Enter, ui.Mods {}, move enter)
+        let over = hint.clone()
+        if !value.is_empty() { over = ""; if secret { for _c in value.chars() { over.push("•") } } }
+        if !over.is_empty() {
+            v.row("over", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => fill_line(mut v, "text", over, 13.0, if secret && !value.is_empty() { ui.FACE_MONO } else { ui.FACE_REGULAR }, if value.is_empty() { FAINT } else { TEXT }) }
+            v.decorative()
+        }
+    }
+}
+
+/// With more choices than this there is a field to find one.
+const MANY: u64 = 14
+
+/// Where the field is that narrows down the choices of the value at `path`, when it has one.
+pub fn State.filter_id(s: State, path: str) -> Option<ui.Id> {
+    let rows = s.rows_of(s.page().panel)
+    let from: u64 = 0
+    for i in 0..rows.len() {
+        if !rows[i].is_framed() { from = i + 1; continue }
+        if rows[i] is .Edit(e) && e.path == path && e.input is .Pick { of, .. } {
+            return if of.len() > MANY { .Some(s.page_id().child("list").index(from).index(i).child("pick").child("menu").child("place").child("list").child("filter-row").child("filter-box").child("filter")) } else { .None }
+        }
+    }
+    .None
+}
+
+fn pick_button(mut v: ui.View<Msg>, label: str, shown: str, wide: f32, open: bool, move toggle: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ink(if open { HOVER } else { RAISED })), hover_bg: .Some(ink(HOVER)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 6.0, pad: ui.Insets.xy(10.0, 0.0) })
+    v.row("now", ui.Box { style: st, w: .Hug, h: .Fixed { pt: FIELD_H }, gap: 7.0, align: .Center }) { mut v =>
+        v.on_click(move toggle)
+        v.describe(if open { ui.EXPANDED } else { 0 }, "$label: $shown")
+        let words = type_style(mut v, 13.0, ui.FACE_REGULAR, TEXT)
+        v.text_box("text", shown, .Fixed { pt: wide }, .Fixed { pt: line_h(13.0) }, words)
+        icon(mut v, "icon", "chevron.up.chevron.down", 10.0, MUTED)
+    }
+}
+
+/// The names of `of` that have what was typed into the field above them, as choices.
+fn State.narrowed(s: State, of: Vec<(str, str)>, now: str, send: |str| -> Msg) -> Vec<Choice> {
+    let all: Vec<Choice> = []
+    let like = s.filter.trim().lower()
+    for (value, name) in of { if like.is_empty() || name.lower().contains(like) { all.push(choice(name, "", value == now, send(value))) } }
+    all
+}
+
+/// A button that shows what was chosen and opens the choices, `up` or down.
+fn pick(mut v: ui.View<Msg>, s: State, key: str, label: str, now: str, of: Vec<(str, str)>, open: bool, up: bool, move toggle: Msg, most_h: f32, send: |str| -> Msg) {
+    let shown = now.clone()
+    for (value, name) in of { if value == now { shown = name.clone(); break } }
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: FIELD_H } }) { mut v =>
+        let wide = std.num.min<f32>(v.measure_text(shown, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, 214.0)
+        pick_button(mut v, label, shown, wide, open, move toggle)
+        if open {
+            let all = s.narrowed(of, now) { value => send(value) }
+            let longest: f32 = 0.0
+            for (_, name) in of { longest = std.num.max<f32>(longest, name.str_width().to_f32()) }
+            menu_with(mut v, move all, std.num.clamp<f32>(longest * 7.2 + 60.0, 160.0, 380.0), most_h, Anchor { w: wide + 37.0, h: FIELD_H, up, left: true }, if of.len() > MANY { .Some(s.filter.clone()) } else { .None })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- rows without a frame
+
+/// Draws a row that stands alone and answers where the next one is.
+fn loose(mut v: ui.View<Msg>, s: State, mut want: Wants, r: Row, i: u64, w: f32, y: f32) -> f32 {
+    match r {
+        .Head(text) => {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 42.0 }, align: .End, pad: ui.Insets { left: 2.0, bottom: 8.0 } }) { mut v => line(mut v, "title", text, 14.0, ui.FACE_SEMIBOLD, TEXT) }
+            y + 42.0
+        }
+        .Note(text) => {
+            v.row_ix(i, ui.Box { pad: ui.Insets { left: 2.0, right: 2.0, top: 6.0, bottom: 8.0 } }) { mut v => para(mut v, "text", text, 12.0, ui.FACE_REGULAR, MUTED) }
+            y + 14.0 + lines_in(mut v, text, 12.0, w) * line_h(12.0)
+        }
+        .Tiles(all) => {
+            if all.is_empty() { return y }
+            // Lines of about the same length.
+            let most = std.num.max<u64>(((w + 10.0) / 114.0).to_u64(), 1)
+            let lines = (all.len() + most - 1) / most
+            let across = (all.len() + lines - 1) / lines
+            let each = std.num.min<f32>((w - 10.0 * (across - 1).to_f32()) / across.to_f32(), 190.0)
+            v.col_ix(i, ui.Box { gap: 10.0, pad: ui.Insets.xy(0.0, 10.0) }) { mut v =>
+                for n in 0..lines {
+                    v.row_ix(n, ui.Box { gap: 10.0 }) { mut v =>
+                        for t in n * across..std.num.min<u64>((n + 1) * across, all.len()) {
+                            let st = v.style(ui.Style { bg: .Some(ink(PANEL)), border_w: 1.0, border: .Some(veil(0xffffff, 0.14)), radius: 10.0, pad: ui.Insets.xy(14.0, 10.0) })
+                            v.col_ix(t, ui.Box { style: st, w: .Fixed { pt: each }, h: .Fixed { pt: 66.0 } }) { mut v =>
+                                fill_line(mut v, "number", all[t].0, 20.0, ui.FACE_SEMIBOLD, TEXT)
+                                fill_line(mut v, "what", all[t].1, 12.0, ui.FACE_REGULAR, MUTED)
+                            }
+                        }
+                    }
+                }
+            }
+            y + 10.0 + 76.0 * lines.to_f32()
+        }
+        .Buttons(all) => {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 52.0 }, gap: 8.0, align: .Center }) { mut v =>
+                for n in 0..all.len() { button(mut v, "knob-$n", if all[n].main { .Primary } else { .Plain }, all[n].symbol, all[n].label, all[n].msg.clone()) }
+            }
+            y + 52.0
+        }
+        .Sides(all) => {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 46.0 }, gap: 6.0, align: .Center }) { mut v =>
+                for (name, label) in all { chip(mut v, "side-$name", "", label, s.page().panel.side == name, .Side(name.clone())) }
+            }
+            y + 46.0
+        }
+        .Gallery(all) => gallery(mut v, s, mut want, all, i, w, y)
+        _ => y
+    }
+}
+
+fn gallery(mut v: ui.View<Msg>, s: State, mut want: Wants, all: Vec<Tile>, i: u64, w: f32, y: f32) -> f32 {
+    if all.is_empty() { return y }
+    // Tiles of different shapes beside each other share the height.
+    let h: f32 = if all.len() > 0 && all[0].shape == .Poster { 216.0 } else { 160.0 }
+    let lines: Vec<(u64, u64)> = []
+    let (from, x): (u64, f32) = (0, 0.0)
+    for n in 0..all.len() {
+        let one = all[n].width(h)
+        if x > 0.0 && x + one > w { lines.push((from, n)); from = n; x = 0.0 }
+        x += one + 14.0
+    }
+    lines.push((from, all.len()))
+    let pitch = h + 62.0
+    v.col_ix(i, ui.Box { pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        for n in 0..lines.len() {
+            let at = y + 8.0 + n.to_f32() * pitch
+            v.row_ix(n, ui.Box { h: .Fixed { pt: pitch }, gap: 14.0 }) { mut v => if s.is_near(at, pitch) { for t in lines[n].0..lines[n].1 { tile(mut v, s, mut want, all[t], t, h) } } }
+        }
+    }
+    y + 16.0 + pitch * lines.len().to_f32()
+}
+
+fn Tile.width(t: Tile, h: f32) -> f32 { if t.shape == .Still { (h * 16.0 / 9.0).round() } else { (h / 1.5).round() } }
+
+fn tile(mut v: ui.View<Msg>, s: State, mut want: Wants, t: Tile, n: u64, h: f32) {
+    let w = t.width(h)
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if t.open.is_empty() { ui.Color.clear() } else { veil(0xffffff, 0.14) }), radius: 9.0 })
+    v.col_ix(n, ui.Box { style: st, w: .Fixed { pt: w }, gap: 4.0 }) { mut v =>
+        if !t.open.is_empty() {
+            v.on_click(t.open[0].clone())
+            v.describe(0, "${t.label}, ${t.detail}")
+        }
+        let frame = v.style(ui.Style { bg: .Some(ink(PANEL)), radius: 8.0, clip_children: true })
+        v.col("frame", ui.Box { style: frame, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }) { mut v =>
+            let shown = false
+            if t.picture is .Some(p) {
+                want.pictures.push(p.clone())
+                if s.pictures.lookup(p.path) is .Some(x) {
+                    let (pw, ph) = fitted(x, w, h)
+                    v.image("image", ui.Size { w: pw, h: ph }, x.id)
+                    shown = true
+                }
+            }
+            if !shown { icon(mut v, "icon", t.symbol, 24.0, HOVER) }
+        }
+        v.row("under", ui.Box { gap: 2.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box { gap: 0.0 }) { mut v =>
+                fill_line(mut v, "label", t.label, 12.0, ui.FACE_MEDIUM, TEXT)
+                fill_line(mut v, "detail", t.detail, 11.0, ui.FACE_REGULAR, MUTED)
+            }
+            for k in 0..t.buttons.len() { knob_view(mut v, t.buttons[k], k) }
+        }
+    }
+}
+
+/// Lines of text in letters of one width, such as a log.
+fn mono(mut v: ui.View<Msg>, s: State, rows: Vec<Row>, from: u64, to: u64, w: f32, y: f32) {
+    let st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(ink(MUTED)) })
+    let bad = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MONO), color: .Some(ink(BAD)) })
+    let first = std.num.clamp<u64>((std.num.max<f32>(-s.h - y, 0.0) / MONO_H).to_u64() + from, from, to)
+    let last = std.num.clamp<u64>((std.num.max<f32>(2.0 * s.h - y, 0.0) / MONO_H).to_u64() + from, first, to)
+    v.col_ix(from, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: (to - from).to_f32() * MONO_H } }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: (first - from).to_f32() * MONO_H })
+        for i in first..last { if rows[i] is .Text(text) { v.text_box("text-$i", text, .Fill, .Fixed { pt: MONO_H }, if text.contains("] [ERR]") || text.contains("] [FTL]") { bad } else { st }) } }
+    }
+}
+
+// ---------------------------------------------------------------- saving
+
+fn save_bar(mut v: ui.View<Msg>, s: State, side: f32) {
+    let p = s.page().panel
+    let new = p.name.starts_with("new-")
+    v.col("save", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: side, bottom: s.foot() } }) { mut v =>
+        let st = v.style(ui.Style { overlay: true, bg: .Some(veil(RAISED, 0.85)), frost: 1.0, fade_enter: true, pad: ui.Insets.xy(PAD, 0.0) })
+        v.row("bar", ui.Box { style: st, w: .Fill, h: .Fixed { pt: SAVE_H }, gap: 8.0, align: .Center }) { mut v =>
+            fill_line(mut v, "text", if new { "" } else { "Changes aren't saved yet." }, 13.0, ui.FACE_REGULAR, MUTED)
+            if p.saving > 0 { spinner(mut v, "spin", 15.0) }
+            button(mut v, "discard", .Plain, "", if new { "Cancel" } else { "Discard" }, if new { .Back } else { .Discard })
+            button(mut v, "save", .Primary, "", p.save_label(), .Save)
+        }
+    }
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+}
+
+// ---------------------------------------------------------------- questions
+
+/// The question the user has to answer, over everything else.
+fn question(mut v: ui.View<Msg>, s: State) {
+    let .Some(q) = s.question else { return }
+    let dim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(veil(0x000000, 0.5)), fade_enter: true })
+    v.col("question", ui.Box { style: dim, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Enter, ui.Mods {}, .Answer)
+        let st = v.style(ui.Style { overlay: true, bg: .Some(ink(RAISED)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 14.0, pad: ui.Insets.all(22.0), shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.5 })
+        v.col("box", ui.Box { style: st, w: .Fixed { pt: 440.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+            v.col("words", ui.Box { gap: 6.0 }) { mut v =>
+                para(mut v, "title", q.title, 16.0, ui.FACE_SEMIBOLD, TEXT)
+                if !q.text.is_empty() { para(mut v, "text", folded(short(q.text, 600), 52), 13.0, ui.FACE_REGULAR, MUTED) }
+            }
+            for n in 0..q.blanks.len() { if q.blanks[n].only.is_empty() || q.blanks[n].only == q.blanks[0].value { blank_view(mut v, s, q.blanks[n], n) } }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                button(mut v, "no", .Plain, "", "Cancel", .Dismiss)
+                if q.bad { bad_button(mut v, "yes", q.label, .Answer) } else { button(mut v, "yes", .Primary, "", q.label, .Answer) }
+            }
+        }
+    }
+}
+
+/// The field of the question that gets the keyboard: the first one, or the one that narrows down the open choices.
+fn State.question_field(s: State) -> Option<ui.Id> {
+    let .Some(q) = s.question else { return .None }
+    let n = s.blank ?? 0
+    if n >= q.blanks.len() { return .None }
+    let at = ui.key("root").child("question").child("box").child("blank-$n")
+    match q.blanks[n].kind {
+        .Text | .Secret => .Some(at.child("field-box").child("field"))
+        .Folder => .Some(at.child("path").child("field-box").child("field"))
+        .Pick(of) => if s.blank.is_some() && of.len() > MANY { .Some(at.child("list").child("filter-row").child("filter-box").child("filter")) } else { .None }
+    }
+}
+
+/// The first `n` characters or so of a long text.
+/// `text` with line breaks in words of more than `most` characters, such as paths: the toolkit counts lines as if
+/// those broke anywhere, macOS breaks them after a slash, and a line too many wouldn't show.
+pub fn folded(text: str, most: u64) -> str {
+    let out = ""
+    // Since the last break, at `from`, there were `n` characters; the best place for the next is `cut`, after `before`.
+    let (from, cut, n, before) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0..text.len() {
+        if !text.is_char_boundary(i) { continue }
+        let c = text.byte(i)
+        if c == ' ' || c == '\n' {
+            out.push(text[from..i + 1])
+            from = i + 1
+            cut = from
+            n = 0
+            continue
+        }
+        if n == most {
+            if cut == from { cut = i; before = n }
+            out.push(text[from..cut])
+            out.push("\n")
+            from = cut
+            n -= before
+        }
+        n += 1
+        if c == '/' || c == '\\' || c == '-' || c == '_' || c == '.' { cut = i + 1; before = n }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+fn short(text: str, n: u64) -> str {
+    if text.len() <= n { return text.clone() }
+    let end = n
+    while !text.is_char_boundary(end) { end -= 1 }
+    "${text[0..end]}…"
+}
+
+fn bad_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ink(0xc4353a)), hover_bg: .Some(ink(0xd9484d)), pressed_bg: .Some(ink(0xd9484d)), radius: 8.0, pad: ui.Insets.xy(16.0, 0.0) })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        line(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, 0xffffff)
+    }
+}
+
+fn blank_view(mut v: ui.View<Msg>, s: State, b: Blank, n: u64) {
+    v.col("blank-$n", ui.Box { gap: 5.0 }) { mut v =>
+        line(mut v, "label", b.label, 12.0, ui.FACE_MEDIUM, MUTED)
+        match b.kind {
+            .Text => entry(mut v, "field", b.label, b.value, b.hint, false, 396.0, { move text => .Blank { n, text: move text } }, .Answer)
+            .Secret => entry(mut v, "field", b.label, b.value, b.hint, true, 396.0, { move text => .Blank { n, text: move text } }, .Answer)
+            .Pick(of) => {
+                let open = s.blank == .Some(n)
+                let shown = b.value.clone()
+                for (value, name) in of { if value == b.value { shown = name.clone(); break } }
+                let wide = std.num.min<f32>(v.measure_text(shown, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, 350.0)
+                pick_button(mut v, b.label, shown, wide, open, .ChooseBlank(n))
+                // In the dialog, not over it: what comes after it would show through.
+                if open { menu_panel(mut v, s.narrowed(of, b.value) { value => .Blank { n, text: value.clone() } }, 396.0, std.num.clamp<f32>(s.h * 0.4, 150.0, 260.0), if of.len() > MANY { .Some(s.filter.clone()) } else { .None }) }
+            }
+            .Folder => {
+                v.row("path", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    entry(mut v, "field", b.label, b.value, "The server's disks", false, 362.0, { move text => .Blank { n, text: move text } }, .Answer)
+                    icon_button(mut v, "up", "arrow.up", "Up one folder", IconLook { side: 28.0, size: 13.0, left: true }, .Blank { n, text: folder_above(b.value) })
+                }
+                let st = v.style(ui.Style { bg: .Some(ink(BG)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 8.0, clip_children: true })
+                v.scroll("folders-${s.folders.at}", ui.Box { style: st, h: .Fixed { pt: 200.0 }, pad: ui.Insets.all(5.0) }) { mut v =>
+                    let f = s.folders
+                    if f.loading { v.col("wait", ui.Box { h: .Fixed { pt: 180.0 }, align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 18.0) } }
+                    else if !f.error.is_empty() { para(mut v, "error", f.error, 12.0, ui.FACE_REGULAR, BAD) }
+                    else if f.list.is_empty() { para(mut v, "none", "No folder in here.", 12.0, ui.FACE_REGULAR, FAINT) }
+                    for i in 0..std.num.min<u64>(f.list.len(), 300) {
+                        let one = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(HOVER)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+                        v.row_ix(i, ui.Box { style: one, h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center }) { mut v =>
+                            v.on_click(.Blank { n, text: f.list[i].clone() })
+                            v.describe(0, f.list[i])
+                            icon(mut v, "icon", "folder", 12.0, MUTED)
+                            fill_line(mut v, "name", last_part(f.list[i]), 13.0, ui.FACE_REGULAR, TEXT)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The name of a folder on the server, or all of its path when it is a disk.
+fn last_part(path: str) -> str {
+    let parts = [x.clone() for x in path.replace("\\", "/").split("/") if !x.is_empty()]
+    if parts.len() < 2 { path.clone() } else { parts[parts.len() - 1].clone() }
+}

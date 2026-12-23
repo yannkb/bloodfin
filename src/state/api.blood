@@ -22,6 +22,8 @@ pub struct Request {
     method: str = "GET"
     path: str
     body: str = ""
+    /// What `body` is, "" for JSON. `image` stands for a picture in base64, the way the server takes them.
+    kind: str = ""
 }
 
 // ---------------------------------------------------------------- replies
@@ -34,7 +36,38 @@ pub struct ServerInfo {
 }
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
-pub struct User { id: str = "", name: str = "" }
+pub struct User { id: str = "", name: str = "", has_password: bool = true, primary_image_tag: Option<str> = .None, policy: Policy = Policy {}, configuration: Wishes = Wishes {} }
+
+/// What the server lets a user do.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Policy {
+    is_administrator: bool = false
+    enable_content_deletion: bool = false
+    enable_content_deletion_from_folders: Vec<str> = []
+    enable_content_downloading: bool = false
+    enable_collection_management: bool = false
+    enable_subtitle_management: bool = false
+    enable_lyric_management: bool = false
+    enable_live_tv_access: bool = true
+    enable_live_tv_management: bool = false
+    enable_remote_control_of_other_users: bool = false
+    sync_play_access: str = "None"
+}
+
+/// An administrator may do all of these, whatever else it says.
+pub fn Policy.collects(p: Policy) -> bool { p.is_administrator || p.enable_collection_management }
+
+pub fn Policy.records(p: Policy) -> bool { p.is_administrator || p.enable_live_tv_management }
+
+/// What a user chose for all their devices.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Wishes {
+    my_media_excludes: Vec<str> = []
+    latest_items_excludes: Vec<str> = []
+    hide_played_in_latest: bool = true
+    remember_audio_selections: bool = true
+    remember_subtitle_selections: bool = true
+}
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
 pub struct Login { user: User, access_token: str }
@@ -118,6 +151,24 @@ pub fn Request.login(user: str, password: str) -> Request {
 
 pub fn Request.logout() -> Request { Request { method: "POST", path: "/Sessions/Logout" } }
 
+pub fn Request.me() -> Request { Request { path: "/Users/Me" } }
+
+pub fn Request.wishes(uid: str) -> Request { Request.get("/DisplayPreferences/usersettings", [("userId", uid.clone()), ("client", "emby")]) }
+
+pub fn Request.people() -> Request { Request { path: "/Users/Public" } }
+
+pub fn Request.greeting() -> Request { Request { path: "/Branding/Configuration" } }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct ForgotBody { entered_username: str }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PinBody { pin: str }
+
+pub fn Request.make_pin(name: str) -> Request { Request.post("/Users/ForgotPassword", ForgotBody { entered_username: name.clone() }) }
+
+pub fn Request.use_pin(pin: str) -> Request { Request.post("/Users/ForgotPassword/Pin", PinBody { pin: pin.clone() }) }
+
 pub fn Request.quick_start() -> Request { Request { method: "POST", path: "/QuickConnect/Initiate" } }
 
 pub fn Request.quick_check(secret: str) -> Request { Request.get("/QuickConnect/Connect", [("secret", secret.clone())]) }
@@ -144,8 +195,27 @@ pub fn clock_text(seconds: f64) -> str {
 
 fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
+/// Seconds since 1970 for a time such as `2026-12-23T04:38:45.60Z`, or 0 when it is none.
+pub fn unix(iso: str) -> i64 {
+    if iso.len() < 19 { return 0 }
+    let (y, m, d) = (digits(iso, 0, 4), digits(iso, 5, 7), digits(iso, 8, 10))
+    if y < 1970 || m < 1 || m > 12 { return 0 }
+    // Counted from March, a leap day is the last of its year.
+    let from = if m > 2 { m - 3 } else { m + 9 }
+    let year = if m > 2 { y } else { y - 1 }
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * from + 2) / 5 + d - 1 - 719468
+    days * 86400 + digits(iso, 11, 13) * 3600 + digits(iso, 14, 16) * 60 + digits(iso, 17, 19)
+}
+
+fn digits(s: str, a: u64, b: u64) -> i64 {
+    let n: i64 = 0
+    for i in a..b { let c = s.byte(i); if c < '0' || c > '9' { return 0 }; n = n * 10 + (c - '0').to_i64() }
+    n
+}
+
 pub fn size_text(bytes: i64) -> str {
     let gb = bytes.to_f64() / 1073741824.0
+    if bytes < 1048576 { return "${(bytes + 512) / 1024} KB" }
     if gb >= 1.0 { "${one_decimal(gb)} GB" } else { "${(gb * 1024.0 + 0.5).to_u64()} MB" }
 }
 

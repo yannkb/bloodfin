@@ -1,0 +1,36 @@
+/// The song behind a page. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+fn on_a_show() -> State {
+    let s = in_a_list()
+    s.prefs.theme_songs = true
+    act(mut s, .OpenNamed { id: "show", name: "Show", kind: "Series" })
+    assert answer(mut s, "/Items/show?", 200, "{\"Id\":\"show\",\"Name\":\"Show\",\"Type\":\"Series\"}")
+    assert answer(mut s, "/Items/show/ThemeSongs", 200, "{\"OwnerId\":\"show\",\"Items\":[{\"Id\":\"song\",\"Type\":\"Audio\"}],\"TotalRecordCount\":1}")
+    let _ = s.tick()
+    s
+}
+
+test "a show's song goes on through its episodes and ends elsewhere" {
+    let s = on_a_show()
+    assert s.theme.id == "song"
+    act(mut s, .OpenNamed { id: "e", name: "Part", kind: "Episode" })
+    let _ = s.tick()
+    assert s.theme.id == "song"
+    assert answer(mut s, "/Items/e?", 200, "{\"Id\":\"e\",\"Name\":\"Part\",\"Type\":\"Episode\"}")
+    // Another song of the same show is no reason to start over.
+    assert answer(mut s, "/Items/e/ThemeSongs", 200, "{\"OwnerId\":\"show\",\"Items\":[{\"Id\":\"other\",\"Type\":\"Audio\"}],\"TotalRecordCount\":1}")
+    let _ = s.tick()
+    assert s.theme.id == "song"
+    act(mut s, .GoHome)
+    let _ = s.tick()
+    assert s.theme.id.is_empty()
+}
+
+test "a song makes room for what the user plays" {
+    let s = on_a_show()
+    s.pages[1].items = [clip("a")]
+    act(mut s, .PlayAt { id: "a", at: 0.0 })
+    let _ = s.tick()
+    assert s.player.item.id == "a" && s.theme.id.is_empty()
+}

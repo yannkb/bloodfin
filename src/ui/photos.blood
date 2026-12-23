@@ -1,0 +1,102 @@
+/// A photo over the whole window, and what can be done with it.
+namespace bloodfin
+
+/// How much larger one looked at closely is.
+const PHOTO_ZOOM: f32 = 2.5
+
+fn photo_stage(mut v: ui.View<Msg>, s: State, mut want: Wants) {
+    let x = s.photos
+    let i = x.items[x.at]
+    let n = x.items.len()
+    photo_keys(mut v)
+    want.pointed = i.id.clone()
+    // The ones next to it are fetched too, so that they are there when it is their turn.
+    for at in [x.at, (x.at + 1) % n, (x.at + n - 1) % n] { if x.items[at].photo(PHOTO_SIDE) is .Some(p) { want.pictures.push(p.clone()) } }
+    photo_picture(mut v, s, mut want, i)
+    v.rect("touch", ui.Box { w: .Fill, h: .Fill })
+    v.on_input { move e => match e.kind { .Down { button, clicks } => if button == .Left && clicks == 2 { .Send(.Photo(.Closer)) } else { .Pass }, _ => .Pass } }
+    if !x.buttons { return }
+
+    if n > 1 {
+        v.row("sides", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            disc_button(mut v, "previous", "chevron.left", "Previous (←)", .Photo(.Previous))
+            disc_button(mut v, "next", "chevron.right", "Next (→)", .Photo(.Next))
+        }
+    }
+    let st = v.style(ui.Style { pad: ui.Insets { left: if s.fullscreen { 18.0 } else { 84.0 }, right: 18.0, top: 9.0, bottom: 40.0 }, ..shade(s, 0.7, 0.0) })
+    v.row("top", ui.Box { style: st, w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+        icon_button(mut v, "back", "chevron.left", "Close (Esc)", IconLook {}, .Photo(.Close))
+        v.col("words", ui.Box { gap: 0.0 }) { mut v =>
+            fill_line(mut v, "title", i.name, 15.0, ui.FACE_SEMIBOLD, TEXT)
+            fill_line(mut v, "detail", together([if n > 1 { "${x.at + 1} of $n" } else { "" }, if i.premiere_date is .Some(d) { date_text(d) } else { "" }]), 12.0, ui.FACE_REGULAR, MUTED)
+        }
+        let loved = i.user_data.is_favorite
+        let o = IconLook { left: true }
+        if n > 1 { icon_button(mut v, "run", if x.runs { "pause.fill" } else { "play.fill" }, if x.runs { "Stop the slideshow (Space)" } else { "Slideshow (Space)" }, o, .Photo(.Run)) }
+        icon_button(mut v, "closer", if x.close { "minus.magnifyingglass" } else { "plus.magnifyingglass" }, if x.close { "All of it (double click)" } else { "Closer (double click)" }, o, .Photo(.Closer))
+        icon_button(mut v, "favorite", if loved { "heart.fill" } else { "heart" }, if loved { "Remove from favorites" } else { "Add to favorites" }, IconLook { on: loved, left: true }, .SetFavorite { id: i.id.clone(), on: !loved })
+        icon_button(mut v, "more", "ellipsis", "More", o, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })
+        icon_button(mut v, "fullscreen", if s.fullscreen { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, "Full Screen (F)", o, .Fullscreen)
+    }
+}
+
+fn photo_keys(mut v: ui.View<Msg>) {
+    let plain = ui.Mods {}
+    v.key(.Left, plain, .Photo(.Previous))
+    v.key(.Right, plain, .Photo(.Next))
+    v.key(.Up, plain, .Photo(.Previous))
+    v.key(.Down, plain, .Photo(.Next))
+    v.key(.Home, plain, .Photo(.First))
+    v.key(.End, plain, .Photo(.Last))
+    v.key(.Space, plain, .Photo(.Run))
+    v.key(.Enter, plain, .Photo(.Closer))
+    v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Photo(.Close))
+    for m in [plain, ui.Mods { shift: true }] { for lift in [0u32, 32] { v.key(.Char { ch: 'f' - lift }, m, .Fullscreen) } }
+}
+
+fn photo_picture(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item) {
+    let x = s.photos
+    let there: Option<Texture> = if i.photo(PHOTO_SIDE) is .Some(p) { s.pictures.lookup(p.path) } else { .None }
+    let .Some(t) = there else {
+        v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => if i.image_tags.contains("Primary") { spinner(mut v, "spin", 34.0) } else { icon(mut v, "none", "photo", 60.0, HOVER) } }
+        v.decorative()
+        return
+    }
+    let (w, h) = fitted(t, s.w, s.h)
+    let shown = t.id
+    let k: f32 = 1.0
+    if x.close {
+        k = PHOTO_ZOOM
+        // One with more to see takes its place once it is there.
+        if i.photo(PHOTO_CLOSE_SIDE) is .Some(p) {
+            want.pictures.push(p.clone())
+            if s.pictures.lookup(p.path) is .Some(large) { shown = large.id }
+        }
+    }
+    let (w2, h2) = (w * k, h * k)
+    // What doesn't fit moves the other way as the pointer crosses the window.
+    let (over_x, over_y) = (std.num.max<f32>(w2 - s.w, 0.0), std.num.max<f32>(h2 - s.h, 0.0))
+    let across = over_x * std.num.clamp<f32>(s.pointer_x / std.num.max<f32>(s.w, 1.0), 0.0, 1.0)
+    let down = over_y * std.num.clamp<f32>(s.pointer_y / std.num.max<f32>(s.h, 1.0), 0.0, 1.0)
+    let clip = v.style(ui.Style { clip_children: true })
+    // Set against its end, content larger than its frame sticks out at the start.
+    v.row("photo-${i.id}", ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: s.h }, justify: .End }) { mut v =>
+        v.col("across", ui.Box { w: .Fixed { pt: s.w + across }, h: .Fixed { pt: s.h }, justify: .End }) { mut v =>
+            v.col("down", ui.Box { w: .Fixed { pt: s.w + across }, h: .Fixed { pt: s.h + down }, pad: ui.Insets { left: std.num.max<f32>(s.w - w2, 0.0) / 2.0, top: std.num.max<f32>(s.h - h2, 0.0) / 2.0 } }) { mut v =>
+                let fade = v.style(ui.Style { fade_enter: true })
+                v.image_styled("image", ui.Size { w: w2, h: h2 }, shown, fade)
+            }
+        }
+    }
+    v.describe(0, i.name)
+}
+
+/// A round button that can be seen on any picture.
+fn disc_button(mut v: ui.View<Msg>, key: str, symbol: str, help: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(veil(0x000000, 0.5)), hover_bg: .Some(veil(0x000000, 0.75)), pressed_bg: .Some(ink(ACCENT)), corners: .Circle, fade_enter: true })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 46.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, help)
+        icon(mut v, "icon", symbol, 19.0, 0xffffff)
+    }
+}

@@ -1,0 +1,242 @@
+/// Live TV: what is on, the guide, and what is to be recorded.
+namespace bloodfin
+
+/// So much time the guide shows at once, and where its left edge may stand.
+pub const GUIDE_SPAN: i64 = 10800
+const GUIDE_STEP: i64 = 1800
+const CHANNELS_AT_ONCE: u64 = 100
+
+/// Something to be recorded, once or each time it is on.
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Timer {
+    id: str = ""
+    name: str = ""
+    channel_name: Option<str> = .None
+    program_id: Option<str> = .None
+    start_date: Option<str> = .None
+    end_date: Option<str> = .None
+    status: Option<str> = .None
+    series_timer_id: Option<str> = .None
+    record_any_channel: bool = false
+    record_any_time: bool = false
+    record_new_only: bool = false
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct Timers { items: Vec<Timer> = [] }
+
+/// Channels below each other, and beside each what it shows in the time from `from` on.
+pub struct Guide {
+    /// In seconds since 1970.
+    from: i64 = 0
+    channels: Vec<Item> = []
+    total: u64 = 0
+    /// By channel.
+    shows: Map<str, Vec<Item>> = Map.new()
+    /// The newest request for them.
+    asked: u64 = 0
+    /// More channels are on their way.
+    growing: bool = false
+}
+
+// ---------------------------------------------------------------- shelves
+
+fn State.program_shelves(s: State) -> Vec<Wanted> {
+    let uid = s.uid()
+    let out: Vec<Wanted> = [wanted("onnow", "On Now", .Still, Request.get("/LiveTv/Programs/Recommended", [("userId", uid.clone()), ("isAiring", "true"), ("limit", "24"), ("fields", "ChannelInfo"), ("enableTotalRecordCount", "false")]))]
+    let kinds: Vec<(str, str, Vec<(str, str)>)> = [
+        ("shows", "Shows", [("isSeries", "true"), ("isMovie", "false"), ("isSports", "false"), ("isKids", "false"), ("isNews", "false")]), ("movies", "Movies", [("isMovie", "true")])
+        ("sports", "Sports", [("isSports", "true")]), ("kids", "For Kids", [("isKids", "true")]), ("news", "News", [("isNews", "true")]),
+    ]
+    for (key, title, which) in kinds {
+        let all: Vec<(str, str)> = [("userId", uid.clone()), ("hasAired", "false"), ("sortBy", "StartDate"), ("limit", "24"), ("fields", "ChannelInfo"), ("enableTotalRecordCount", "false")]
+        for (n, v) in which { all.push((n.clone(), v.clone())) }
+        out.push(wanted("coming-$key", title, .Still, Request.get("/LiveTv/Programs", all)))
+    }
+    out
+}
+
+fn State.recording_shelves(s: State) -> Vec<Wanted> {
+    let uid = s.uid()
+    let out: Vec<Wanted> = [
+        wanted("active", "Recording Now", .Still, Request.get("/LiveTv/Recordings", [("userId", uid.clone()), ("isInProgress", "true"), ("limit", "24")]))
+        wanted("recorded", "Latest Recordings", .Still, Request.get("/LiveTv/Recordings", [("userId", uid.clone()), ("isInProgress", "false"), ("limit", "24")])),
+    ]
+    for (which, title) in [("isSeries", "Shows"), ("isMovie", "Movies"), ("isSports", "Sports"), ("isKids", "For Kids"), ("isNews", "News")] {
+        out.push(wanted("recorded-$which", title, .Still, Request.get("/LiveTv/Recordings", [("userId", uid.clone()), (which.clone(), "true"), ("isInProgress", "false"), ("limit", "24")])))
+    }
+    out.push(wanted("recorded-folders", "Folders", .Still, Request.get("/LiveTv/Recordings/Folders", [("userId", uid)])))
+    out
+}
+
+// ---------------------------------------------------------------- the guide
+
+fn State.load_guide(mut s: State, ix: u64) {
+    if s.pages[ix].guide.from == 0 { s.pages[ix].guide.from = s.wall / GUIDE_STEP * GUIDE_STEP }
+    s.pages[ix].guide.channels = []
+    s.pages[ix].loading = true
+    s.load_channels(ix, 0)
+}
+
+fn State.load_channels(mut s: State, ix: u64, start: u64) {
+    s.pages[ix].guide.growing = true
+    s.send(.Channels(s.pages[ix].key), Request.get("/LiveTv/Channels", [("userId", s.uid()), ("enableFavoriteSorting", "true"), ("startIndex", "$start"), ("limit", "$CHANNELS_AT_ONCE")]))
+}
+
+fn State.on_channels(mut s: State, page: u64, body: [u8]) -> bool {
+    let .Some(ix) = s.page_index(page) else { return true }
+    let .Some(r) = decoded<Items>(body) else { return false }
+    s.pages[ix].loading = false
+    s.pages[ix].guide.growing = false
+    for c in r.items { s.pages[ix].guide.channels.push(c.clone()) }
+    s.pages[ix].guide.total = if r.items.is_empty() { s.pages[ix].guide.channels.len() } else { r.total_record_count }
+    s.load_listings(ix)
+    true
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct ListingsBody { user_id: str, channel_ids: Vec<str>, min_end_date: str, max_start_date: str, sort_by: Vec<str>, enable_images: bool = false, enable_total_record_count: bool = false, fields: Vec<str> }
+
+/// Asks what the guide's channels show in the time it stands at.
+fn State.load_listings(mut s: State, ix: u64) {
+    let g = s.pages[ix].guide
+    if g.channels.is_empty() { return }
+    // One that ends right at the edge has nothing to show.
+    let body = ListingsBody {
+        user_id: s.uid(), channel_ids: [c.id.clone() for c in g.channels], min_end_date: iso_time(g.from + 1), max_start_date: iso_time(g.from + GUIDE_SPAN - 1), sort_by: ["StartDate"], fields: ["ChannelInfo"]
+    }
+    s.send(.Listings(s.pages[ix].key), Request.post("/LiveTv/Programs", body))
+    s.pages[ix].guide.asked = s.last_id
+}
+
+fn State.on_listings(mut s: State, id: u64, page: u64, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    if s.pages[ix].guide.asked != id { return }
+    let .Some(r) = decoded<Items>(body) else { return }
+    let all: Map<str, Vec<Item>> = Map.new()
+    for c in s.pages[ix].guide.channels {
+        let on = [i.clone() for i in r.items if i.channel_id is .Some(at) && at == c.id]
+        if !on.is_empty() { all.insert(c.id.clone(), move on) }
+    }
+    s.pages[ix].guide.shows = move all
+}
+
+/// Moves the guide to the time `to`.
+fn State.turn_guide(mut s: State, to: i64) {
+    let ix = s.top()
+    s.pages[ix].menu = .None
+    s.pages[ix].guide.from = to / GUIDE_STEP * GUIDE_STEP
+    s.load_listings(ix)
+}
+
+// ---------------------------------------------------------------- recording
+
+fn State.load_timers(mut s: State, ix: u64) {
+    let key = s.pages[ix].key
+    s.send(.Timers(key), Request.get("/LiveTv/Timers", [("isScheduled", "true")]))
+    s.send(.Repeats(key), Request.get("/LiveTv/SeriesTimers", [("sortBy", "SortName")]))
+}
+
+fn State.on_timers(mut s: State, page: u64, repeats: bool, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    s.pages[ix].loading = false
+    let .Some(r) = decoded<Timers>(body) else { return }
+    if repeats { s.pages[ix].repeats = r.items.clone(); return }
+    // One of a series that is left out shows as cancelled, so it can be put back.
+    s.pages[ix].timers = r.items.clone()
+}
+
+/// What is to be recorded, by day, and the series.
+pub fn State.schedule_rows(s: State, p: Page) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let day = ""
+    let may = s.me.policy.records()
+    for t in p.timers {
+        let at = unix(t.start_date ?? "")
+        let here = s.day_text(at)
+        if here != day { out.push(.Head(here.clone())); day = here }
+        let off = t.status == .Some("Cancelled")
+        let state = match t.status ?? "" { "Cancelled" => " · left out", "InProgress" => " · recording", "Completed" => " · done", "ConflictedNotOk" | "ConflictedOk" => " · no tuner is free then", "Error" => " · failed", _ => "" }
+        out.push(.Line(Line {
+            title: t.name.clone(), detail: "${s.time_text(at)} – ${s.time_text(unix(t.end_date ?? ""))} · ${t.channel_name ?? ""}$state", symbol: if t.series_timer_id.is_some() { "record.circle.fill" } else { "record.circle" }, bad: t.status == .Some("Error")
+            open: if may && !off { [show("timer", t.id)] } else { [] }
+            buttons: if !may { [] } else if off { [knob("Record it after all", "arrow.uturn.backward", .Record { id: (t.program_id ?? "").clone(), series: false })] } else { [knob("Cancel", "xmark.circle", warn("Cancel this recording?", t.name, "Cancel the Recording", call("DELETE", "/LiveTv/Timers/${t.id}", "It won't be recorded.")))] }
+        }))
+    }
+    if p.timers.is_empty() { out.push(.Note("Nothing is waiting to be recorded. Open a programme in the guide to record it.")) }
+    if !p.repeats.is_empty() { out.push(.Head("Series")) }
+    for t in p.repeats {
+        let facts: Vec<str> = [if t.record_new_only { "New episodes" } else { "All episodes" }, if t.record_any_channel { "on any channel" } else { "on ${t.channel_name ?? "its channel"}" }]
+        if !t.record_any_time { facts.push("at ${s.time_text(unix(t.start_date ?? ""))}") }
+        out.push(.Line(Line {
+            title: t.name.clone(), detail: std.text.join(facts, " "), symbol: "repeat.circle", open: if may { [show("series-timer", t.id)] } else { [] }
+            buttons: if may { [knob("Cancel", "xmark.circle", warn("Stop recording this series?", t.name, "Stop Recording", call("DELETE", "/LiveTv/SeriesTimers/${t.id}", "It won't be recorded any more.")))] } else { [] }
+        }))
+    }
+    out
+}
+
+/// Has a programme recorded, or every episode of its series. The server names the usual settings first.
+fn State.record(mut s: State, id: str, series: bool) {
+    s.close_menus()
+    s.send(.Defaults { series }, Request.get("/LiveTv/Timers/Defaults", [("programId", id.clone())]))
+}
+
+fn State.on_defaults(mut s: State, series: bool, body: [u8]) {
+    let page = if s.pages.is_empty() { 0 } else { s.page().key }
+    let request = Request { method: "POST", path: if series { "/LiveTv/SeriesTimers" } else { "/LiveTv/Timers" }, body: std.text.from_utf8_lossy(body) }
+    s.send(.Called { page, said: if series { "The series will be recorded." } else { "It will be recorded." }, missing: "", leave: false }, move request)
+}
+
+// ---------------------------------------------------------------- times
+
+/// `2026-12-23T04:38:45Z` for seconds since 1970.
+pub fn iso_time(at: i64) -> str {
+    let days = if at >= 0 { at / 86400 } else { (at - 86399) / 86400 }
+    let rest = at - days * 86400
+    let (y, m, d) = civil(days)
+    "$y-${two_digits(m.to_u64())}-${two_digits(d.to_u64())}T${two_digits((rest / 3600).to_u64())}:${two_digits((rest / 60 % 60).to_u64())}:${two_digits((rest % 60).to_u64())}Z"
+}
+
+/// The year, month and day so many days after the first of January 1970. The opposite of what `unix` does.
+fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+/// `20:15` where this Mac is.
+pub fn State.time_text(s: State, at: i64) -> str {
+    let m = (at + s.zone) / 60
+    "${m / 60 % 24}:${two_digits((m % 60).to_u64())}"
+}
+
+const WEEKDAYS: [str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// `Today`, `Tomorrow` or `Friday, 25 Dec`.
+pub fn State.day_text(s: State, at: i64) -> str {
+    let day = (at + s.zone) / 86400
+    let today = (s.wall + s.zone) / 86400
+    if day == today { return "Today" }
+    if day == today + 1 { return "Tomorrow" }
+    if day == today - 1 { return "Yesterday" }
+    let (_, m, d) = civil(day)
+    "${WEEKDAYS[(day % 7).to_u64()]}, $d ${MONTHS[(m - 1).to_u64()]}"
+}
+
+/// When a programme is on, such as `Today 20:15 – 21:45`.
+pub fn State.air_text(s: State, i: Item) -> str {
+    let (a, b) = (unix(i.start_date ?? ""), unix(i.end_date ?? ""))
+    if a == 0 { return "" }
+    let day = s.day_text(a)
+    "${if day == "Today" { "" } else { "$day " }}${s.time_text(a)}${if b > a { " – ${s.time_text(b)}" } else { "" }}"
+}
+
+/// Whether it is on now.
+pub fn State.is_on(s: State, i: Item) -> bool { i.is_program() && unix(i.start_date ?? "") <= s.wall && unix(i.end_date ?? "") > s.wall }

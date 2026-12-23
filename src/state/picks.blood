@@ -1,0 +1,121 @@
+/// Choosing several titles, and doing something with all of them.
+namespace bloodfin
+
+/// Requests of which each is about one title, and one word for all of them at the end.
+pub struct Batch { left: u64 = 0, all: u64 = 0, failed: u64 = 0, said: str = "", why: str = "" }
+
+/// Whether it can be one of several chosen titles.
+fn Item.can_pick(i: Item) -> bool { (i.is_playable() && !i.is_channel()) || i.is_list() || i.is("Photo") || i.is("PhotoAlbum") || i.is("Book") }
+
+/// Whether a click chooses instead of opening.
+pub fn State.is_picking(s: State) -> bool { !s.picks.is_empty() || s.cmd_down }
+
+pub fn State.has_pick(s: State, id: str) -> bool { in_list(s.picks, id).is_some() }
+
+/// Chooses a title, or no longer. True when that was what the click meant.
+fn State.pick(mut s: State, id: str) -> bool {
+    if !s.is_picking() { return false }
+    let .Some(i) = s.find(id) else { return false }
+    if !i.can_pick() { return false }
+    if s.shift_down && !s.picks.is_empty() { s.pick_up_to(id) } else if s.has_pick(id) { s.picks = without(s.picks, id) } else { s.add_pick(i) }
+    true
+}
+
+fn State.add_pick(mut s: State, i: Item) {
+    if s.has_pick(i.id) { return }
+    // More won't fit into one request.
+    if s.picks.len() >= SENT_MOST { s.toast("More than $SENT_MOST at once aren't possible."); return }
+    s.picks.push(i.clone())
+}
+
+/// Chooses all from the one chosen last up to this one.
+fn State.pick_up_to(mut s: State, id: str) {
+    let last = s.picks[s.picks.len() - 1].id.clone()
+    let all = s.list_with(id)
+    let (from, to): (Option<u64>, Option<u64>) = (.None, .None)
+    for n in 0..all.len() { if all[n].id == last { from = .Some(n) }; if all[n].id == id { to = .Some(n) } }
+    if from is .Some(a) && to is .Some(b) {
+        for n in std.num.min<u64>(a, b)..std.num.max<u64>(a, b) + 1 { if all[n].can_pick() { s.add_pick(all[n]) } }
+    } else if s.find(id) is .Some(i) { s.add_pick(i) }
+}
+
+/// The list or shelf of the page that has this title.
+fn State.list_with(s: State, id: str) -> Vec<Item> {
+    let p = s.page()
+    if in_list(p.items, id).is_some() { return p.items.clone() }
+    if in_list(p.episodes, id).is_some() { return p.episodes.clone() }
+    for x in p.shelves { if in_list(x.items, id).is_some() { return x.items.clone() } }
+    for x in p.groups { if in_list(x.items, id).is_some() { return x.items.clone() } }
+    for x in s.home.shelves { if in_list(x.items, id).is_some() { return x.items.clone() } }
+    for x in s.search.shelves { if in_list(x.items, id).is_some() { return x.items.clone() } }
+    []
+}
+
+/// Chooses all of the page's list that is here.
+fn State.pick_all(mut s: State) {
+    let p = s.page()
+    let all = if !p.items.is_empty() { p.items.clone() } else { p.episodes.clone() }
+    for i in all { if i.can_pick() && s.picks.len() < SENT_MOST { s.add_pick(i) } }
+}
+
+// ---------------------------------------------------------------- what to do with them
+
+fn State.pick_choices(s: State) -> Vec<Choice> {
+    let all = s.picks
+    let ids = std.text.join([i.id.clone() for i in all], ",")
+    let (plays, lists, songs, photos, books, videos) = (count_of(all, { i => i.is_playable() }), count_of(all, { i => i.is_list() }), count_of(all, { i => i.is_music() || i.is("MusicAlbum") || i.is("MusicArtist") }), count_of(all, { i => i.is("Photo") || i.is("PhotoAlbum") }), count_of(all, { i => i.is("Book") }), count_of(all, { i => among(["Movie", "Episode", "Video", "MusicVideo"], i.kind) }))
+    let n = all.len()
+    let page = s.page().item
+    let policy = s.me.policy
+    let out: Vec<Choice> = []
+    if plays == n {
+        out.push(pictured("play.fill", "Play", .PlayPicks(.All)))
+        if s.player.is_open() || s.remote.is_on() {
+            out.push(pictured("text.line.first.and.arrowtriangle.forward", "Play Next", .PlayPicks(.Next)))
+            out.push(pictured("text.append", "Play Last", .PlayPicks(.Last)))
+        }
+    }
+    if plays + lists == n { out.push(pictured("text.badge.plus", "Add to a Playlist…", .AddTo { ids: ids.clone(), playlist: true })) }
+    if policy.collects() && photos == 0 && !page.is("BoxSet") { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: ids.clone(), playlist: false })) }
+    if page.is("Playlist") {
+        let entries = std.text.join([escaped(i.playlist_item_id ?? "") for i in all if i.playlist_item_id.is_some()], ",")
+        if !entries.is_empty() { out.push(pictured("minus.circle", "Remove from This Playlist", call("DELETE", "/Playlists/${page.id}/Items?entryIds=$entries", "Removed."))) }
+    }
+    if page.is("BoxSet") && policy.collects() { out.push(pictured("minus.circle", "Remove from This Collection", call("DELETE", "/Collections/${page.id}/Items?ids=$ids", "Removed."))) }
+    if songs + photos == 0 {
+        out.push(pictured("checkmark.circle", "Mark as Watched", .Each { method: "POST", paths: [with_query("/UserPlayedItems/${i.id}", [("userId", s.uid())]) for i in all], said: "Marked as watched." }))
+        out.push(pictured("circle", "Mark as Unwatched", .Each { method: "DELETE", paths: [with_query("/UserPlayedItems/${i.id}", [("userId", s.uid())]) for i in all], said: "Marked as unwatched." }))
+    }
+    out.push(pictured("heart", "Add to Favorites", .Each { method: "POST", paths: [with_query("/UserFavoriteItems/${i.id}", [("userId", s.uid())]) for i in all], said: "Added to the favorites." }))
+    if policy.enable_content_downloading && plays + count_of(all, { i => i.is("Photo") }) + books == n { out.push(pictured("arrow.down.circle", "Download", .PlayPicks(.Download))) }
+    if policy.is_administrator {
+        if n > 1 && videos == n { out.push(pictured("arrow.triangle.merge", "Merge the Versions…", Msg.Ask(Question { title: "Make them one title?", text: "The $n titles you chose become versions of one film or episode. They can be split again.", label: "Merge", then: [call("POST", "/Videos/MergeVersions?ids=$ids", "They are one title now.")] }))) }
+        out.push(pictured("arrow.triangle.2.circlepath", "Refresh Metadata…", refresh_question(all)))
+    }
+    if policy.is_administrator || policy.enable_content_deletion { out.push(pictured("trash", "Delete…", warn("Delete ${if n == 1 { "“${all[0].name}”" } else { "these $n titles" }}?", "Their files are deleted from the server’s disk. This can't be undone.", "Delete", call("DELETE", "/Items?ids=$ids", "Deleted.")))) }
+    out
+}
+
+fn count_of(all: Vec<Item>, is_one: |Item| -> bool) -> u64 {
+    let n: u64 = 0
+    for i in all { if is_one(i) { n += 1 } }
+    n
+}
+
+/// Sends a request for each title, and says at the end how it went.
+fn State.send_each(mut s: State, method: str, paths: Vec<str>, said: str) {
+    if s.batch.left == 0 { s.batch = Batch {} }
+    s.batch.left += paths.len()
+    s.batch.all += paths.len()
+    s.batch.said = said.clone()
+    for p in paths { s.send(.Each, Request { method: method.clone(), path: p.clone() }) }
+}
+
+fn State.on_each(mut s: State, why: str) {
+    if !why.is_empty() { s.batch.failed += 1; s.batch.why = why.clone() }
+    s.batch.left -= std.num.min<u64>(s.batch.left, 1)
+    if s.batch.left > 0 { return }
+    let b = std.mem.replace(mut s.batch, Batch {})
+    if b.failed > 0 { s.toast("${b.failed} of ${b.all} didn't work. ${b.why}") } else { s.say(b.said) }
+    s.refresh_lists()
+}

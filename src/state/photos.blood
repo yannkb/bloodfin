@@ -1,0 +1,154 @@
+/// Photos one at a time, as large as the window lets them be, and as a slideshow.
+namespace bloodfin
+
+/// How long the buttons stay once the pointer rests.
+const PHOTO_BUTTONS: u64 = 3 * SECOND
+/// How long a slideshow waits for a picture that isn't there yet.
+const PHOTO_PATIENCE: u64 = 10 * SECOND
+/// How many a slideshow has at most.
+const PHOTO_MOST: u64 = 1000
+/// The longer side of a picture in pixels, and of one looked at closely.
+const PHOTO_SIDE: u32 = 2560
+const PHOTO_CLOSE_SIDE: u32 = 5000
+
+/// Open while there are any.
+pub struct Photos {
+    items: Vec<Item> = []
+    at: u64 = 0
+    /// The next one comes by itself, and when.
+    runs: bool = false
+    turn_at: u64 = 0
+    /// Until when the buttons show, and whether they do.
+    until: u64 = 0
+    buttons: bool = true
+    /// It is larger than the window, which follows the pointer over it.
+    close: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum PhotoKey { Next, Previous, First, Last, Run, Closer, Close }
+
+pub fn Photos.is_open(p: Photos) -> bool { !p.items.is_empty() }
+
+fn only_photos(all: Vec<Item>) -> Vec<Item> { [i.clone() for i in all if i.is("Photo")] }
+
+/// Those in the list or on the shelf that shows this one.
+fn State.photos_beside(s: State, id: str) -> Vec<Item> {
+    let p = s.page()
+    if in_list(p.items, id).is_some() { return only_photos(p.items) }
+    for x in p.shelves { if in_list(x.items, id).is_some() { return only_photos(x.items) } }
+    for x in s.home.shelves { if in_list(x.items, id).is_some() { return only_photos(x.items) } }
+    for x in s.search.shelves { if in_list(x.items, id).is_some() { return only_photos(x.items) } }
+    if s.find(id) is .Some(i) { only_photos([i]) } else { [] }
+}
+
+/// Shows a photo, from which the user can go on to those beside it.
+fn State.show_photo(mut s: State, id: str, runs: bool) {
+    s.close_menus()
+    s.open_photos(s.photos_beside(id), id, runs)
+    let p = s.page()
+    // Only a part of a long list is here yet.
+    if !s.photos.is_open() || !p.has_list() || p.items.len() >= p.total || in_list(p.items, id).is_none() { return }
+    let f = p.filter.clone()
+    f.types = "Photo"
+    s.send(.Photos(id.clone()), Request.items(s.uid(), f, 0, PHOTO_MOST))
+}
+
+fn State.open_photos(mut s: State, move all: Vec<Item>, id: str, runs: bool) {
+    let at: u64 = 0
+    for n in 0..all.len() { if all[n].id == id { at = n } }
+    s.photos = Photos { items: move all, at, runs, turn_at: s.now + s.photo_time(), until: s.now + PHOTO_BUTTONS }
+}
+
+/// Starts a slideshow of what is in a folder or an album, or with "" of what this page lists.
+fn State.start_slides(mut s: State, id: str, mixed: bool) {
+    s.close_menus()
+    let f = if id.is_empty() { s.page().filter.clone() } else { Filter { parent: id.clone() } }
+    f.types = "Photo"
+    // A library shows its folders, and the photos are in those.
+    f.recursive = true
+    if mixed { f.look.sort = .Random }
+    s.send(.Photos(""), Request.items(s.uid(), f, 0, PHOTO_MOST))
+}
+
+/// The photos asked for are here: the rest of those beside `id`, or a slideshow.
+fn State.on_photos(mut s: State, id: str, body: [u8]) {
+    let all = only_photos(titles_in(body) ?? [])
+    if id.is_empty() {
+        if all.is_empty() { s.say("There are no photos here."); return }
+        s.open_photos(move all, "", true)
+        return
+    }
+    if !s.photos.is_open() { return }
+    let here = s.photos.items[s.photos.at].id.clone()
+    for n in 0..all.len() {
+        if all[n].id != here { continue }
+        s.photos.items = move all
+        s.photos.at = n
+        return
+    }
+}
+
+fn State.photo_time(s: State) -> u64 { (std.num.max<f64>(s.prefs.slide_seconds, 1.0) * SECOND.to_f64()).to_u64() }
+
+fn State.turn_photo(mut s: State, n: u64) {
+    s.photos.at = n
+    s.photos.close = false
+    s.photos.turn_at = s.now + s.photo_time()
+}
+
+fn State.on_photo_key(mut s: State, k: PhotoKey) {
+    if !s.photos.is_open() { return }
+    let n = s.photos.items.len()
+    match k {
+        .Next => s.turn_photo((s.photos.at + 1) % n)
+        .Previous => s.turn_photo((s.photos.at + n - 1) % n)
+        .First => s.turn_photo(0)
+        .Last => s.turn_photo(n - 1)
+        .Run => {
+            s.photos.runs = !s.photos.runs
+            s.photos.turn_at = s.now + s.photo_time()
+        }
+        .Closer => s.photos.close = !s.photos.close
+        .Close => { s.photos = Photos {}; return }
+    }
+    // Pressed once more at the same place, a button must still be there.
+    if s.photos.buttons || k == .Run { s.photos.until = s.now + PHOTO_BUTTONS }
+}
+
+/// The pointer moved. True when that changes what shows.
+pub fn State.touch_photos(mut s: State) -> bool {
+    s.photos.until = s.now + PHOTO_BUTTONS
+    let news = !s.photos.buttons || s.photos.close
+    s.photos.buttons = true
+    news
+}
+
+/// All of a photo, its longer side at most `side` pixels.
+pub fn Item.photo(i: Item, side: u32) -> Option<Picture> {
+    let .Some(tag) = i.image_tags.lookup("Primary") else { return .None }
+    let all: Vec<(str, str)> = [("maxWidth", "$side"), ("maxHeight", "$side"), ("quality", "90"), ("format", "Jpg"), ("tag", tag.clone())]
+    .Some(Picture { path: with_query("/Items/${i.id}/Images/Primary", all), w: side, h: side, whole: true })
+}
+
+/// True when something in sight changed.
+fn State.tick_photos(mut s: State) -> bool {
+    if !s.photos.is_open() || s.player.fills() { return false }
+    let shows = s.photos.until > s.now || s.title_menu.is_some()
+    let changed = shows != s.photos.buttons
+    s.photos.buttons = shows
+    if s.photos.runs && s.photos.turn_at <= s.now && s.title_menu.is_none() && s.question.is_none() && !s.photos.close {
+        let next = (s.photos.at + 1) % s.photos.items.len()
+        let there = if s.photos.items[next].photo(PHOTO_SIDE) is .Some(p) { s.pictures.contains(p.path) } else { true }
+        if there || s.now >= s.photos.turn_at + PHOTO_PATIENCE { s.turn_photo(next); changed = true }
+    }
+    changed
+}
+
+fn Photos.next_tick(p: Photos, now: u64) -> Option<u64> {
+    if !p.is_open() { return .None }
+    let at: Option<u64> = if p.buttons { .Some(p.until) } else { .None }
+    // Past its time it waits for the next picture.
+    if p.runs { let turn = if p.turn_at > now { p.turn_at } else { now + SECOND / 4 }; at = .Some(std.num.min<u64>(at ?? turn, turn)) }
+    at
+}

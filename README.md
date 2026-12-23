@@ -10,26 +10,51 @@ It is an unofficial client, not part of the Jellyfin project.
 
 ## What it does
 
-- **Sign in** with a password or Quick Connect. The session is kept in the Keychain.
-- **Home**: Continue Watching, Next Up, and the latest titles of each library.
-- **Libraries**: sort by name, date added, release or rating; filter by genre, unwatched and favorites.
-- **Pages** for films, series, seasons, episodes and people. Search. Mark as watched or favorite.
-- **Player**: resume, audio and subtitle tracks (also separate subtitle files), subtitle size and timing,
-  speed, quality limit, previous and next episode, Skip Intro when the server knows where it is, full
-  screen, media keys. Progress goes to the server, so any other client can carry on from there.
-- **Unsteady connections**: a stream that breaks off resumes by itself once, then offers Try Again.
+- **Sign in** with a password or Quick Connect, or get a new password with a PIN. Several accounts, on one or more
+  servers, are kept in the Keychain.
+- **Home**: what to continue, Next Up, live TV and the latest titles, in the order the server keeps for all your apps.
+- **Libraries** of films, shows, music, music videos, books, photos, collections, playlists and live TV, each with its
+  own tabs, filters, orders and layouts. Search covers all of them.
+- **Pages** for every kind of title. A right click opens a menu with what can be done with it; ⌘-click chooses several.
+- **Player**: resume, audio and subtitle tracks, a second subtitle, their look and timing, speed, quality, chapters,
+  previews on the timeline, intros and credits to skip, the next episode without a gap, trailers, playback info, a window
+  that stays on top, a choice of sound device, media keys.
+- **Music**: a queue to rearrange, shuffle, repeat, lyrics, instant mixes, equal loudness, songs without gaps.
+- **Live TV**: channels, guide, recordings and series to record.
+- **Photos** full screen, as a slideshow too. **Books** open in the app the Mac has for them.
+- **Playlists and collections**: make, fill, sort and share them. **Downloads** go to the Downloads folder.
+- **Other devices**: play on them or let them play here, and watch together with others (SyncPlay).
+- **Editing**, for those who may: names, texts, pictures, subtitles, lyrics, identifying a title, merging versions.
+- **The server**, for administrators: what plays now, users, devices, activity, libraries, transcoding, tuners and guide,
+  recording, plugins, tasks, networking, keys, logs, backups, restart.
+- **Unsteady connections**: it reads up to 20 minutes ahead onto the disk when there is room. A stream that breaks off
+  resumes by itself once, then offers Try Again.
 
-Not there: music, live TV, photos, books, playlists, admin pages, remote control ("Play On"), SyncPlay,
-chapters, timeline previews, choice of audio device, HDR output.
+Not there: other languages than English, a light look, Chromecast, reading books and comics in the app itself, screen
+savers, game controllers, HDR output. A plugin with settings of its own design opens them in the browser as well.
 
-| Keys | |
+| Keys while a film plays | |
 | --- | --- |
-| Space or K, ← →, ⇧← ⇧→ | pause, back 10 s or forward 30 s, 5 s either way |
-| 0 to 9 | jump to that tenth |
+| Space or K, J L or ← →, ⇧← ⇧→ | pause, back 10 s or forward 30 s, 5 s either way |
+| 0 to 9, Home, End | jump to that tenth, to the start, to the end |
+| Page Up, Page Down, `,` `.` | next and previous chapter, one frame back or on |
 | ↑ ↓, M | volume, mute |
-| < >, S, P N | speed, skip the intro, previous and next episode |
+| < >, S, P N | speed, skip the intro, previous and next |
+| G, I, T | subtitles on or off, playback info, stay on top |
 | F or ⌃⌘F, Esc | full screen, close |
+
+| Keys elsewhere | |
+| --- | --- |
 | ⌘F, ⌘R, ⌘[, ⌘1 to ⌘9 | search, refresh, back, home and libraries |
+| ⌘, | settings and the server |
+| ⌘-click, ⇧-click, ⌘A | choose several titles |
+| Space, ⌘← ⌘→, ⌘↑ ⌘↓ | with music: pause, previous and next, volume |
+
+## How it plays
+
+mpv decodes on the graphics chip and draws straight into a layer of the window that lies behind the interface. The
+interface is drawn only when something in it changes, so a film doesn't redraw the window with each frame. Files are played
+as they are; the server converts only what is above the quality limit.
 
 ## Setup
 
@@ -45,7 +70,8 @@ scripts/bundle.sh --install    # also replaces /Applications/Bloodfin.app (the o
 After each rebuild macOS asks once whether the app may read its saved session, because a locally signed
 app counts as a new one. Choose Always Allow, or Deny and sign in again.
 
-Settings are in `~/Library/Application Support/Bloodfin/settings.json`. Only pictures are cached on disk.
+Settings are in `~/Library/Application Support/Bloodfin/settings.json`. On disk the app caches pictures and, while
+something plays, what it read ahead.
 
 ## Development
 
@@ -59,12 +85,14 @@ throwaway server: playing changes the watch history of the account.
 
 | Folder | What it does |
 | --- | --- |
-| `src/state/` | Decides, without any I/O: `app` holds the state and what changes it, `player` the same for playback, `api` the requests to the server and the shape of its replies |
-| `src/ui/` | Draws the state: `pages`, `stage` (the player) and `look` (shared parts) |
+| `src/state/` | Decides, without any I/O: `app` holds the state and what changes it, `replies` what the server's answers do, `api` and `items` the requests and the shape of titles, the rest one subject each |
+| `src/play/` | The same for playing: `player`, `queue`, `streams` (which file and tracks), `wire` (the live connection), `remote` (other devices), `party` (watching together) |
+| `src/panels/` | Settings, management and editing: pages of rows made from the server's JSON documents. `panel` is the machinery, `pages` says which documents a page needs, the rest are the pages |
+| `src/ui/` | Draws the state: `pages`, `library`, `title`, `music`, `photos`, `panel`, `stage` (the player) and `look` (shared parts) |
 | `src/io/` | Everything with an effect: `outside` (network, pictures, settings, Keychain), `mpv` (the player core) and `native` (bindings to `native/`) |
-| `native/` | C and Objective-C: `mpv.c` draws into a texture the UI shows, `net.m` does HTTP through URLSession, `mac.m` media keys, full screen, cursor and display sleep |
+| `native/` | C and Objective-C: `mpv.c` runs the player and draws its picture, `net.m` does HTTP, downloads and the live connection through URLSession, `mac.m` media keys, full screen, right clicks, dialogs for long texts, display sleep |
 
 `src/main.blood` ties them to a window. The state queues jobs, `outside.blood` carries them out once per turn
-of the loop, and native threads wake that loop through a pipe.
+of the loop, and native threads wake that loop with an event of the app.
 
 Tests sit next to what they test. Every file is in `namespace bloodfin`, whatever its folder.

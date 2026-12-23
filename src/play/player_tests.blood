@@ -95,9 +95,9 @@ test "a limit converts the stream from the same point" {
     assert waiting(s, "/Sessions/Playing/Stopped") == 1
     let ask = sent(s, "/PlaybackInfo")
     assert ask.contains("\"StartTimeTicks\":1000000000") && ask.contains("\"MaxStreamingBitrate\":3000000") && ask.contains("\"MediaSourceId\":\"v1\"") && ask.contains("\"AudioStreamIndex\":2")
-    let converted = FILE.replace("\"SupportsDirectPlay\":true", "\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/m/master.m3u8?x=1\"").replace("\"Index\":3,\"Type\":\"Subtitle\"", "\"Index\":3,\"Type\":\"Subtitle\",\"DeliveryMethod\":\"Encode\"")
+    let converted = FILE.replace("\"SupportsDirectPlay\":true", "\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/m/master.m3u8?d=My Mac&x=1\"").replace("\"Index\":3,\"Type\":\"Subtitle\"", "\"Index\":3,\"Type\":\"Subtitle\",\"DeliveryMethod\":\"Encode\"")
     assert answer(mut s, "/PlaybackInfo", 200, converted)
-    assert was_told(s, "load http://srv/videos/m/master.m3u8?x=1 start=100.000 aid=auto sid=no")
+    assert was_told(s, "load http://srv/videos/m/master.m3u8?d=My%20Mac&x=1 start=100.000 aid=auto sid=no")
     start_film(mut s, 6000.0)
     assert sent(s, "/Sessions/Playing").contains("\"PlayMethod\":\"Transcode\"")
     // The subtitle is part of the picture now, so turning it off needs another stream.
@@ -476,7 +476,7 @@ test "going on before the end uses what is open already" {
     let s = next_is_ready()
     s.outbox = []
     press(mut s, .Next)
-    assert s.player.item.id == "e3" && was_told(s, "playlist-next force") && !was_told(s, "stop") && waiting(s, "/PlaybackInfo") == 0
+    assert s.player.item.id == "e3" && was_told(s, "playlist-next weak") && !was_told(s, "stop") && waiting(s, "/PlaybackInfo") == 0
     // The end of the one before is no end of this one.
     s.on_news(.Ended { reason: .Stopped, message: "", at: 1760.0 })
     assert s.player.item.id == "e3" && s.player.is_open()
@@ -503,7 +503,7 @@ test "an episode that ends before the next is ready waits for the answers under 
     assert was_told(s, "load http://srv/Videos/e3/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag start=0.000 aid=1 sid=1")
 }
 
-const NEXT_FULL: str = "{\"Id\":\"e3\",\"Name\":\"Part 3\",\"Type\":\"Episode\",\"SeriesId\":\"s\",\"MediaSources\":[{\"Id\":\"v3\",\"MediaStreams\":[{\"Index\":1,\"Type\":\"Audio\",\"Language\":\"eng\"},{\"Index\":2,\"Type\":\"Audio\",\"Language\":\"fra\",\"Title\":\"Commentary\"},{\"Index\":3,\"Type\":\"Audio\",\"Language\":\"fra\"},{\"Index\":4,\"Type\":\"Subtitle\",\"Language\":\"eng\"}]}]}"
+const NEXT_FILE: str = "{\"PlaySessionId\":\"ps\",\"MediaSources\":[{\"Id\":\"v3\",\"MediaStreams\":[{\"Index\":1,\"Type\":\"Audio\",\"Language\":\"eng\"},{\"Index\":2,\"Type\":\"Audio\",\"Language\":\"fra\",\"Title\":\"Commentary\"},{\"Index\":3,\"Type\":\"Audio\",\"Language\":\"fra\"},{\"Index\":4,\"Type\":\"Subtitle\",\"Language\":\"eng\"}]}]}"
 
 test "a language chosen for one episode is looked for in the next" {
     let s = signed_in()
@@ -514,10 +514,34 @@ test "a language chosen for one episode is looked for in the next" {
     start_film(mut s, 1800.0)
     press(mut s, .Audio(2))
     plays_at(mut s, 1770.0)
-    // Lists don't tell an episode's tracks, so it is asked for first.
-    assert waiting(s, "/Items/e3/PlaybackInfo") == 0 && answer(mut s, "/Items/e3?", 200, NEXT_FULL)
+    // The server's answer tells the tracks. Playing the file as it is, choosing among them takes no other.
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, NEXT_FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    assert was_told(s, "follow http://srv/Videos/e3/stream?static=true&mediaSourceId=v3&playSessionId=ps start=0.000 aid=3 sid=no") && waiting(s, "/PlaybackInfo") == 0
+    // It lasts for more than one episode, also for whoever goes on early.
+    plays_at(mut s, 1799.9)
+    ends(mut s)
+    start_film(mut s, 1800.0)
+    assert answer(mut s, "adjacentTo=e3", 200, list_json([episode_json(3, 0), episode_json(4, 0)], 2))
+    s.outbox = []
+    press(mut s, .Next)
+    assert answer(mut s, "/Items/e4/PlaybackInfo", 200, NEXT_FILE) && answer(mut s, "/UserItems/e4/UserData", 200, left_json(0))
+    assert was_told(s, "load http://srv/Videos/e4/stream?static=true&mediaSourceId=v3&playSessionId=ps start=0.000 aid=3 sid=no")
+}
+
+test "what the server converts is asked for again in the chosen language" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([episode_json(2, 0)], 1))
+    act(mut s, .Play { id: "e2", resume: false })
+    assert answer(mut s, "adjacentTo=e2", 200, list_json([episode_json(2, 0), episode_json(3, 0)], 2))
+    assert answer(mut s, "/PlaybackInfo", 200, "{\"MediaSources\":[{\"Id\":\"v2\",\"DefaultAudioStreamIndex\":1,\"MediaStreams\":[{\"Index\":1,\"Type\":\"Audio\",\"Language\":\"eng\"},{\"Index\":2,\"Type\":\"Audio\",\"Language\":\"fra\"}]}],\"PlaySessionId\":\"ps\"}")
+    start_film(mut s, 1800.0)
+    press(mut s, .Audio(2))
+    press(mut s, .Next)
+    let converted = NEXT_FILE.replace("\"Id\":\"v3\"", "\"Id\":\"v3\",\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/e3/master.m3u8\"")
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, converted) && waiting(s, "/Items/e3/PlaybackInfo") == 1
     let request = sent(s, "/Items/e3/PlaybackInfo")
     assert request.contains("\"AudioStreamIndex\":3") && request.contains("\"SubtitleStreamIndex\":-1") && request.contains("\"MediaSourceId\":\"v3\"")
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, converted) && waiting(s, "/PlaybackInfo") == 0 && s.player.ready && s.player.way.audio == .Some(3)
 }
 
 // ---------------------------------------------------------------- parts, chapters and previews

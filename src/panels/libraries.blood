@@ -1,0 +1,243 @@
+/// Libraries: where their files are and how the server describes them.
+namespace bloodfin
+
+const KINDS: [(str, str, str); 8] = [
+    ("movies", "Movies", "film"), ("tvshows", "Shows", "tv"), ("music", "Music", "music.note"), ("musicvideos", "Music Videos", "music.note.tv"), ("homevideos", "Home Videos & Photos", "photo"),
+    ("books", "Books", "book"), ("boxsets", "Collections", "square.stack"), ("mixed", "Mixed Movies & Shows", "folder"),
+]
+
+fn kind_label(kind: str) -> (str, str) {
+    for (k, label, symbol) in KINDS { if k == kind { return (label.clone(), symbol.clone()) } }
+    ("Mixed", "folder")
+}
+
+/// Where the library this page is about is found among the documents.
+fn Panel.library(p: Panel) -> Option<str> {
+    let all = p.each("folders")
+    for i in 0..all.len() { if word(all[i], "Name") == p.id { return .Some("folders.$i") } }
+    .None
+}
+
+fn libraries_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Buttons([main_knob("New Library", "plus", show("new-library")), knob("Scan All", "arrow.triangle.2.circlepath", call("POST", "/Library/Refresh", "The scan has started."))])]
+    for f in p.each("folders") {
+        let (label, symbol) = kind_label(word(f, "CollectionType"))
+        let id = word(f, "PrimaryImageItemId")
+        let where_ = words_in(dig(f, ["Locations"], 0))
+        let doing = word(f, "RefreshStatus")
+        let part = amount(f, "RefreshProgress")
+        let more = if where_.len() > 1 { " and ${where_.len() - 1} more" } else { "" }
+        let detail = if doing == "Active" { "Scanning · ${part.round().to_u64()}%" } else { "$label · ${if where_.is_empty() { "no folder" } else { "${where_[0]}$more" }}" }
+        out.push(.Line(Line {
+            title: word(f, "Name"), detail: move detail, symbol, picture: if id.is_empty() { .None } else { picture(id, "Primary", "", 320, 180) }
+            part: if doing == "Active" { .Some(part / 100.0) } else { .None }, open: [show("library", word(f, "Name"))]
+            buttons: [knob("Scan", "arrow.triangle.2.circlepath", call("POST", refresh_path(word(f, "ItemId"), false, false), "The scan has started."))]
+        }))
+    }
+    out
+}
+
+/// Asks the server to look at a title again: for what is missing, or for everything anew.
+fn refresh_path(id: str, all: bool, images: bool) -> str {
+    let mode = if all { "FullRefresh" } else { "Default" }
+    "/Items/$id/Refresh?recursive=true&metadataRefreshMode=$mode&imageRefreshMode=$mode&replaceAllMetadata=${if all { "true" } else { "false" }}&replaceAllImages=${if images { "true" } else { "false" }}"
+}
+
+fn library_rows(p: Panel) -> Vec<Row> {
+    let .Some(at) = p.library() else { return [Row.Note("This library is gone.")] }
+    let id = p.str("$at.ItemId")
+    let kind = p.str("$at.CollectionType")
+    let (label, _) = kind_label(kind)
+    let name = escaped(p.id)
+    let o = "$at.LibraryOptions"
+    let out: Vec<Row> = [
+        Row.Fact { name: "Kind", value: move label }
+        Row.Buttons([
+            main_knob("Scan", "arrow.triangle.2.circlepath", call("POST", refresh_path(id, false, false), "The scan has started."))
+            knob("Look for Missing Metadata", "", call("POST", "/Items/$id/Refresh?recursive=true&metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata=false&replaceAllImages=false", "The server is looking."))
+            knob("Replace All Metadata", "", warn("Replace all metadata?", "What was edited by hand is lost, unless it is locked.", "Replace", call("POST", refresh_path(id, true, false), "The server is starting over.")))
+        ])
+        Row.Buttons([
+            // A new name makes this page about nothing, so it closes.
+            knob("Rename", "pencil", ask_text("Rename the library", "", "Rename", "Name", p.id, call_and_leave("POST", "/Library/VirtualFolders/Name?name=$name&newName={0}&refreshLibrary=true", "Renamed.")))
+            knob("Choose a Picture", "photo", Msg.PickFile(Call { requests: [Request { method: "POST", path: "/Items/$id/Images/Primary", body: "{0}", kind: "image" }], said: "The picture was changed." }))
+            knob("Remove Library", "trash", warn("Remove the library ${p.id}?", "The files stay where they are. What the server knows about them goes.", "Remove", call_and_leave("DELETE", "/Library/VirtualFolders?name=$name&refreshLibrary=true", "Removed.")))
+        ])
+        Row.Head("Folders"),
+    ]
+    for l in p.words("$at.Locations") {
+        out.push(.Line(Line { title: l.clone(), symbol: "folder", buttons: [knob("Take this folder out", "trash", warn("Take this folder out?", l, "Take Out", call("DELETE", "/Library/VirtualFolders/Paths?name=$name&path=${escaped(l)}&refreshLibrary=true", "Taken out.")))] }))
+    }
+    out.push(.Buttons([knob("Add a Folder", "plus", Msg.Ask(Question {
+        title: "Add a folder to ${p.id}", label: "Add This Folder", blanks: [Blank { label: "Folder on the server", kind: .Folder }]
+        then: [call("POST", "/Library/VirtualFolders/Paths?refreshLibrary=true", "Added.", "{\"Name\":${quoted(p.id)},\"PathInfo\":{\"Path\":\"{0}\"}}")]
+    }))]))
+
+    if kind == "boxsets" || kind == "playlists" { return out }
+    out.push(.Head("Library"))
+    out.push(p.switch("$o.Enabled", "Show this library", "Hidden from everyone when off."))
+    out.push(p.switch("$o.EnableRealtimeMonitor", "Notice changes at once", "Watches the folders instead of waiting for a scan. Not every network share can."))
+    if p.count("options.TypeOptions") > 0 {
+        out.push(p.pick("$o.PreferredMetadataLanguage", "Language", choices([c.clone() for c in p.each("cultures") if !word(c, "TwoLetterISOLanguageName").is_empty()], "TwoLetterISOLanguageName", "DisplayName", "The server's"), "For descriptions and artwork."))
+        out.push(p.pick("$o.MetadataCountryCode", "Country", choices(p.each("countries"), "TwoLetterISORegionName", "DisplayName", "The server's")))
+        out.push(p.pick("$o.AutomaticRefreshIntervalDays", "Refresh from the internet", [("0", "Never"), ("30", "Every 30 days"), ("60", "Every 60 days"), ("90", "Every 90 days")]))
+        out.push(p.switch("$o.SaveLocalMetadata", "Keep artwork beside the files"))
+    }
+    if kind == "homevideos" || kind == "" { out.push(p.switch("$o.EnablePhotos", "Show photos")) }
+    if kind == "movies" || kind.is_empty() { out.push(p.switch("$o.AutomaticallyAddToCollection", "Make collections by itself", "For films that belong together, once there are two.")) }
+    if kind == "tvshows" {
+        out.push(p.text("$o.SeasonZeroDisplayName", "Name for specials"))
+        out.push(p.switch("$o.EnableAutomaticSeriesGrouping", "Join shows spread over several folders"))
+        out.push(p.switch("$o.EnableEmbeddedEpisodeInfos", "Trust the season and number inside files", "More than those in their names."))
+    }
+    if kind != "music" && kind != "books" {
+        out.push(p.switch("$o.EnableEmbeddedTitles", "Trust titles inside files", "When nothing else gives a title."))
+        out.push(p.switch("$o.EnableEmbeddedExtrasTitles", "Also for extras"))
+        out.push(p.pick("$o.AllowEmbeddedSubtitles", "Subtitles inside files", [("AllowAll", "Use all"), ("AllowText", "Only text"), ("AllowImage", "Only pictures"), ("AllowNone", "Use none")]))
+    }
+    if kind == "music" || kind == "musicvideos" {
+        out.push(p.switch("$o.EnableLUFSScan", "Measure loudness", "Lets songs play equally loud. Scans take longer."))
+        out.push(p.switch("$o.PreferNonstandardArtistsTag", "Prefer the ARTISTS tag"))
+        out.push(p.switch("$o.UseCustomTagDelimiters", "Split artists and genres by characters"))
+        if p.is_on("$o.UseCustomTagDelimiters") { out.push(p.text("$o.DelimiterWhitelist", "Never split these", "Separated by commas.")) }
+    }
+    providers(mut out, p, o)
+    if kind == "music" || kind == "books" { return out }
+
+    out.push(.Head("Previews on the Timeline"))
+    out.push(p.switch("$o.EnableTrickplayImageExtraction", "Make them", "Small pictures of the whole length. Making them takes the server long."))
+    out.push(p.switch("$o.ExtractTrickplayImagesDuringLibraryScan", "Already while scanning", "Else a scheduled task makes them at night."))
+    out.push(p.switch("$o.SaveTrickplayWithMedia", "Keep them beside the files"))
+    out.push(.Head("Chapter Pictures"))
+    out.push(p.switch("$o.EnableChapterImageExtraction", "Make them"))
+    out.push(p.switch("$o.ExtractChapterImagesDuringLibraryScan", "Already while scanning"))
+    out
+}
+
+/// Where descriptions, artwork, subtitles and so on come from: which are used, and which is asked first.
+fn providers(mut out: Vec<Row>, p: Panel, o: str) {
+    ranked(mut out, p, "Subtitles From", names_of(p.each("options.SubtitleFetchers")), "$o.SubtitleFetcherOrder", "$o.DisabledSubtitleFetchers", false)
+    if p.count("options.SubtitleFetchers") > 0 {
+        let have = p.words("$o.SubtitleDownloadLanguages")
+        for c in p.each("cultures") {
+            let code = word(c, "ThreeLetterISOLanguageName")
+            if have.contains(code) { out.push(p.member("$o.SubtitleDownloadLanguages", code, "Download ${word(c, "DisplayName")}")) }
+        }
+        let rest = choices([c.clone() for c in p.each("cultures") if !have.contains(word(c, "ThreeLetterISOLanguageName"))], "ThreeLetterISOLanguageName", "DisplayName", "Choose")
+        out.push(field_row("$o.SubtitleDownloadLanguages", "Download another language", "", .Pick { now: "", of: move rest, how: .Put }))
+        out.push(p.switch("$o.RequirePerfectSubtitleMatch", "Only those made for exactly this file"))
+        out.push(p.switch("$o.SkipSubtitlesIfAudioTrackMatches", "Not when the sound is in that language"))
+        out.push(p.switch("$o.SkipSubtitlesIfEmbeddedSubtitlesPresent", "Not when the file has some"))
+        out.push(p.switch("$o.SaveSubtitlesWithMedia", "Keep them beside the files"))
+    }
+    ranked(mut out, p, "Lyrics From", names_of(p.each("options.LyricFetchers")), "$o.LyricFetcherOrder", "$o.DisabledLyricFetchers", false)
+    if p.count("options.LyricFetchers") > 0 { out.push(p.switch("$o.SaveLyricsWithMedia", "Keep them beside the files")) }
+    ranked(mut out, p, "Intros and Credits From", names_of(p.each("options.MediaSegmentProviders")), "$o.MediaSegmentProviderOrder", "$o.DisabledMediaSegmentProviders", false)
+    let savers = p.each("options.MetadataSavers")
+    if !savers.is_empty() {
+        out.push(.Head("Write Descriptions Beside the Files"))
+        for x in savers { out.push(p.member("$o.MetadataSavers", word(x, "Name"), word(x, "Name"))) }
+    }
+    if p.count("options.MetadataReaders") > 1 { ranked(mut out, p, "Read Descriptions Beside the Files", names_of(p.each("options.MetadataReaders")), "$o.LocalMetadataReaderOrder", "$o.DisabledLocalMetadataReaders", false) }
+
+    let set = p.each("$o.TypeOptions")
+    for t in p.each("options.TypeOptions") {
+        let kind = word(t, "Type")
+        let plural = match kind { "Series" => "Shows", "MusicArtist" => "Artists", "MusicAlbum" => "Albums", "Audio" => "Songs", "MusicVideo" => "Music Videos", _ => "${kind}s" }
+        // The library's own choices for this kind of title, or the place for new ones.
+        let at = set.len()
+        for i in 0..set.len() { if word(set[i], "Type") == kind { at = i } }
+        for (what, title) in [("MetadataFetcher", "$plural: Descriptions From"), ("ImageFetcher", "$plural: Artwork From"), ("SimilarItemProvider", "$plural: Similar Titles From")] {
+            let offered = p.each("options.TypeOptions")
+            let names: Vec<str> = []
+            for x in offered { if word(x, "Type") == kind { names = names_of(items_of(x, "${what}s")) } }
+            ranked(mut out, p, title, names, "$o.TypeOptions.$at.${what}Order", "$o.TypeOptions.$at.${what}s", true)
+        }
+    }
+}
+
+fn items_of(v: std.json.Value, name: str) -> Vec<std.json.Value> { members(dig(v, [name.clone()], 0)) }
+
+fn names_of(all: Vec<std.json.Value>) -> Vec<str> { [word(x, "Name") for x in all] }
+
+/// One switch for each of `names`, in the order the server asks them. `chosen` lists those used, or, unless
+/// `inside`, those not used.
+fn ranked(mut out: Vec<Row>, p: Panel, title: str, names: Vec<str>, order: str, chosen: str, inside: bool) {
+    if names.is_empty() { return }
+    let first = [n.clone() for n in p.words(order) if names.contains(n)]
+    let all = first.clone()
+    for n in names { if !first.contains(n) { all.push(n.clone()) } }
+    let used = p.words(chosen)
+    out.push(.Head(title.clone()))
+    for i in 0..all.len() {
+        let there = used.contains(all[i])
+        let buttons: Vec<Knob> = []
+        if i > 0 {
+            let next = [quoted(n) for n in all]
+            let above = next[i - 1].clone()
+            next[i - 1] = next[i].clone()
+            next[i] = move above
+            buttons.push(knob("Ask before the one above", "arrow.up", change(order, .Json, "[${std.text.join(next, ",")}]")))
+        }
+        out.push(.Line(Line { title: all[i].clone(), symbol: "${i + 1}.circle", tick: .Some(there == inside), flip: [change(chosen, if there { .Take } else { .Put }, all[i])], buttons: move buttons }))
+    }
+}
+
+// ---------------------------------------------------------------- a new one
+
+fn new_library_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [p.pick("draft.Type", "Kind", [(k.clone(), label.clone()) for (k, label, _) in KINDS if k != "boxsets"]), p.text("draft.Name", "Name"), Row.Head("Folders")]
+    let all = p.words("draft.Paths")
+    for i in 0..all.len() { out.push(.Line(Line { title: all[i].clone(), symbol: "folder", buttons: [knob("Remove", "trash", change("draft.Paths.$i", .Remove, ""))] })) }
+    out.push(.Buttons([knob("Add a Folder", "plus", Msg.Ask(Question { title: "Choose a folder", label: "Add This Folder", blanks: [Blank { label: "Folder on the server", kind: .Folder }], then: [change("draft.Paths", .Put, "{0}")] }))]))
+    out.push(.Note("Shows and films are found best with one folder each, named like the title. The rest can be set once the library is there."))
+    out
+}
+
+/// The library, with what the server suggests for its kind.
+fn new_library(p: Panel) -> Request {
+    let kinds: Vec<str> = []
+    for t in p.each("options.TypeOptions") {
+        let parts: Vec<str> = ["\"Type\":${quoted(word(t, "Type"))}"]
+        for what in ["MetadataFetcher", "ImageFetcher", "SimilarItemProvider"] {
+            let all = items_of(t, "${what}s")
+            parts.push("\"${what}s\":[${std.text.join([quoted(word(x, "Name")) for x in all if is_so(x, "DefaultEnabled")], ",")}]")
+            parts.push("\"${what}Order\":[${std.text.join([quoted(word(x, "Name")) for x in all], ",")}]")
+        }
+        parts.push("\"ImageOptions\":${std.json.encode(dig(t, ["DefaultImageOptions"], 0))}")
+        kinds.push("{${std.text.join(parts, ",")}}")
+    }
+    let savers = [quoted(word(x, "Name")) for x in p.each("options.MetadataSavers") if is_so(x, "DefaultEnabled")]
+    let folders = ["{\"Path\":${quoted(w)}}" for w in p.words("draft.Paths")]
+    let kind = p.str("draft.Type")
+    Request {
+        method: "POST", path: with_query("/Library/VirtualFolders", [("name", p.str("draft.Name").trim().clone()), ("collectionType", if kind == "mixed" { "" } else { kind }), ("refreshLibrary", "true")])
+        body: "{\"LibraryOptions\":{\"Enabled\":true,\"EnableRealtimeMonitor\":true,\"PathInfos\":[${std.text.join(folders, ",")}],\"MetadataSavers\":[${std.text.join(savers, ",")}],\"TypeOptions\":[${std.text.join(kinds, ",")}]}}"
+    }
+}
+
+// ---------------------------------------------------------------- what all libraries share
+
+fn display_rows(p: Panel) -> Vec<Row> { [
+    p.pick("metadata.UseFileCreationTimeForDateAdded", "New titles are dated", [("false", "When the server found them"), ("true", "When the file was made")])
+    p.switch("config.EnableFolderView", "Folders as a library", "Shows the plain folders beside the libraries.")
+    p.switch("config.DisplaySpecialsWithinSeasons", "Specials in the season they aired in")
+    p.switch("config.EnableGroupingMoviesIntoCollections", "Films of a collection as one"), p.switch("config.EnableGroupingShowsIntoCollections", "Shows of a collection as one")
+    p.switch("config.EnableExternalContentInSuggestions", "Suggest trailers and live TV too")
+] }
+
+fn metadata_rows(p: Panel) -> Vec<Row> { [
+    Row.Head("Preferred Language"), Row.Note("For descriptions and artwork. Each library can have its own.")
+    p.pick("config.PreferredMetadataLanguage", "Language", choices([c.clone() for c in p.each("cultures") if !word(c, "TwoLetterISOLanguageName").is_empty()], "TwoLetterISOLanguageName", "DisplayName"))
+    p.pick("config.MetadataCountryCode", "Country", choices(p.each("countries"), "TwoLetterISORegionName", "DisplayName"))
+    Row.Head("Chapters"), p.text("config.DummyChapterDuration", "Made-up chapters, every … seconds", "For files without chapters. 0 makes none.")
+    p.pick("config.ChapterImageResolution", "Size of chapter pictures", [("MatchSource", "As the video"), ("P2160", "2160p"), ("P1440", "1440p"), ("P1080", "1080p"), ("P720", "720p"), ("P480", "480p"), ("P360", "360p"), ("P240", "240p"), ("P144", "144p")])
+    Row.Head("Sorting"), p.text("config.SortRemoveWords", "Words ignored at the start of titles", "Separated by commas.")
+] }
+
+fn nfo_rows(p: Panel) -> Vec<Row> { [
+    Row.Note("NFO files hold descriptions beside the videos, for other programs such as Kodi. Each library says whether it writes them.")
+    p.pick("xbmcmetadata.UserId", "Write what was watched by", choices(p.each("users"), "Id", "Name", "Nobody"))
+    p.switch("xbmcmetadata.SaveImagePathsInNfo", "Write where artwork is"), p.switch("xbmcmetadata.EnablePathSubstitution", "Replace paths", "As set up on the server.")
+    p.switch("xbmcmetadata.EnableExtraThumbsDuplication", "Copy extra artwork for Kodi")
+] }

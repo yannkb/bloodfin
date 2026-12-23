@@ -1,0 +1,358 @@
+/// Editing what the server knows about a title: its words, pictures, subtitles, lyrics, and which title it is at all.
+namespace bloodfin
+
+fn State.title_docs(s: State, p: Panel) -> Vec<Doc> {
+    let uid = s.uid()
+    let item = doc("item", "/Items/${p.id}?userId=$uid")
+    match p.name {
+        "edit" => match s.title_side(p) {
+            "pictures" => {
+                let out = [item, doc("images", "/Items/${p.id}/Images")]
+                if !p.query.is_empty() { out.push(doc("found", "/Items/${p.id}/RemoteImages?type=${p.query}&limit=${p.most()}")) }
+                out
+            }
+            "subtitles" => {
+                let out = [item, doc("cultures", "/Localization/Cultures")]
+                if !p.query.is_empty() { out.push(doc("found", "/Items/${p.id}/RemoteSearch/Subtitles/${p.query}")) }
+                out
+            }
+            "lyrics" => {
+                let out = [item, doc("lyrics?", "/Audio/${p.id}/Lyrics")]
+                if !p.query.is_empty() { out.push(doc("found", "/Audio/${p.id}/RemoteSearch/Lyrics")) }
+                out
+            }
+            "identify" => {
+                let out = [item, doc("ids", "/Items/${p.id}/ExternalIdInfos"), draft("draft", "{\"Name\":\"\",\"Year\":null,\"ProviderIds\":{}}")]
+                if !p.query.is_empty() { out.push(Doc { name: "found", path: "/Items/RemoteSearch/${p.str("item.Type")}", body: p.query.clone() }) }
+                out
+            }
+            _ => [item, doc("editor", "/Items/${p.id}/MetadataEditor")]
+        }
+        "info" => [item]
+        _ => []
+    }
+}
+
+/// The side of the page that shows. Whoever may only look after subtitles or lyrics sees just these.
+fn State.title_side(s: State, p: Panel) -> str {
+    if s.me.policy.is_administrator { return p.side.clone() }
+    if s.find(p.id) is .Some(i) && i.is_music() { "lyrics" } else { "subtitles" }
+}
+
+fn State.title_title(s: State, p: Panel) -> str { p.str("item.Name") }
+
+fn State.title_rows(s: State, p: Panel) -> Vec<Row> {
+    if p.name == "info" { return info_rows(p) }
+    let kind = p.str("item.Type")
+    if !s.me.policy.is_administrator { return if kind == "Audio" { lyrics_rows(p) } else { track_rows(p) } }
+    let sides: Vec<(str, str)> = [("", "Details"), ("pictures", "Pictures")]
+    match kind { "Movie" | "Series" | "BoxSet" | "Person" | "MusicAlbum" | "MusicArtist" | "MusicVideo" | "Book" | "Trailer" => sides.push(("identify", "Identify")), _ => {} }
+    match kind { "Movie" | "Episode" | "Video" | "MusicVideo" => sides.push(("subtitles", "Subtitles")), "Audio" => sides.push(("lyrics", "Lyrics")), _ => {} }
+    let out: Vec<Row> = [Row.Sides(move sides)]
+    let rest = match p.side { "pictures" => picture_rows(p), "subtitles" => track_rows(p), "lyrics" => lyrics_rows(p), "identify" => identify_rows(p), _ => detail_rows(p) }
+    for r in move rest { out.push(move r) }
+    out
+}
+
+// ---------------------------------------------------------------- details
+
+/// What the server reads when a title is changed. It empties those it isn't told, and fails over some of the rest,
+/// such as the previews on the timeline.
+const TITLE_FIELDS: [str; 43] = [
+    "Id", "Type", "Name", "OriginalTitle", "OriginalLanguage", "ForcedSortName", "Overview", "Taglines", "Status", "AirTime", "AirDays", "DisplayOrder", "SeriesName", "Album", "AlbumArtists", "ArtistItems", "ParentIndexNumber"
+    "IndexNumber", "AirsBeforeSeasonNumber", "AirsAfterSeasonNumber", "AirsBeforeEpisodeNumber", "ProductionYear", "PremiereDate", "EndDate", "DateCreated", "RunTimeTicks", "CommunityRating", "CriticRating", "OfficialRating"
+    "CustomRating", "Genres", "Studios", "Tags", "ProductionLocations", "People", "ProviderIds", "LockData", "LockedFields", "PreferredMetadataLanguage", "PreferredMetadataCountryCode", "AspectRatio", "Video3DFormat", "Height",
+]
+
+/// The title with all that was changed about it, for the server.
+fn edited_title(p: Panel) -> Request {
+    let out: Vec<str> = []
+    for f in TITLE_FIELDS {
+        let v = p.value("item.$f")
+        if !v.is_null() { out.push("${quoted(f)}:${std.json.encode(v)}") }
+        // Without its days a show keeps its hour.
+        else if f == "AirDays" { out.push("\"AirDays\":[]") }
+    }
+    Request { method: "POST", path: "/Items/${p.id}", body: "{${std.text.join(out, ",")}}" }
+}
+
+fn detail_rows(p: Panel) -> Vec<Row> {
+    let kind = p.str("item.Type")
+    let out: Vec<Row> = [p.text("item.Name", "Title"), p.text("item.OriginalTitle", "Original title"), p.text("item.ForcedSortName", "Sort as"), p.long("item.Overview", "Description")]
+    if !p.str("item.Path").is_empty() { out.push(.Fact { name: "File", value: p.str("item.Path") }) }
+    if kind == "Movie" || kind == "Trailer" { out.push(single_row(p, "item.Taglines", "Tagline")) }
+    if kind == "Book" { out.push(p.text("item.SeriesName", "Series")) }
+    if kind == "Series" { out.push(p.pick("item.Status", "Status", [("Continuing", "Continuing"), ("Ended", "Ended"), ("Unreleased", "Not released yet")])) }
+    if kind == "Audio" || kind == "MusicVideo" || kind == "MusicAlbum" { out.push(names_row(p, "item.AlbumArtists", "Album artists")) }
+    if kind == "Audio" || kind == "MusicVideo" { out.push(names_row(p, "item.ArtistItems", "Artists")); out.push(p.text("item.Album", "Album")) }
+    if kind == "Episode" { out.push(p.text("item.ParentIndexNumber", "Season")) }
+    if kind == "Episode" || kind == "Season" || kind == "Audio" { out.push(p.text("item.IndexNumber", match kind { "Episode" => "Episode", "Season" => "Season", _ => "Track" })) }
+    if kind == "Episode" && p.str("item.ParentIndexNumber") == "0" {
+        out.push(.Head("Where This Special Belongs"))
+        out.push(p.text("item.AirsAfterSeasonNumber", "After season"))
+        out.push(p.text("item.AirsBeforeSeasonNumber", "Before season"))
+        out.push(p.text("item.AirsBeforeEpisodeNumber", "Before episode"))
+    }
+    // A person has no ratings and genres, and what is about its making.
+    let person = kind == "Person"
+    out.push(.Head(if person { "Dates" } else { "Dates and Ratings" }))
+    out.push(p.text("item.ProductionYear", if person { "Year of birth" } else { "Year" }))
+    out.push(p.day("item.PremiereDate", if person { "Born" } else { "Released" }))
+    if kind == "Series" || person { out.push(p.day("item.EndDate", if person { "Died" } else { "Ended" })) }
+    if person { out.push(single_row(p, "item.ProductionLocations", "Place of birth")) }
+    out.push(p.day("item.DateCreated", "Added"))
+    if !person {
+        out.push(p.text("item.CommunityRating", "Rating by viewers", "0 to 10."))
+        if kind == "Movie" || kind == "Trailer" { out.push(p.text("item.CriticRating", "Rating by critics", "0 to 100.")) }
+        let ages = choices([r.clone() for r in p.each("editor.ParentalRatingOptions")], "Name", "Name", "None")
+        out.push(p.pick("item.OfficialRating", "Age rating", ages))
+        out.push(p.pick("item.CustomRating", "Own age rating", ages, "Counts instead of the other one."))
+    }
+
+    out.push(.Head("About"))
+    if !person {
+        out.push(p.text("item.Genres", "Genres", "Separated by commas."))
+        out.push(names_row(p, "item.Studios", if kind == "Series" { "Networks" } else { "Studios" }))
+    }
+    out.push(p.text("item.Tags", "Tags", "Separated by commas."))
+    let languages = [c.clone() for c in p.each("editor.Cultures") if !word(c, "TwoLetterISOLanguageName").is_empty()]
+    let film = among(["Movie", "Episode", "Video", "MusicVideo", "Trailer"], kind)
+    if film || kind == "Series" { out.push(p.pick("item.OriginalLanguage", "Original language", choices(languages, "TwoLetterISOLanguageName", "DisplayName", "Not known"))) }
+    if film { out.push(p.pick("item.Video3DFormat", "3D", [("", "No"), ("HalfSideBySide", "Side by side, half width"), ("FullSideBySide", "Side by side"), ("HalfTopAndBottom", "Above each other, half height"), ("FullTopAndBottom", "Above each other"), ("MVC", "MVC")])) }
+    if kind == "Series" {
+        out.push(p.text("item.AirTime", "Airs at"))
+        for d in DAYS { out.push(p.member("item.AirDays", d, "Airs on ${d}s")) }
+    }
+    if kind == "Series" { out.push(p.pick("item.DisplayOrder", "Order of episodes", [("", "As aired"), ("originalAirDate", "First aired"), ("absolute", "Absolute"), ("dvd", "DVD"), ("digital", "Digital"), ("storyArc", "Story arc"), ("production", "Production"), ("tv", "TV")])) }
+
+    if !person && kind != "BoxSet" { people_rows(mut out, p) }
+    let ids = p.each("editor.ExternalIdInfos")
+    if !ids.is_empty() {
+        out.push(.Head("Known Elsewhere As"))
+        for x in ids { out.push(p.text("item.ProviderIds.${word(x, "Key")}", site_name(x))) }
+    }
+    out.push(.Head("Keeping These Changes"))
+    out.push(p.switch("item.LockData", "Lock everything", "The server then never changes this title again."))
+    if !p.is_on("item.LockData") {
+        for f in ["Name", "Overview", "Genres", "OfficialRating", "Cast", "Studios", "Tags", "Runtime", "ProductionLocations"] { out.push(p.member("item.LockedFields", f, "Lock ${spaced(f)}")) }
+    }
+    out.push(p.pick("item.PreferredMetadataLanguage", "Language", choices(languages, "TwoLetterISOLanguageName", "DisplayName", "The library's")))
+    out.push(p.pick("item.PreferredMetadataCountryCode", "Country", choices(p.each("editor.Countries"), "TwoLetterISORegionName", "DisplayName", "The library's")))
+    out
+}
+
+/// A day, of which the server keeps the time too.
+fn Panel.day(p: Panel, path: str, label: str) -> Row {
+    let now = p.shown(path)
+    field_row(path, label, "", .Text { now: if now.len() > 10 { now[0..10].clone() } else { now }, hint: "2026-01-31", how: .Text, secret: false })
+}
+
+/// The only text of a list: a comma in it is just a comma.
+fn single_row(p: Panel, path: str, label: str) -> Row {
+    let all = p.words(path)
+    let now = if p.typed.lookup(path) is .Some(t) { t.clone() } else if all.is_empty() { "" } else { all[0].clone() }
+    field_row(path, label, "", .Text { now: move now, hint: "", how: .Single, secret: false })
+}
+
+/// Names of things that are objects to the server, such as studios.
+fn names_row(p: Panel, path: str, label: str) -> Row {
+    let now = if p.typed.lookup(path) is .Some(t) { t.clone() } else { in_line([word(x, "Name") for x in p.each(path)]) }
+    field_row(path, label, "Separated by commas.", .Text { now: move now, hint: "", how: .Names, secret: false })
+}
+
+const JOBS: [str; 10] = ["Actor", "Director", "Writer", "Producer", "GuestStar", "Composer", "Creator", "Artist", "AlbumArtist", "Author"]
+
+fn people_rows(mut out: Vec<Row>, p: Panel) {
+    out.push(.Head("People"))
+    let all = p.each("item.People")
+    for i in 0..all.len() {
+        let (role, job) = (word(all[i], "Role"), word(all[i], "Type"))
+        let buttons: Vec<Knob> = []
+        if i > 0 { buttons.push(knob("Move up", "arrow.up", change("item.People.$i", .Up, ""))) }
+        buttons.push(knob("Remove", "trash", change("item.People.$i", .Remove, "")))
+        out.push(.Line(Line { title: word(all[i], "Name"), detail: if role.is_empty() { worded(job) } else { "${worded(job)} · $role" }, symbol: "person", buttons: move buttons }))
+    }
+    out.push(.Buttons([knob("Add Someone", "plus", Msg.Ask(Question {
+        title: "Add someone", label: "Add", blanks: [Blank { label: "Name" }, Blank { label: "As", value: "Actor", kind: .Pick([(j.clone(), worded(j)) for j in JOBS]) }, Blank { label: "Role", hint: "Whom they play" }]
+        then: [change("item.People", .Add, "{\"Name\":\"{0}\",\"Type\":\"{1}\",\"Role\":\"{2}\"}")]
+    }))]))
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// Kinds of pictures, and the shape most have.
+const PICTURES: [(str, str, bool); 8] = [
+    ("Primary", "Poster", true), ("Backdrop", "Backdrop", false), ("Logo", "Logo", false), ("Thumb", "Wide Picture", false), ("Banner", "Banner", false), ("Art", "Art", false), ("Disc", "Disc", false), ("Box", "Box", true),
+]
+
+fn picture_kind(k: str) -> str {
+    for (kind, label, _) in PICTURES { if kind == k { return label.clone() } }
+    worded(k)
+}
+
+fn picture_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = []
+    if !p.query.is_empty() {
+        out.push(.Buttons([knob("Back to the Pictures", "chevron.left", .Query(""))]))
+        out.push(.Head("${picture_kind(p.query)}: Found on the Internet"))
+        let tiles: Vec<Tile> = []
+        for x in p.each("found.Images") {
+            let small = word(x, "ThumbnailUrl")
+            let url = word(x, "Url")
+            let (w, h) = (amount(x, "Width"), amount(x, "Height"))
+            tiles.push(Tile {
+                picture: .Some(far_picture(if small.is_empty() { url } else { small })), shape: if h > w || (h == 0.0 && p.query == "Primary") { .Poster } else { .Still }
+                label: if w > 0.0 { "${w.to_u64()} × ${h.to_u64()}" } else { word(x, "ProviderName") }, detail: "${word(x, "ProviderName")} ${word(x, "Language")}"
+                open: [call("POST", with_query("/Items/${p.id}/RemoteImages/Download", [("type", p.query.clone()), ("imageUrl", url.clone())]), "The picture was changed.")]
+            })
+        }
+        if tiles.is_empty() && p.has("found") { out.push(.Note("Nothing was found.")) }
+        out.push(.Gallery(move tiles))
+        if p.number("found.TotalRecordCount") > p.each("found.Images").len().to_f64() { out.push(.Buttons([knob("Show More", "", .More)])) }
+        return out
+    }
+    let tiles: Vec<Tile> = []
+    let all = p.each("images")
+    for x in all {
+        let kind = word(x, "ImageType")
+        let (n, at) = (word(x, "ImageIndex"), "/Items/${p.id}/Images/$kind")
+        let url = if n.is_empty() { at.clone() } else { "$at/$n" }
+        let (w, h) = (amount(x, "Width"), amount(x, "Height"))
+        let buttons: Vec<Knob> = [knob("Delete", "trash", warn("Delete this picture?", "", "Delete", call("DELETE", url, "Deleted.")))]
+        if !n.is_empty() && n != "0" { buttons.push(knob("Move one place earlier", "arrow.left", call("POST", "$url/Index?newIndex=${amount(x, "ImageIndex").to_u64() - 1}", ""))) }
+        let (pw, ph): (u32, u32) = if h > w { (360, 540) } else { (640, 360) }
+        tiles.push(Tile {
+            picture: .Some(Picture { path: with_query(url, [("maxWidth", "$pw"), ("maxHeight", "$ph"), ("format", if kind == "Logo" || kind == "Art" || kind == "Disc" { "Png" } else { "Jpg" }), ("tag", word(x, "ImageTag"))]), w: pw, h: ph, whole: true })
+            shape: if h > w { .Poster } else { .Still }, label: picture_kind(kind), detail: "${w.to_u64()} × ${h.to_u64()} · ${size_text(amount(x, "Size").to_i64())}", buttons: move buttons
+        })
+    }
+    if all.is_empty() { out.push(.Note("This title has no pictures yet.")) }
+    out.push(.Gallery(move tiles))
+    out.push(.Head("Add or Replace"))
+    for (kind, label, _) in PICTURES {
+        out.push(.Line(Line { title: label.clone(), symbol: "photo", buttons: [
+            knob("Search the internet", "magnifyingglass", .Query(kind.clone()))
+            knob("Upload a file", "square.and.arrow.up", Msg.PickFile(Call { requests: [Request { method: "POST", path: "/Items/${p.id}/Images/$kind", body: "{0}", kind: "image" }], said: "The picture was changed." }))
+        ] }))
+    }
+    out
+}
+
+/// A picture that isn't on the server.
+fn far_picture(url: str) -> Picture { Picture { path: url.clone(), w: 360, h: 360, whole: true } }
+
+// ---------------------------------------------------------------- subtitles and lyrics
+
+fn track_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Head("In This Title")]
+    let any = false
+    for t in p.each("item.MediaStreams") {
+        if word(t, "Type") != "Subtitle" { continue }
+        any = true
+        let outside = is_so(t, "IsExternal")
+        let n = word(t, "Index")
+        out.push(.Line(Line { title: word(t, "DisplayTitle"), detail: if outside { word(t, "Path") } else { "Inside the file" }, symbol: "captions.bubble", buttons: if outside { [knob("Delete", "trash", warn("Delete this subtitle?", word(t, "Path"), "Delete", call("DELETE", "/Videos/${p.id}/Subtitles/$n", "Deleted.")))] } else { [] } }))
+    }
+    if !any { out.push(.Note("This title has no subtitles.")) }
+    let of = choices(p.each("cultures"), "ThreeLetterISOLanguageName", "DisplayName")
+    out.push(.Buttons([knob("Upload a File", "square.and.arrow.up", Msg.Ask(Question {
+        title: "Upload a subtitle", text: "You choose the file next.", label: "Choose the File", blanks: [Blank { label: "Language", value: "eng", kind: .Pick(of.clone()) }, Blank { label: "Only for foreign parts", value: "false", kind: .Pick([("false", "No"), ("true", "Yes")]) }]
+        then: [Msg.PickFile(Call { requests: [Request { method: "POST", path: "/Videos/${p.id}/Subtitles", body: "{\"Language\":\"{0}\",\"IsForced\":{1},\"IsHearingImpaired\":false,\"Format\":\"{end}\",\"Data\":\"{file}\"}" }], said: "The subtitle was added." })]
+    }))]))
+    out.push(.Head("Search the Internet"))
+    let all: Vec<(str, str)> = [("", "Choose…")]
+    for x in of { all.push(x.clone()) }
+    out.push(field_row("query", "Language", "Needs a plugin such as Open Subtitles.", .Pick { now: p.query.clone(), of: move all, how: .Query }))
+    if p.query.is_empty() { return out }
+    let found = p.each("found")
+    if found.is_empty() && p.has("found") { out.push(.Note("Nothing was found.")) }
+    for x in found {
+        let facts: Vec<str> = [word(x, "ProviderName"), word(x, "Format").upper()]
+        if is_so(x, "IsHashMatch") { facts.push("made for exactly this file") }
+        if is_so(x, "Forced") { facts.push("foreign parts") }
+        if is_so(x, "HearingImpaired") { facts.push("for the hard of hearing") }
+        if is_so(x, "AiTranslated") || is_so(x, "MachineTranslated") { facts.push("translated by a machine") }
+        if amount(x, "DownloadCount") > 0.0 { facts.push("${amount(x, "DownloadCount").to_u64()} downloads") }
+        out.push(.Line(Line { title: word(x, "Name"), detail: std.text.join(facts, " · "), symbol: "captions.bubble", buttons: [knob("Download", "square.and.arrow.down", call("POST", "/Items/${p.id}/RemoteSearch/Subtitles/${escaped(word(x, "Id"))}", "The subtitle was added."))] }))
+    }
+    out
+}
+
+fn lyrics_rows(p: Panel) -> Vec<Row> {
+    let lines = p.each("lyrics?.Lyrics")
+    let out: Vec<Row> = [Row.Buttons([
+        knob("Upload a File", "square.and.arrow.up", Msg.PickFile(Call { requests: [Request { method: "POST", path: "/Audio/${p.id}/Lyrics?fileName={name}", body: "{text}", kind: "text/plain" }], said: "The lyrics were added." }))
+        knob("Search the Internet", "magnifyingglass", .Query("yes")),
+    ])]
+    if !lines.is_empty() { out.push(.Buttons([knob("Delete the Lyrics", "trash", warn("Delete the lyrics?", "", "Delete", call("DELETE", "/Audio/${p.id}/Lyrics", "Deleted.")))])) }
+    if !p.query.is_empty() {
+        out.push(.Head("Found"))
+        let found = p.each("found")
+        if found.is_empty() && p.has("found") { out.push(.Note("Nothing was found.")) }
+        for x in found { out.push(.Line(Line { title: "${word(x, "Lyrics.Metadata.Title")} · ${word(x, "Lyrics.Metadata.Artist")}", detail: word(x, "ProviderName"), symbol: "quote.bubble", buttons: [knob("Use", "checkmark", call("POST", "/Audio/${p.id}/RemoteSearch/Lyrics/${escaped(word(x, "Id"))}", "The lyrics were added."))] })) }
+    }
+    if !lines.is_empty() { out.push(.Head("Lyrics")) }
+    for l in lines { out.push(.Text(word(l, "Text"))) }
+    out
+}
+
+// ---------------------------------------------------------------- identify
+
+fn identify_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = [Row.Note("For a title the server took for another one. Look for the right one, then choose it.")]
+    out.push(p.text("draft.Name", "Title", "", p.str("item.Name")))
+    out.push(p.text("draft.Year", "Year"))
+    for x in p.each("ids") { out.push(p.text("draft.ProviderIds.${word(x, "Key")}", "${site_name(x)} number")) }
+    out.push(.Buttons([main_knob("Search", "magnifyingglass", .Query(identity(p)))]))
+    if p.query.is_empty() { return out }
+    let found = p.each("found")
+    out.push(.Head("Which One Is It?"))
+    if found.is_empty() && p.has("found") { out.push(.Note("Nothing was found. The server only asks the sources that are turned on for this title's library.")) }
+    let tiles: Vec<Tile> = []
+    for x in found {
+        let url = word(x, "ImageUrl")
+        tiles.push(Tile {
+            picture: if url.is_empty() { .None } else { .Some(far_picture(url)) }, label: word(x, "Name"), detail: "${word(x, "ProductionYear")} ${word(x, "SearchProviderName")}"
+            open: [ask("Is it this one?", "${word(x, "Name")} ${word(x, "ProductionYear")}\n${word(x, "Overview")}", "Yes, Replace Everything", call("POST", "/Items/RemoteSearch/Apply/${p.id}?replaceAllImages=true", "The server is fetching the right description.", std.json.encode(x)))]
+        })
+    }
+    out.push(.Gallery(move tiles))
+    out
+}
+
+/// A site that knows the title by a number, and what it takes it for where it has several kinds.
+fn site_name(x: std.json.Value) -> str { if word(x, "Type").is_empty() { word(x, "Name") } else { "${word(x, "Name")} ${word(x, "Type")}" } }
+
+/// What to search for.
+fn identity(p: Panel) -> str {
+    let name = p.str("draft.Name")
+    let year = p.str("draft.Year")
+    "{\"ItemId\":${quoted(p.id)},\"SearchInfo\":{\"Name\":${quoted(if name.is_empty() { p.str("item.Name") } else { name })}${if year.is_empty() { "" } else { ",\"Year\":$year" }},\"ProviderIds\":${std.json.encode(p.value("draft.ProviderIds"))}}}"
+}
+
+// ---------------------------------------------------------------- the file
+
+/// What is in the file, as the server read it.
+fn info_rows(p: Panel) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for m in p.each("item.MediaSources") {
+        out.push(.Head(word(m, "Name")))
+        for (key, label) in [("Container", "Container"), ("Path", "File")] { if !word(m, key).is_empty() { out.push(.Fact { name: label.clone(), value: word(m, key) }) } }
+        if amount(m, "Size") > 0.0 { out.push(.Fact { name: "Size", value: size_text(amount(m, "Size").to_i64()) }) }
+        if amount(m, "Bitrate") > 0.0 { out.push(.Fact { name: "Bitrate", value: "${one_decimal(amount(m, "Bitrate") / 1000000.0)} Mbps" }) }
+        for t in items_of(m, "MediaStreams") {
+            out.push(.Head("${word(t, "Type")}${if word(t, "Title").is_empty() { "" } else { ": ${word(t, "Title")}" }}"))
+            for (key, label) in [
+                ("DisplayTitle", "Name"), ("Language", "Language"), ("Codec", "Codec"), ("CodecTag", "Tag"), ("Profile", "Profile"), ("Level", "Level"), ("Width", "Width"), ("Height", "Height"), ("AspectRatio", "Aspect ratio")
+                ("AverageFrameRate", "Frames a second"), ("BitRate", "Bits a second"), ("BitDepth", "Bit depth"), ("VideoRange", "Range"), ("VideoRangeType", "Kind of range"), ("VideoDoViTitle", "Dolby Vision"), ("ColorSpace", "Colour space")
+                ("ColorTransfer", "Colour transfer"), ("ColorPrimaries", "Colour primaries"), ("PixelFormat", "Pixel format"), ("RefFrames", "Reference frames"), ("ChannelLayout", "Layout"), ("Channels", "Channels"), ("SampleRate", "Samples a second")
+                ("IsInterlaced", "Interlaced"), ("IsDefault", "Default"), ("IsForced", "Forced"), ("IsExternal", "Beside the file"), ("Path", "File"),
+            ] {
+                let v = word(t, key)
+                if !v.is_empty() && v != "false" { out.push(.Fact { name: label.clone(), value: if v == "true" { "yes" } else { v } }) }
+            }
+        }
+    }
+    if out.is_empty() { out.push(.Note("The server knows nothing about the file.")) }
+    out
+}

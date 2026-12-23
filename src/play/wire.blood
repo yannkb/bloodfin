@@ -1,0 +1,261 @@
+/// The live connection to the server: what it says about changes, and what other devices ask of this one.
+namespace bloodfin
+
+/// What `Native.http_next` calls the connection, and its two kinds of news.
+pub const WIRE: u64 = std.u64.MAX
+const WIRE_CLOSED: i32 = 0
+/// Many titles change one after another while the server looks through a library.
+const SETTLE: u64 = 2 * SECOND
+const LONGEST_WAIT: u64 = 60 * SECOND
+
+pub struct Wire {
+    /// The server has said something on it.
+    up: bool = false
+    /// When to open it (again).
+    open_at: Option<u64> = .None
+    tries: u64 = 0
+    /// The server hangs up on whoever is silent for long.
+    alive_every: u64 = 0
+    alive_at: Option<u64> = .None
+    /// When to fetch again what shows, and whether titles came or went.
+    renew_at: Option<u64> = .None
+    lists_too: bool = false
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct Said { message_type: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidWhole { data: i64 = 0 }
+
+/// Titles to play, sent from another device.
+@derive(std.Json, Eq, Show) @std.Json(rename_all: "PascalCase")
+pub struct PlayOrder {
+    item_ids: Vec<str> = []
+    play_command: str = "PlayNow"
+    start_position_ticks: Option<i64> = .None
+    start_index: Option<i64> = .None
+    media_source_id: Option<str> = .None
+    audio_stream_index: Option<i64> = .None
+    subtitle_stream_index: Option<i64> = .None
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidPlay { data: PlayOrder = PlayOrder {} }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct StateOrder { command: str = "", seek_position_ticks: Option<i64> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidState { data: StateOrder = StateOrder {} }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct Order { name: str = "", arguments: Map<str, str> = Map.new() }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidOrder { data: Order = Order {} }
+
+/// What a user has seen of a title, as it is now.
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct Seen { item_id: str = "", playback_position_ticks: i64 = 0, played: bool = false, is_favorite: bool = false, unplayed_item_count: Option<i64> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SeenNews { user_id: str = "", user_data_list: Vec<Seen> = [] }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct SaidSeen { data: SeenNews = SeenNews {} }
+
+/// What this app can do for others, for the server's list of devices.
+const ABILITIES: str = "[\"MoveUp\",\"MoveDown\",\"PageUp\",\"PageDown\",\"Back\",\"GoHome\",\"GoToSettings\",\"GoToSearch\",\"VolumeUp\",\"VolumeDown\",\"Mute\",\"Unmute\",\"ToggleMute\",\"SetVolume\",\"SetAudioStreamIndex\",\"SetSubtitleStreamIndex\",\"ToggleFullscreen\",\"DisplayContent\",\"DisplayMessage\",\"SetRepeatMode\",\"SetShuffleQueue\",\"SetMaxStreamingBitrate\",\"ToggleStats\",\"PlayTrailers\"]"
+
+/// Tells the server whether others may control this app, and how.
+pub fn Request.abilities(on: bool) -> Request {
+    Request { method: "POST", path: "/Sessions/Capabilities/Full", body: "{\"PlayableMediaTypes\":${if on { "[\"Audio\",\"Video\"]" } else { "[]" }},\"SupportedCommands\":${if on { ABILITIES } else { "[]" }},\"SupportsMediaControl\":$on,\"SupportsPersistentIdentifier\":true}" }
+}
+
+/// The address of the connection.
+fn State.wire_url(s: State) -> str {
+    let base = s.base()
+    let at = if base.starts_with("https://") { "wss://${base[8..base.len()]}" } else { "ws://${base[std.num.min<u64>(7, base.len())..base.len()]}" }
+    with_query("$at/socket", [("deviceId", s.prefs.device_id.clone())])
+}
+
+fn State.tick_wire(mut s: State) {
+    if s.session.is_none() { return }
+    if s.wire.open_at is .Some(at) && at <= s.now {
+        s.wire.open_at = .None
+        s.outbox.push(.OpenWire { url: s.wire_url(), token: s.token() })
+    }
+    if s.wire.alive_at is .Some(at) && at <= s.now {
+        s.wire.alive_at = .Some(s.now + s.wire.alive_every)
+        s.outbox.push(.SendWire("{\"MessageType\":\"KeepAlive\"}"))
+    }
+    // Behind a film nobody looks. It is done once that ends.
+    if s.wire.renew_at is .Some(at) && at <= s.now && !s.player.fills() {
+        s.wire.renew_at = .None
+        let lists = s.wire.lists_too
+        s.wire.lists_too = false
+        if s.pages.is_empty() { return }
+        if lists { s.refresh_lists(); if s.page().kind != .Home { s.send(.Views, Request.views(s.uid())) } } else { s.refresh() }
+    }
+}
+
+fn Wire.next_tick(l: Wire, film: bool) -> Option<u64> {
+    let at = l.open_at
+    if l.alive_at is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
+    if l.renew_at is .Some(x) && !film { at = .Some(std.num.min<u64>(at ?? x, x)) }
+    at
+}
+
+/// Something came over the connection, or it ended. True when that changed something in sight.
+pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
+    if s.session.is_none() { return false }
+    if status == WIRE_CLOSED {
+        s.wire.up = false
+        s.wire.alive_at = .None
+        s.wire.tries = std.num.min<u64>(s.wire.tries + 1, 6)
+        s.wire.open_at = .Some(s.now + std.num.min<u64>(SECOND << s.wire.tries, LONGEST_WAIT))
+        return false
+    }
+    let .Some(m) = decoded<Said>(body) else { return false }
+    if !s.wire.up {
+        s.wire.up = true
+        // What changed while it was down.
+        if s.wire.tries > 0 { s.renew_soon(true) }
+        s.wire.tries = 0
+        s.send(.Ignored, Request.abilities(s.prefs.controllable))
+        // The server lets go of whoever was away for long.
+        if s.party.is_on() { let id = s.party.id.clone(); s.ask_party("Join", "{\"GroupId\":${std.json.encode(id)}}") }
+    }
+    match m.message_type {
+        "ForceKeepAlive" => if decoded<SaidWhole>(body) is .Some(x) && x.data > 0 {
+            s.wire.alive_every = x.data.to_u64() * SECOND / 2
+            s.wire.alive_at = .Some(s.now)
+        }
+        "LibraryChanged" => s.renew_soon(true)
+        "UserDataChanged" => if decoded<SaidSeen>(body) is .Some(x) && x.data.user_id == s.uid() { s.on_seen(x.data.user_data_list) }
+        "UserUpdated" => s.send(.Me, Request.me())
+        "SyncPlayGroupUpdate" => s.on_party_news(body)
+        "SyncPlayCommand" => if decoded<SaidPartyOrder>(body) is .Some(x) { s.on_party_order(x.data) }
+        "ServerRestarting" => s.say("The server is restarting.")
+        "ServerShuttingDown" => s.say("The server is shutting down.")
+        "Play" => if s.prefs.controllable && decoded<SaidPlay>(body) is .Some(x) { s.on_play_order(x.data) }
+        "Playstate" => if s.prefs.controllable && decoded<SaidState>(body) is .Some(x) { s.on_state_order(x.data) }
+        "GeneralCommand" => if s.prefs.controllable && decoded<SaidOrder>(body) is .Some(x) { s.on_order(x.data) }
+        _ => { return false }
+    }
+    m.message_type != "ForceKeepAlive"
+}
+
+fn State.renew_soon(mut s: State, lists: bool) {
+    s.wire.renew_at = .Some(s.now + SETTLE)
+    if lists { s.wire.lists_too = true }
+}
+
+/// The user saw or liked something, here or elsewhere.
+fn State.on_seen(mut s: State, all: Vec<Seen>) {
+    let news = false
+    for x in all {
+        if s.find(x.item_id) is .Some(i) && i.user_data.played == x.played && i.user_data.is_favorite == x.is_favorite && i.user_data.playback_position_ticks == x.playback_position_ticks { continue }
+        news = true
+        // What this app plays it knows better itself.
+        if s.player.is_open() && s.player.item.id == x.item_id { continue }
+        s.each_copy(x.item_id) { mut d => d = UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count } }
+    }
+    // Shelves such as Continue Watching have other titles now.
+    if news { s.renew_soon(false) }
+}
+
+// ---------------------------------------------------------------- what others ask for
+
+/// Another device wants something played here: first it has to be known what.
+fn State.on_play_order(mut s: State, o: PlayOrder) {
+    if o.item_ids.is_empty() { return }
+    // Of a long list those from the first one to play on.
+    let first = (o.start_index ?? 0).to_u64()
+    let far = o.item_ids.len() > SENT_MOST && first < o.item_ids.len()
+    let ids = if far { o.item_ids.slice(first, o.item_ids.len()) } else { o.item_ids.clone() }
+    let next = PlayOrder { item_ids: ids.clone(), start_index: if far { .None } else { o.start_index }, ..o.clone() }
+    s.send(.Ordered(move next), Request.titles(s.uid(), ids))
+}
+
+fn State.on_ordered(mut s: State, o: PlayOrder, body: [u8]) {
+    let all = titles_in(body) ?? []
+    let list: Vec<Item> = []
+    for id in o.item_ids { if in_list(all, id) is .Some(i) { list.push(i.clone()) } }
+    // Whoever plays something here doesn't mean the device this app controls.
+    s.remote = Remote {}
+    match o.play_command {
+        "PlayNext" => s.enqueue(list, true)
+        "PlayLast" => s.enqueue(list, false)
+        _ => {
+            let how = Choices { version: (o.media_source_id ?? "").clone(), audio: o.audio_stream_index, subtitle: o.subtitle_stream_index }
+            s.play_list(move list, (o.start_index ?? 0).to_u64(), false, .Some((o.start_position_ticks ?? 0).to_f64() / TICKS), how)
+        }
+    }
+}
+
+fn State.on_state_order(mut s: State, o: StateOrder) {
+    if !s.player.is_open() { return }
+    let c: Control = match o.command {
+        "Stop" => .Stop
+        "Pause" => .Pause
+        "Unpause" => .Play
+        "PlayPause" => .Toggle
+        "NextTrack" => .Next
+        "PreviousTrack" => .Previous
+        "Rewind" => .Back
+        "FastForward" => .Forward
+        "Seek" => .SeekTo((o.seek_position_ticks ?? 0).to_f64() / TICKS)
+        _ => { return }
+    }
+    s.control(c)
+}
+
+/// What belongs to an order, as text, or as a number that is -1 without one.
+fn Order.word(o: Order, name: str) -> str { (o.arguments.lookup(name) ?? "").clone() }
+
+fn Order.whole(o: Order, name: str) -> i64 { (try std.num.parse_i64(o.word(name))).ok() ?? -1 }
+
+fn State.on_order(mut s: State, o: Order) {
+    match o.name {
+        "DisplayMessage" => {
+            let (head, text) = (o.word("Header"), o.word("Text"))
+            let long = (try std.num.parse_u64(o.word("TimeoutMs"))).ok() ?? 20000
+            s.notify(if head.is_empty() || text.is_empty() { "$head$text" } else { "$head: $text" }, false, std.num.clamp<u64>(long, 2000, 60000) * 1000000)
+        }
+        "DisplayContent" => {
+            let id = o.word("ItemId")
+            if !s.player.fills() && !id.is_empty() && !s.pages.is_empty() { s.open_item(s.find(id) ?? Item { id: id.clone(), name: o.word("ItemName"), kind: o.word("ItemType") }) }
+        }
+        "PlayTrailers" => { let id = o.word("ItemId"); if !id.is_empty() { s.send(.Gathered(.All), Request.get("/Items/$id/LocalTrailers", [("userId", s.uid())])) } }
+        "GoHome" => if !s.player.fills() && !s.pages.is_empty() { s.go_home() }
+        "GoToSettings" => if !s.player.fills() && !s.pages.is_empty() { s.show("profile", "") }
+        "GoToSearch" => if !s.player.fills() && !s.pages.is_empty() { s.go_search() }
+        "Back" => if s.player.fills() { s.stop() } else { s.back() }
+        "MoveUp" => s.want_scroll = -90.0
+        "MoveDown" => s.want_scroll = 90.0
+        "PageUp" => s.want_scroll = -s.h * 0.8
+        "PageDown" => s.want_scroll = s.h * 0.8
+        "ToggleFullscreen" => s.want_fullscreen = true
+        _ => {}
+    }
+    // The volume can be set before anything plays.
+    if o.name == "SetVolume" && !s.player.is_open() { s.prefs.volume = std.num.clamp<f64>((try std.num.parse_f64(o.word("Volume"))).ok() ?? 100.0, 0.0, 100.0) }
+    if !s.player.is_open() { return }
+    match o.name {
+        "VolumeUp" => s.control(.VolumeBy(5.0))
+        "VolumeDown" => s.control(.VolumeBy(-5.0))
+        "ToggleMute" => s.control(.Mute)
+        "Mute" => if !s.prefs.muted { s.control(.Mute) }
+        "Unmute" => if s.prefs.muted { s.control(.Mute) }
+        "SetVolume" => s.control(.Volume((try std.num.parse_f64(o.word("Volume"))).ok() ?? s.prefs.volume))
+        "SetAudioStreamIndex" => s.control(.Audio(o.whole("Index")))
+        "SetSubtitleStreamIndex" => s.control(.Subtitle(o.whole("Index")))
+        "SetRepeatMode" => s.control(.Repeat(repeat_of(o.word("RepeatMode"))))
+        "SetShuffleQueue" => s.control(.Shuffle(o.word("ShuffleMode") == "Shuffle"))
+        "SetMaxStreamingBitrate" => s.control(.Limit(std.num.max<i64>(o.whole("Bitrate"), 0)))
+        "ToggleStats" => s.control(.Stats)
+        _ => {}
+    }
+}

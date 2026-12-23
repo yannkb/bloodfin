@@ -101,6 +101,8 @@ pub struct Report {
     playlist_item_id: Option<str> = .None
     repeat_mode: str = "RepeatNone"
     playback_order: str = "Default"
+    /// Only when it is news, as it can be long.
+    now_playing_queue: Option<Vec<Entry>> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -161,7 +163,8 @@ pub fn read_way(body: [u8], server: str, item: Item, how: Choices) -> Result<Way
     if w.audio.is_none() { w.audio = source.default_audio_stream_index }
     if source.transcoding_url is .Some(path) && !source.supports_direct_play {
         w.transcoding = true
-        w.url = "$server$path"
+        // The server repeats this device's name and the like in it as they are.
+        w.url = "$server${path.replace(" ", "%20")}"
     } else {
         w.url = direct_url(server, item, source, session)
     }

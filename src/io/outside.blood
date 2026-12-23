@@ -13,6 +13,8 @@ const FULL: i32 = 1
 /// the pages' own are of no use, and come back from the disk.
 const PICTURE_ROOM: u64 = 150
 const PICTURE_ROOM_PLAYING: u64 = 24
+/// Photos are much larger, so the bytes count as well.
+const PICTURE_BYTES: u64 = 160000000
 /// Copying a poster to the graphics card takes a fraction of a millisecond; many at once would drop a frame.
 const UPLOADS_PER_TURN: u64 = 16
 const PICTURE_RETRY: u64 = 30 * SECOND
@@ -20,13 +22,26 @@ const PICTURE_RETRY: u64 = 30 * SECOND
 const LONGEST_SLEEP: u64 = 60 * SECOND
 /// So much of the disk's free space may a film take while it plays, one part in ...
 const DISK_SHARE: f64 = 4.0
+/// With less than this left on the disk, in bytes, nothing is read ahead onto it. Looked at every so often.
+const LEAST_ROOM: f64 = 3000000000.0
+const ROOM_EVERY: u64 = 20 * SECOND
 
 pub struct Outside {
     /// Where settings are kept, or "" to keep nothing.
     dir: str = ""
+    /// Where downloads go.
+    downloads: str = ""
     mpv: Mpv = Mpv {}
+    /// Plays the song behind a page, and which one that is.
+    singer: Mpv = Mpv {}
+    song: str = ""
+    /// It can be heard.
+    sings: bool = false
     /// Added to the player's own options, for tests.
     mpv_options: Vec<str> = []
+    /// The film is read ahead onto the disk, and when to look at the room left there.
+    far: bool = false
+    room_at: u64 = 0
     /// The newest frame shown, when frames aren't shown in a layer.
     frame: u64 = 0
     layer: u64 = 0
@@ -35,21 +50,34 @@ pub struct Outside {
     ready: bool = false
     /// What moves by itself, as last drawn.
     face: Face = Face {}
+    /// The line of the lyrics that is sung, and whether the page is on its way to it.
+    sung: Option<u64> = .None
+    slides: bool = false
+    /// The page whose queue was brought to the title that plays.
+    placed: u64 = 0
     /// The item in the system's media controls, and the request for its picture.
     announced: str = ""
     cover: u64 = 0
 
-    /// When each picture may be asked for (again): never while it is on its way.
     /// The preview above the timeline, its texture, and the sheets fetched or on their way, by path.
     previewed: Option<Preview> = .None
     preview: ui.ImageId = ui.ImageId.none()
     sheets: Map<str, u64> = Map.new()
+    /// Those of them that are there, oldest first: the last two, as in `net.m`.
+    unpacked: Vec<str> = []
 
+    /// When each picture may be asked for (again): never while it is on its way.
     asked: Map<str, u64> = Map.new()
     waiting: Map<u64, Picture> = Map.new()
     /// The turn each picture was last drawn in.
     used: Map<str, u64> = Map.new()
     turns: u64 = 0
+
+    /// Where the text being written goes.
+    writing: str = ""
+    /// The file opened last. For tests, which only pretend to open any.
+    opened: str = ""
+    pretends: bool = false
 
     pointer_x: f32 = -1.0
     pointer_y: f32 = -1.0
@@ -60,8 +88,8 @@ pub struct Outside {
     on_top: bool = false
 }
 
-/// One turn. `want` lists the pictures of the last frame drawn. False once the app should end.
-pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Vec<Picture>) -> bool needs { ui.WindowHost, Native, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock } {
+/// One turn. `want` is what the last frame drawn left behind. False once the app should end.
+pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Wants) -> bool needs { ui.WindowHost, Native, ui.desktop.CredentialHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
     o.turns += 1
     s.now = r.now_ns()
     let changed = o.look(mut s, mut r)
@@ -71,12 +99,27 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         changed = true
     }
 
+    if Native.right_click() == 1 { s.right_click(want.pointed) }
+    if s.want_fullscreen {
+        s.want_fullscreen = false
+        r.with_window(ui.app.MAIN) { mut w => w.fullscreen() }
+    }
     if o.replies(mut s, mut r) { changed = true }
     if o.media_keys(mut s) { changed = true }
     if o.player_news(mut s, mut r) { changed = true }
     if o.show_preview(mut s, mut r) { changed = true }
+    if o.written(mut s) { changed = true }
+    if o.far_of_downloads(mut s) { changed = true }
 
     if s.tick() { changed = true }
+    // The file only grows while the user goes back and forth. Before it takes the last room, memory has to do.
+    if o.far && s.now >= o.room_at {
+        o.room_at = s.now + ROOM_EVERY
+        if o.disk_room() < LEAST_ROOM && s.player.started {
+            s.player.near = true
+            s.restart()
+        }
+    }
     s.load_more()
     // Jobs may queue others, such as a refresh after a failure to start the player.
     while !s.outbox.is_empty() {
@@ -84,6 +127,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         changed = true
     }
     o.pictures(mut s, mut r, want)
+    o.sing(s)
     o.system(s, r)
     let face = s.face()
     if face != o.face {
@@ -93,7 +137,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     if changed { r.invalidate(ui.app.MAIN) }
     // News from outside ends the sleep. A timer of the toolkit's would bring a message, and each message draws.
     let until = s.next_tick() ?? s.now + LONGEST_SLEEP
-    r.set_idle_wait_ms(if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 })
+    r.set_idle_wait_ms(if o.slides { 12 } else if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 })
 
     let .Some(by) = s.quit_by else { return true }
     if s.owes_reports() && s.now < by { return true }
@@ -108,6 +152,8 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     let wall = std.sys.Clock.wall()
     let zone = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
     s.minutes = ((wall.ns / 1000000000 + zone) / 60 % 1440).to_u64()
+    s.wall = wall.ns / 1000000000
+    s.zone = zone
     let screen = Native.window_fullscreen(r.window_handle(ui.app.MAIN))
     if (screen == FULL) != s.fullscreen {
         s.fullscreen = screen == FULL
@@ -130,20 +176,37 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     let leased = r.take_slot(ix)
     if move leased is .Some(lease) {
         let slot = move lease
+        let types = slot.session.scene.eph.caret.is_some()
+        if types != s.types { s.types = types; changed = true }
+        // A test holds no keys.
+        if !o.pretends {
+            let held = Native.modifiers()
+            if (held & 1 != 0) != s.cmd_down { s.cmd_down = held & 1 != 0; if !s.player.fills() { changed = true } }
+            s.shift_down = held & 2 != 0
+        }
         let (x, y) = (slot.session.scene.eph.pointer_x, slot.session.scene.eph.pointer_y)
         if x != o.pointer_x || y != o.pointer_y {
             o.pointer_x = x
             o.pointer_y = y
+            s.pointer_x = x
+            s.pointer_y = y
             if s.player.fills() && x >= 0.0 {
                 // Redrawing for every move would be waste while the controls show anyway.
                 if !s.player.shows_controls(s.now) { changed = true }
                 s.control(.Moved)
-            }
+            } else if s.photos.is_open() && x >= 0.0 && s.touch_photos() { changed = true }
+        }
+        if s.want_focus is .Some(id) && slot.session.scene.rect_of(id).is_some() {
+            let _ = slot.session.scene.eph.focus_to(id)
+            s.want_focus = .None
+            changed = true
         }
         if !s.player.fills() && !s.pages.is_empty() {
             let id = s.page_id()
-            if s.want_scroll != 0.0 && slot.session.scene.scroll_range_for(id.bits) is .Some(range) {
-                if slot.session.scene.eph.scroll_by(id, s.want_scroll, range.most, slot.session.scene.now_ns) { changed = true }
+            if slot.session.scene.scroll_range_for(id.bits) is .Some(range) {
+                // The end of a list may be gone. While something is on its way, the list may grow back.
+                let past = s.tags.is_empty() && slot.session.scene.scroll_of(id) > range.most
+                if (past || s.want_scroll != 0.0) && slot.session.scene.eph.scroll_by(id, s.want_scroll, range.most, slot.session.scene.now_ns) { changed = true }
             }
             if slot.session.scene.rect_of(s.list_id()) is .Some(rect) {
                 let top = s.pages.len() - 1
@@ -153,6 +216,29 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
                 }
             }
         }
+        if !s.pages.is_empty() && s.page().kind == .Playing && s.page().side == "lyrics" {
+            let now = s.deck().lyric_at()
+            if now != o.sung { o.sung = now; o.slides = true }
+            if o.slides && now is .Some(n) {
+                let id = s.page_id()
+                let (line, all) = (slot.session.scene.rect_of(id.index(n)), slot.session.scene.rect_of(id))
+                if line is .Some(l) && all is .Some(a) && slot.session.scene.scroll_range_for(id.bits) is .Some(range) {
+                    // A part of the way at each turn, so that it slides.
+                    let gap = l.y + l.h / 2.0 - a.y - a.h * 0.4
+                    let step = if gap.abs() < 2.0 { gap } else { gap * 0.22 }
+                    o.slides = slot.session.scene.eph.scroll_by(id, step, range.most, slot.session.scene.now_ns) && gap.abs() >= 2.0
+                    changed = true
+                }
+            }
+        } else { o.sung = .None; o.slides = false }
+        if !s.pages.is_empty() && s.page().kind == .Playing && s.page().side == "queue" {
+            let id = s.page_id()
+            if o.placed != s.page().key && slot.session.scene.rect_of(s.list_id()) is .Some(l) && slot.session.scene.rect_of(id) is .Some(a) && slot.session.scene.scroll_range_for(id.bits) is .Some(range) {
+                o.placed = s.page().key
+                let to = std.num.max<f32>(s.line_up().at.to_f32() - 2.0, 0.0) * QUEUE_ROW
+                if slot.session.scene.eph.scroll_by(id, to - (a.y - l.y), range.most, slot.session.scene.now_ns) { changed = true }
+            }
+        } else { o.placed = 0 }
         s.want_scroll = 0.0
         r.restore_slot(ix, move slot)
     }
@@ -170,13 +256,25 @@ fn Outside.replies(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Mai
         if id == 0 { return changed }
         let bytes = std.bytes.Bytes.zeroed(len)
         Native.http_take(mut bytes)
-        changed = true
+        if id != WIRE { changed = true }
         if o.waiting.remove(id) is .Some(p) {
             uploads += 1
             o.asked.insert(p.path.clone(), s.now + PICTURE_RETRY)
             if status == 200 { o.keep_picture(mut s, mut r, p, bytes, w, h) }
+        } else if id == WIRE {
+            if s.on_wire(status, bytes) { changed = true }
         } else if id == o.cover {
             if status == 200 { Native.now_playing_art(bytes) }
+        } else if o.sheet_of(id) is .Some(path) {
+            if status == 200 { o.unpacked.push(path.clone()) } else {
+                // Worth another try, but not at every move of the pointer.
+                let _ = o.sheets.remove(path)
+                o.asked.insert(path.clone(), s.now + PICTURE_RETRY)
+            }
+            if o.unpacked.len() > 2 {
+                let _ = o.sheets.remove(o.unpacked[0])
+                o.unpacked = o.unpacked.slice(1, 3)
+            }
         } else {
             s.on_reply(id, status, bytes)
         }
@@ -184,6 +282,12 @@ fn Outside.replies(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Mai
     // More may be waiting: come back at once instead of when something else happens.
     r.wake_now()
     changed
+}
+
+fn Outside.sheet_of(o: Outside, id: u64) -> Option<str> {
+    let out: Option<str> = .None
+    o.sheets.for_each { path, n => if n == id { out = .Some(path.clone()) } }
+    out
 }
 
 fn Outside.keep_picture(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, p: Picture, pixels: [u8], w: u32, h: u32) needs { ui.WindowHost } {
@@ -196,16 +300,18 @@ fn Outside.keep_picture(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
 
 /// Asks for the pictures the last frame wanted and lacked, drops requests nobody waits for any more,
 /// and lets go of the textures unused for longest.
-fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Vec<Picture>) needs { ui.WindowHost, Native } {
+fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Wants) needs { ui.WindowHost, Native } {
     let wanted: Set<str> = Set.new()
-    for p in want {
+    for p in want.pictures {
         if !wanted.insert(p.path.clone()) { continue }
         o.used.insert(p.path.clone(), o.turns)
         if s.pictures.contains(p.path) || s.now < (o.asked.lookup(p.path) ?? 0) { continue }
         o.asked.insert(p.path.clone(), std.u64.MAX)
         let id = s.new_id()
         o.waiting.insert(id, p.clone())
-        Native.picture_start(id, std.bytes.of_str("${s.base()}${p.path}"), [], p.w, p.h, if p.whole { 1 } else { 0 })
+        // Artwork to choose from isn't on the server yet.
+        let url = if p.path.starts_with("/") { "${s.base()}${p.path}" } else { p.path.clone() }
+        Native.picture_start(id, std.bytes.of_str(url), [], p.w, p.h, if p.whole { 1 } else { 0 })
     }
     let stale: Vec<u64> = []
     o.waiting.for_each { id, p => if !wanted.contains(p.path) { stale.push(id) } }
@@ -214,7 +320,9 @@ fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         if o.waiting.remove(id) is .Some(p) { let _ = o.asked.remove(p.path) }
     }
     let room = if s.player.fills() { PICTURE_ROOM_PLAYING } else { PICTURE_ROOM }
-    while s.pictures.len() > room {
+    let bytes: u64 = 0
+    s.pictures.for_each { _, t => bytes += t.bytes() }
+    while s.pictures.len() > room || bytes > PICTURE_BYTES {
         let oldest = ""
         let when = std.u64.MAX
         for path in s.pictures.keys_view() {
@@ -225,11 +333,13 @@ fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
             }
         }
         if oldest.is_empty() { break }
-        if s.pictures.remove(oldest) is .Some(t) { r.with_window(ui.app.MAIN) { mut w => w.release_image(t.id) } }
+        if s.pictures.remove(oldest) is .Some(t) { bytes -= t.bytes(); r.with_window(ui.app.MAIN) { mut w => w.release_image(t.id) } }
         let _ = o.used.remove(oldest)
         let _ = o.asked.remove(oldest)
     }
 }
+
+fn Texture.bytes(t: Texture) -> u64 { t.w.to_u64() * t.h.to_u64() * 4 }
 
 // ---------------------------------------------------------------- player
 
@@ -277,6 +387,7 @@ fn Outside.show_preview(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
     let id = ui.ImageId.none()
     if want is .Some(p) {
         let .Some(sheet) = o.sheets.lookup(p.path) else {
+            if s.now < (o.asked.lookup(p.path) ?? 0) { return false }
             let n = s.new_id()
             o.sheets.insert(p.path.clone(), n)
             Native.sheet_start(n, std.bytes.of_str("${s.base()}${p.path}"), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, s.token())}"))
@@ -301,6 +412,8 @@ fn Outside.open_player(mut o: Outside, s: State) -> bool needs { Native } {
     if o.mpv.is_open() { return true }
     let all = [o_.clone() for o_ in o.mpv_options]
     for (name, value) in s.prefs.options() { all.push("$name=$value") }
+    // libmpv looks for no folder of its own, and without one the read-ahead stays in memory.
+    if !o.dir.is_empty() { all.push("demuxer-cache-dir=${o.dir}") }
     o.mpv = Mpv.open(all)
     o.frame = 0
     o.sub_pos = 0
@@ -328,36 +441,68 @@ fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     if l.video { o.make_screen(mut s, mut r) }
     o.mpv.set("http-header-fields", "Authorization: MediaBrowser Token=\"${escaped(l.token)}\"")
     // Twenty minutes ahead in one go, on the disk instead of in memory: a weak connection has time to recover,
-    // and the server's disk can rest. The file takes up to the film's size until it ends.
-    let far = s.prefs.read_ahead && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < Native.free_space(std.bytes.of_str(if o.dir.is_empty() { "/tmp" } else { o.dir }))
-    let ahead = if far { "cache-on-disk=yes,cache-secs=1200,demuxer-max-bytes=100MiB,demuxer-max-back-bytes=30MiB" } else { "demuxer-max-bytes=150MiB,demuxer-max-back-bytes=50MiB" }
-    let options = "start=${if l.start > 0.0 { decimal(l.start) } else { "none" }},aid=${l.audio},sid=${l.subtitle},vid=${if l.video { "auto" } else { "no" }},volume-gain=${decimal(l.gain)},$ahead"
+    // and the server's disk can rest. mpv only ever adds to the file, and drops it when the film ends.
+    let room = o.disk_room()
+    o.far = s.prefs.read_ahead && !s.player.near && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < room && room > LEAST_ROOM && !o.dir.is_empty()
+    let ahead = if o.far { "cache-on-disk=yes,cache-secs=1200,demuxer-max-bytes=100MiB,demuxer-max-back-bytes=30MiB" } else { "demuxer-max-bytes=150MiB,demuxer-max-back-bytes=50MiB" }
+    let options = "start=${if l.start > 0.0 { decimal(l.start) } else { "none" }},aid=${l.audio},sid=${l.subtitle},secondary-sid=no,vid=${if l.video { "auto" } else { "no" }},volume-gain=${decimal(l.gain)},$ahead"
     if !l.follow {
         o.mpv.set("sub-delay", decimal(s.player.subtitle_delay))
-        o.mpv.set("pause", "no")
+        o.mpv.set("pause", if l.paused { "yes" } else { "no" })
     }
-    o.mpv.command(["loadfile", l.url.clone(), if l.follow { "append" } else { "replace" }, "-1", options])
+    o.mpv.command(["loadfile", l.url.clone(), if l.follow { "append-play" } else { "replace" }, "-1", options])
+}
+
+/// Starts and ends the song behind a page.
+fn Outside.sing(mut o: Outside, s: State) needs { Native } {
+    // Nobody waits for its news, but it mustn't pile up.
+    if o.singer.is_open() { while o.singer.next() is .Some(e) { if e == .Restarted { o.sings = true } } }
+    if s.theme.id == o.song { return }
+    o.song = s.theme.id.clone()
+    o.sings = false
+    if o.song.is_empty() {
+        o.singer.close()
+        o.singer = Mpv {}
+        return
+    }
+    if !o.singer.is_open() {
+        let all = [x.clone() for x in o.mpv_options]
+        for x in ["vid=no", "volume=${decimal(s.prefs.volume * THEME_VOLUME)}", "audio-device=${if s.prefs.audio_device.is_empty() { "auto" } else { s.prefs.audio_device }}", "http-header-fields=Authorization: MediaBrowser Token=\"${escaped(s.token())}\""] { all.push(x.clone()) }
+        o.singer = Mpv.open_quiet(all)
+    }
+    o.singer.command(["loadfile", "${s.base()}/Audio/${o.song}/stream?static=true"])
+}
+
+/// What is free on the disk the read-ahead goes to, in bytes.
+fn Outside.disk_room(o: Outside) -> f64 needs { Native } { if o.dir.is_empty() { 0.0 } else { Native.free_space(std.bytes.of_str(o.dir)) } }
+
+/// Takes over the text from the sheet once it was accepted.
+fn Outside.written(mut o: Outside, mut s: State) -> bool needs { Native } {
+    let len: u64 = 0
+    if o.writing.is_empty() || Native.edited(mut len) == 0 { return false }
+    let bytes = std.bytes.Bytes.zeroed(len)
+    Native.edited_text(mut bytes)
+    let path = std.mem.replace(mut o.writing, "")
+    if !s.pages.is_empty() { s.edit(path, .Text, std.text.from_utf8_lossy(bytes)) }
+    true
 }
 
 // ---------------------------------------------------------------- jobs
 
-fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, j: Job) needs { ui.WindowHost, Native, ui.desktop.CredentialHost, std.sys.Fs } {
+fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, j: Job) needs { ui.WindowHost, Native, ui.desktop.CredentialHost, ui.desktop.Host, std.sys.Fs } {
     match j {
         .Http { id, url, request, token } => {
             let headers = "Authorization: ${authorization(s.device, s.prefs.device_id, token)}\nAccept: application/json"
-            if !request.body.is_empty() { headers.push("\nContent-Type: application/json") }
+            if !request.body.is_empty() { headers.push("\nContent-Type: ${if request.kind.is_empty() { "application/json" } else { request.kind }}") }
             Native.http_start(id, std.bytes.of_str(request.method), std.bytes.of_str(url), std.bytes.of_str(headers), std.bytes.of_str(request.body))
         }
         .Cancel(id) => Native.http_cancel(id)
-        .KeepSession(session) => {
+        .KeepAccounts => {
             // Removed before it is written: updated in place, an entry from an earlier build would still belong
             // to that build, and macOS would ask for a password at every start.
             let removed = try ui.desktop.CredentialHost.delete(KEYCHAIN, ACCOUNT)
             if removed is .Err(.Failed) { Native.keychain_remove(std.bytes.of_str(KEYCHAIN), std.bytes.of_str(ACCOUNT)) }
-            let saved = match session {
-                .Some(x) => (try ui.desktop.CredentialHost.set(KEYCHAIN, ACCOUNT, std.bytes.of_str(std.json.encode(x)))).is_ok()
-                .None => true
-            }
+            let saved = s.accounts.is_empty() || (try ui.desktop.CredentialHost.set(KEYCHAIN, ACCOUNT, std.bytes.of_str(std.json.encode(s.accounts)))).is_ok()
             if !saved { s.toast("The Keychain refused to keep your sign-in, so you will have to sign in again next time.") }
         }
         .KeepPrefs => o.keep_prefs(mut s)
@@ -378,6 +523,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .ClosePlayer => {
             o.mpv.close()
             o.mpv = Mpv {}
+            o.far = false
             o.frame = 0
             if o.layer != 0 { Native.video_close() }
             o.layer = 0
@@ -387,7 +533,59 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             o.cover = 0
             Native.now_playing_clear()
         }
+        .Write { path, title, text } => {
+            o.writing = path.clone()
+            Native.edit_text(r.window_handle(ui.app.MAIN), std.bytes.of_str(title), std.bytes.of_str(text))
+        }
+        .PickFile(c) => o.pick_file(mut s, c)
+        .Copy(text) => Native.copy_text(std.bytes.of_str(text))
+        .Fetch { id, url, token, name } => {
+            let path = free_name(o.downloads, name)
+            for d in mut s.downloads { if d.id == id { d.path = path.clone() } }
+            Native.download_start(id, std.bytes.of_str(url), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, token)}"), std.bytes.of_str(path))
+        }
+        .OpenFile { path, in_finder } => {
+            o.opened = path.clone()
+            if o.pretends { return }
+            if in_finder { let _ = try ui.desktop.reveal_file(path) } else { Native.open_file(std.bytes.of_str(path)) }
+        }
+        .Visit(url) => { let _ = try ui.desktop.open_url(url) }
+        .OpenWire { url, token } => Native.line_open(std.bytes.of_str(url), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, token)}"))
+        .SendWire(text) => Native.line_send(std.bytes.of_str(text))
+        .CloseWire => Native.line_close()
     }
+}
+
+/// A path in `dir` that is free: `Film.mkv`, else `Film 2.mkv`.
+fn free_name(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let end = name.len()
+    for n in 1..name.len() { if name.byte(n) == '.' { end = n } }
+    let path = "$dir/$name"
+    let n: u64 = 2
+    while (try std.sys.Fs.exists(path)).ok() ?? false {
+        path = "$dir/${name[0..end]} $n${name[end..name.len()]}"
+        n += 1
+    }
+    path
+}
+
+/// How far the running download has come.
+fn Outside.far_of_downloads(mut o: Outside, mut s: State) -> bool needs { Native } {
+    let changed = false
+    for id in [d.id for d in s.downloads if d.how == .Running] {
+        let (done, all): (f64, f64) = (0.0, 0.0)
+        if Native.download_far(id, mut done, mut all) != 0 && s.on_far(id, done, all) { changed = true }
+    }
+    changed
+}
+
+/// Has a file chosen and sends it with the call.
+fn Outside.pick_file(mut o: Outside, mut s: State, c: Call) needs { ui.desktop.Host, std.sys.Fs } {
+    let .Ok(picked) = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {})) else { s.toast("The file dialog couldn't be opened."); return }
+    let .Some(files) = picked else { return }
+    if files.is_empty() { return }
+    let .Ok(bytes) = (try std.sys.Fs.read(files[0])) else { s.toast("The file couldn't be read."); return }
+    s.call(with_file(c, files[0], bytes))
 }
 
 fn Outside.keep_prefs(mut o: Outside, mut s: State) needs { std.sys.Fs } {
@@ -407,16 +605,19 @@ pub fn load_prefs(dir: str) -> Prefs needs { std.sys.Fs } {
     decoded<Prefs>(std.bytes.of_str(text)) ?? Prefs {}
 }
 
-pub fn load_session() -> Option<Session> needs { ui.desktop.CredentialHost } {
-    let .Ok(secret) = (try ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT)) else { return .None }
-    decoded<Session>(secret)
+/// Everyone who signed in, the one who used the app last at the end.
+pub fn load_accounts() -> Vec<Session> needs { ui.desktop.CredentialHost } {
+    let .Ok(secret) = (try ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT)) else { return [] }
+    if decoded<Vec<Session>>(secret) is .Some(all) { return all.clone() }
+    // Earlier versions knew one.
+    if decoded<Session>(secret) is .Some(x) { [x.clone()] } else { [] }
 }
 
 // ---------------------------------------------------------------- system
 
 /// Keeps the display on while a video plays, and the pointer and the window's buttons out of it.
 fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
-    let awake = if !s.player.started || s.player.paused { 0 } else if s.player.item.is_music() { 2 } else { 1 }
+    let awake = if s.photos.is_open() && s.photos.runs && !s.player.fills() { 1 } else if !s.player.started || s.player.paused || s.player.asks { 0 } else if s.player.item.is_music() { 2 } else { 1 }
     if awake != o.awake {
         o.awake = awake
         Native.keep_awake(awake)
@@ -425,8 +626,9 @@ fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) 
         o.on_top = s.on_top
         Native.window_float(r.window_handle(ui.app.MAIN), if s.on_top { 1 } else { 0 })
     }
-    let playing = s.player.fills()
-    let controls = !playing || s.player.shows_controls(s.now)
+    let film = s.player.fills()
+    let playing = film || s.photos.is_open()
+    let controls = !playing || (if film { s.player.shows_controls(s.now) } else { s.photos.buttons })
     if playing != o.playing || controls != o.controls {
         o.playing = playing
         o.controls = controls
@@ -435,7 +637,7 @@ fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) 
     }
     if !o.mpv.is_open() { return }
     // Subtitles step up while the controls are there.
-    let sub_pos: u64 = if controls { (100.0 - CONTROLS_H / std.num.max<f32>(s.h, CONTROLS_H) * 100.0).to_u64() } else { 100 }
+    let sub_pos: u64 = if controls { std.num.min<u64>((100.0 - CONTROLS_H / std.num.max<f32>(s.h, CONTROLS_H) * 100.0).to_u64(), s.prefs.subtitle_height) } else { s.prefs.subtitle_height }
     if sub_pos != o.sub_pos {
         o.sub_pos = sub_pos
         o.mpv.set("sub-pos", "$sub_pos")
