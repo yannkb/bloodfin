@@ -134,7 +134,7 @@ fn State.docs_of(s: State, p: Panel) -> Vec<Doc> {
         "backups" => [doc("backups", "/Backup")]
         "new-backup" => [draft("draft", "{\"Database\":true,\"Metadata\":false,\"Subtitles\":false,\"Trickplay\":false}")]
         "logs" => [doc("logs", "/System/Logs"), config]
-        "log" => [Doc { text: true, ..live("log", "/System/Logs/Log?name=${escaped(p.id)}") }]
+        "log" => [Doc { text: true, ..doc("log", "/System/Logs/Log?name=${escaped(p.id)}") }]
         _ => s.title_docs(p)
     }
 }
@@ -172,9 +172,9 @@ pub fn State.rows_of(s: State, p: Panel) -> Vec<Row> {
         "trickplay" => trickplay_rows(p)
 
         "tuners" => tuners_rows(p)
-        "tuner" => tuner_rows(p, "livetv.TunerHosts.${p.id}")
+        "tuner" => if p.place_of(TUNERS, p.id) is .Some(at) { tuner_rows(p, at) } else { [Row.Note("This tuner is gone.")] }
         "new-tuner" => tuner_rows(p, "draft")
-        "guide" => guide_rows(p, "livetv.ListingProviders.${p.id}")
+        "guide" => if p.place_of(GUIDES, p.id) is .Some(at) { guide_rows(p, at) } else { [Row.Note("This guide is gone.")] }
         "new-guide" => guide_rows(p, "draft")
         "channels" => channels_rows(p)
         "recording" => recording_rows(p)
@@ -240,6 +240,8 @@ fn Panel.missing(p: Panel) -> str {
             for f in p.each("folders") { if word(f, "Name").lower() == name.lower() { return "There is already a library called ${word(f, "Name")}." } }
             if p.count("draft.Paths") == 0 { return "Add at least one folder." }
         }
+        "tuner" => if p.place_of(TUNERS, p.id).is_none() { return "This tuner is gone." }
+        "guide" => if p.place_of(GUIDES, p.id).is_none() { return "This guide is gone." }
         "new-tuner" => if p.str("draft.Url").trim().is_empty() { return "Say where the tuner or its channel list is." }
         "new-guide" => if p.str("draft.Type") == "xmltv" && p.str("draft.Path").trim().is_empty() { return "Say where the guide is." }
         _ => {}
@@ -280,24 +282,25 @@ fn State.saves_of_new(s: State, p: Panel) -> Vec<Request> {
     match p.name {
         "new-user" => [Request { method: "POST", path: "/Users/New", body: "{\"Name\":${quoted(p.str("draft.Name").trim())},\"Password\":${quoted(p.str("draft.Password"))}}" }]
         "new-library" => [new_library(p)]
-        "tuner" => [posted("/LiveTv/TunerHosts", p, "livetv.TunerHosts.${p.id}")]
+        "tuner" => [posted("/LiveTv/TunerHosts", p, p.place_of(TUNERS, p.id) ?? "")]
         "new-tuner" => [posted("/LiveTv/TunerHosts", p, "draft")]
-        "guide" => [posted("/LiveTv/ListingProviders?validateListings=true", p, "livetv.ListingProviders.${p.id}")]
+        "guide" => [posted("/LiveTv/ListingProviders?validateListings=true", p, p.place_of(GUIDES, p.id) ?? "")]
         "new-guide" => [posted("/LiveTv/ListingProviders?validateListings=true${if p.str("draft.Type") == "SchedulesDirect" { "&validateLogin=true" } else { "" }}", p, "draft")]
         "new-trigger" => [new_trigger(p)]
-        "new-backup" => [posted("/Backup/Create", p, "draft")]
+        // It answers once the backup is there.
+        "new-backup" => [Request { seconds: 3600, ..posted("/Backup/Create", p, "draft") }]
         "channels" => [Request { method: "POST", path: "/LiveTv/ChannelMappings", body: "{\"ProviderId\":${quoted(p.id)},\"TunerChannelId\":${quoted(tuner)},\"ProviderChannelId\":${quoted(guide)}}" } for (tuner, guide) in p.new_mappings()]
         _ => []
     }
 }
 
-/// The policy a user just made should have, for the libraries picked: the server lets a new one see none.
-fn first_policy(p: Panel, made: std.json.Value) -> Option<Request> {
+/// The policy a user just `made` should have, for the libraries picked: the server lets a new one see none.
+fn first_policy(draft: std.json.Value, made: std.json.Value) -> Option<Request> {
     let id = word(made, "Id")
     if id.is_empty() { return .None }
     let q = Panel { docs: Map.new() }
     q.docs.insert("policy", dig(made, ["Policy"], 0))
-    q.put("policy.EnableAllFolders", .Some(if p.is_on("draft.All") { "true" } else { "false" }))
-    q.put("policy.EnabledFolders", .Some(std.json.encode(if p.is_on("draft.All") { [] } else { p.words("draft.Folders") })))
+    q.put("policy.EnableAllFolders", .Some(if is_so(draft, "All") { "true" } else { "false" }))
+    q.put("policy.EnabledFolders", .Some(std.json.encode(if is_so(draft, "All") { [] } else { words_in(dig(draft, ["Folders"], 0)) })))
     .Some(posted("/Users/$id/Policy", q, "policy"))
 }

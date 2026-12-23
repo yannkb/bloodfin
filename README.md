@@ -31,7 +31,8 @@ It is an unofficial client, not part of the Jellyfin project.
   resumes by itself once, then offers Try Again.
 
 Not there: other languages than English, a light look, Chromecast, reading books and comics in the app itself, screen
-savers, game controllers, HDR output. A plugin with settings of its own design opens them in the browser as well.
+savers, game controllers, finding servers on the network, HDR output. A plugin with settings of its own design opens
+them in the browser as well.
 
 | Keys while a film plays | |
 | --- | --- |
@@ -69,6 +70,9 @@ scripts/bundle.sh --install    # also replaces /Applications/Bloodfin.app (the o
 
 After each rebuild macOS asks once whether the app may read its saved session, because a locally signed
 app counts as a new one. Choose Always Allow, or Deny and sign in again.
+
+A server on https needs a certificate from a public authority. With one that is only trusted in your Keychain the pages
+work, but nothing plays: mpv doesn't look there.
 
 Settings are in `~/Library/Application Support/Bloodfin/settings.json`. On disk the app caches pictures and, while
 something plays, what it read ahead.

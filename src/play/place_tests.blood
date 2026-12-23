@@ -1,0 +1,835 @@
+/// Where something was left: of each version, and when the server didn't hear it. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+/// A file with one sound track, as the server describes a version of a title.
+fn version_json(id: str, name: str) -> str { "{\"Id\":\"$id\",\"Name\":\"$name\",\"Container\":\"mkv\",\"SupportsDirectPlay\":true,\"DefaultAudioStreamIndex\":1,\"MediaStreams\":[{\"Index\":1,\"Type\":\"Audio\"}]}" }
+
+fn ways_json(all: Vec<str>) -> str { "{\"MediaSources\":[${std.text.join(all, ",")}],\"PlaySessionId\":\"ps\"}" }
+
+/// Movie `m` in 1080p, and in 4K as `b`, which has no folder. `first` is the one the server lists first.
+fn two_json(id: str, first: str, ticks: i64, loved: bool = false) -> str {
+    let (a, b) = (version_json("m", "1080p"), version_json("b", "4K"))
+    let all = if first == "m" { "$a,$b" } else { "$b,$a" }
+    movie_json(id, "${if id == "m" { ",\"ParentId\":\"films\"" } else { "" }},\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false,\"IsFavorite\":$loved},\"MediaSources\":[$all]")
+}
+
+/// The page of `m`, both versions of which are there.
+fn two_versions() -> State {
+    let s = in_a_list()
+    act(mut s, .Open("m"))
+    assert answer(mut s, "/Items/m?", 200, two_json("m", "m", 0))
+    assert s.page().item.id == "m" && waiting(s, "/Items/b?") == 0
+    s
+}
+
+test "each version of a film has its own place" {
+    let s = two_versions()
+    act(mut s, .PickSource(1))
+    assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 14400000000))
+    // The page is about that one now, with its place and what can be done with it.
+    assert s.page().item.id == "b" && s.page().version() == "b" && s.page().item.resume_at() == 1440.0
+    act(mut s, .Play { id: "b", resume: true })
+    assert sent(s, "/Items/b/PlaybackInfo").contains("\"MediaSourceId\":\"b\"")
+    assert answer(mut s, "/UserItems/b/UserData", 200, left_json(14400000000))
+    assert answer(mut s, "/Items/b/PlaybackInfo", 200, ways_json([version_json("b", "4K"), version_json("m", "1080p")]))
+    assert std.text.join(told(s), "\n").contains("mediaSourceId=b") && std.text.join(told(s), "\n").contains("start=1440.000")
+    // And back to the other.
+    act(mut s, .Escape)
+    act(mut s, .PickSource(1))
+    assert answer(mut s, "/Items/m?", 200, two_json("m", "b", 0)) && s.page().item.id == "m" && s.page().version() == "m"
+}
+
+test "the page shows the version that was watched last" {
+    let s = in_a_list()
+    act(mut s, .Open("m"))
+    assert answer(mut s, "/Items/m?", 200, two_json("m", "b", 0))
+    assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 14400000000))
+    assert s.page().item.id == "b" && s.page().item.resume_at() == 1440.0 && waiting(s, "/Items/m?") == 0
+    // A favorite is the title itself: no list has its other versions. But those say the same.
+    assert s.main_of(s.page().item).id == "m" && !s.main_of(s.page().item).user_data.is_favorite
+    act(mut s, .SetFavorite { id: s.main_of(s.page().item).id, on: true })
+    assert waiting(s, "/UserFavoriteItems/m") == 1 && waiting(s, "/UserFavoriteItems/b") == 1
+    assert s.main_of(s.page().item).user_data.is_favorite && s.page().item.user_data.is_favorite
+    // Someone who chooses quickly gets the last one chosen.
+    act(mut s, .PickSource(1))
+    act(mut s, .PickSource(0))
+    let _ = answer(mut s, "/Items/m?", 200, two_json("m", "b", 0))
+    assert s.page().item.id == "b"
+    act(mut s, .PickSource(1))
+    assert answer(mut s, "/Items/m?", 200, two_json("m", "b", 0)) && s.page().item.id == "m" && s.page().main.id.is_empty() && s.main_of(s.page().item).id == "m"
+}
+
+/// What the entries of a title's menu act on.
+fn acts_on(s: State, i: Item) -> str {
+    let (heart, list, set) = ("", "", "")
+    for c in s.title_choices(TitleMenu { item: i.clone(), x: 0.0, y: 0.0 }) {
+        match c.msg {
+            .SetFavorite { id, on } => heart = "$id $on"
+            .AddTo { ids, playlist } => if playlist { list = ids.clone() } else { set = ids.clone() }
+            _ => {}
+        }
+    }
+    "heart $heart, playlist $list, collection $set"
+}
+
+test "a heart and a collection mean the film, a playlist the version" {
+    let s = two_versions()
+    s.me.policy.is_administrator = true
+    act(mut s, .PickSource(1))
+    assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 0))
+    assert acts_on(s, s.page().item) == "heart m true, playlist b, collection m"
+    // Refused, the heart goes out again, though the page shows another version.
+    act(mut s, .SetFavorite { id: "m", on: true })
+    assert acts_on(s, s.page().item) == "heart m false, playlist b, collection m"
+    assert answer(mut s, "/UserFavoriteItems/m", 500, "")
+    assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 0)) && answer(mut s, "/Items/m?", 200, two_json("m", "b", 0))
+    assert s.page().item.id == "b" && acts_on(s, s.page().item) == "heart m true, playlist b, collection m"
+    // Split, they are two films.
+    act(mut s, .Reload)
+    assert answer(mut s, "/Items/b?", 200, movie_json("b", ",\"ParentId\":\"films\",\"MediaSources\":[${version_json("b", "4K")}]"))
+    assert acts_on(s, s.page().item) == "heart b true, playlist b, collection b"
+}
+
+test "a heart given in the player is for all versions" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("b", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
+    act(mut s, .Play { id: "b", resume: true })
+    assert answer(mut s, "/UserItems/b/UserData", 200, left_json(6000000000))
+    assert answer(mut s, "/PlaybackInfo", 200, ways_json([version_json("b", "4K"), version_json("m", "1080p")]))
+    start_film(mut s, 6000.0)
+    assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 6000000000))
+    act(mut s, .SetFavorite { id: s.main_of(s.player.item).id, on: true })
+    assert waiting(s, "/UserFavoriteItems/b") == 1 && waiting(s, "/UserFavoriteItems/m") == 1
+}
+
+test "a page that begins with a version knows the film once it is chosen" {
+    let s = signed_in()
+    s.me.policy.is_administrator = true
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "b", name: "Film", kind: "Movie" }] }]
+    act(mut s, .Open("b"))
+    assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 0))
+    act(mut s, .PickSource(1))
+    assert answer(mut s, "/Items/m?", 200, two_json("m", "b", 0, true))
+    assert s.page().item.id == "m" && acts_on(s, s.page().item) == "heart m false, playlist m, collection m"
+    // A film alone, or a channel, has one heart.
+    assert s.versions_of("x") == ["x"] && s.versions_of("m") == ["m", "b"]
+}
+
+test "an episode is another one than the special of the same number" {
+    let e = Item { id: "a", kind: "Episode", index_number: .Some(2), parent_index_number: .Some(1) }
+    assert e.is_same_episode(Item { id: "b", ..e.clone() }) && !e.is_same_episode(Item { id: "b", parent_index_number: .Some(0), ..e.clone() })
+}
+
+test "a version is played from its own place before its page is there" {
+    let s = two_versions()
+    act(mut s, .PickSource(1))
+    act(mut s, .Play { id: "m", resume: true })
+    assert waiting(s, "/UserItems/m/UserData") == 0 && waiting(s, "/MediaSegments/b") == 1
+    assert answer(mut s, "/UserItems/b/UserData", 200, left_json(14400000000))
+    assert answer(mut s, "/Items/m/PlaybackInfo", 200, ways_json([version_json("m", "1080p"), version_json("b", "4K")]))
+    assert s.player.position == 1440.0 && s.player.way.source.id == "b"
+    start_film(mut s, 6000.0)
+    plays_at(mut s, 1800.0)
+    s.outbox = []
+    press(mut s, .Stop)
+    let stop = sent(s, "/Sessions/Playing/Stopped")
+    assert stop.contains("\"ItemId\":\"m\"") && stop.contains("\"MediaSourceId\":\"b\"")
+    // The other version has none of this.
+    assert s.marks.lookup("m").is_none() && s.marks.lookup("b") is .Some(m) && m.left == 1800.0
+}
+
+test "a file that is no title of its own shares the title's place" {
+    let s = two_versions()
+    act(mut s, .PickSource(1))
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/Items/m/PlaybackInfo", 200, ways_json([version_json("m", "1080p"), version_json("b", "4K")]))
+    assert answer(mut s, "/UserItems/b/UserData", 404, "") && !s.player.opened
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert s.player.opened && s.player.position == 600.0 && s.player.kept_as == "m"
+    // Also when the stream has to be opened once more.
+    start_film(mut s, 6000.0)
+    plays_at(mut s, 900.0)
+    press(mut s, .Limit(3000000))
+    assert s.player.kept_as == "m" && s.player.how.version == "b" && !s.player.started
+    press(mut s, .Stop)
+    assert s.prefs.last_words.len() == 1 && s.prefs.last_words[0].id == "m"
+}
+
+test "without a choice it is the title's own file that plays" {
+    let how = Choices {}
+    let film = Item { id: "m", kind: "Movie" }
+    let body = ways_json([version_json("b", "4K"), version_json("m", "1080p")])
+    assert read_way(std.bytes.of_str(body), "http://srv", "tok", film, how) is .Ok(w) && w.source.id == "m"
+    assert read_way(std.bytes.of_str(body), "http://srv", "tok", film, how, "4K") is .Ok(w) && w.source.id == "b"
+    assert read_way(std.bytes.of_str(body), "http://srv", "tok", film, Choices { version: "m" }, "4K") is .Ok(w) && w.source.id == "m"
+}
+
+/// Episode 2 of 3 plays in 1080p, which is the server's title `x2`. Its season lists the 4K ones.
+fn small_episode() -> State {
+    let s = signed_in()
+    let e = episode_json(2, 0).replace("\"Id\":\"e2\"", "\"Id\":\"x2\"")
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([e], 1))
+    act(mut s, .Play { id: "x2", resume: true })
+    assert answer(mut s, "/UserItems/x2/UserData", 200, left_json(0))
+    // The server knows no neighbours of a version it doesn't list, but which one it does.
+    assert answer(mut s, "adjacentTo=x2", 200, list_json([], 0))
+    assert answer(mut s, "startItemId=x2", 200, list_json([episode_json(2, 0)], 1))
+    assert answer(mut s, "adjacentTo=e2", 200, list_json([episode_json(1, 0), episode_json(2, 0), episode_json(3, 0)], 3))
+    assert answer(mut s, "/PlaybackInfo", 200, ways_json([version_json("x2", "1080p"), version_json("e2", "4K")]))
+    start_film(mut s, 1800.0)
+    s
+}
+
+const NEXT_WAYS: u64 = 3
+
+fn next_ways() -> str { ways_json([version_json("e$NEXT_WAYS", "4K"), version_json("x$NEXT_WAYS", "1080p")]) }
+
+test "the next episode plays in the same version, from its place" {
+    let s = small_episode()
+    assert s.player.previous is .Some(p) && p.id == "e1" && s.player.next is .Some(n) && n.id == "e3"
+    press(mut s, .Next)
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, next_ways())
+    assert s.player.way.source.id == "x3" && !s.player.opened
+    // What is known about the other version doesn't count.
+    assert answer(mut s, "/UserItems/e3/UserData", 200, left_json(6000000000)) && !s.player.opened
+    assert answer(mut s, "/UserItems/x3/UserData", 200, left_json(3000000000))
+    assert s.player.opened && s.player.position == 300.0 && s.player.item.id == "e3"
+}
+
+test "the next episode is opened early in the same version" {
+    let s = small_episode()
+    s.outbox = []
+    plays_at(mut s, 1760.0)
+    assert answer(mut s, "/UserItems/e3/UserData", 200, left_json(6000000000))
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, next_ways()) && told(s).is_empty()
+    assert answer(mut s, "/UserItems/x3/UserData", 200, left_json(3000000000))
+    assert std.text.join(told(s), "\n").contains("follow http://srv/Videos/e3/stream?static=true&mediaSourceId=x3") && std.text.join(told(s), "\n").contains("start=300.000")
+    plays_at(mut s, 1799.9)
+    ends(mut s)
+    assert s.player.item.id == "e3" && s.player.kept_as == "x3" && s.player.position == 300.0
+}
+
+// ---------------------------------------------------------------- what the server didn't hear
+
+/// Stopped at half an hour while the line was down. The server has heard of ten minutes.
+fn unheard() -> State {
+    let s = stopped_unheard()
+    assert answer(mut s, "/Sessions/Playing/Stopped", -1005, "")
+    assert s.prefs.last_words.len() == 1
+    s
+}
+
+fn line_is_back(mut s: State) {
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    let _ = answer(mut s, "/System/Info/Public", 200, "{}")
+}
+
+test "the server hears later where something was left" {
+    let s = unheard()
+    s.outbox = []
+    line_is_back(mut s)
+    assert waiting(s, "/Sessions/Playing/Stopped") == 0
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+    // Asked twice, it is still said once.
+    s.say_last_words()
+    assert waiting(s, "/UserItems/m/UserData") == 0
+    assert answer(mut s, "/Sessions/Playing/Stopped", 204, "") && s.prefs.last_words.is_empty()
+}
+
+test "what was left elsewhere since isn't undone" {
+    for (ticks, played) in [(30000000000i64, false), (0, true), (0, false)] {
+        let s = unheard()
+        s.outbox = []
+        line_is_back(mut s)
+        assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(ticks, played))
+        assert waiting(s, "/Sessions/Playing/Stopped") == 0 && s.prefs.last_words.is_empty()
+    }
+}
+
+const ANN: str = "http://srv"
+
+/// The app was started anew, and this user signed in.
+fn next_run(old: State, move who: Session) -> State {
+    let kept = decoded<Prefs>(std.bytes.of_str(std.json.encode(old.prefs))) ?? Prefs {}
+    assert kept == old.prefs && !std.json.encode(old.prefs).contains("tok")
+    let s = State { now: 1000 * SECOND, prefs: kept }
+    s.enter(move who)
+    s
+}
+
+fn ann() -> Session { Session { server: ANN, server_name: "Srv", user_id: "u", user_name: "Ann", token: "new" } }
+
+test "a report under way may be heard though the last one isn't" {
+    for out in [false, true] {
+        let s = playing(0)
+        plays_at(mut s, 600.0)
+        s.on_news(.Flag { name: "pause", value: true })
+        hear_reports(mut s)
+        plays_at(mut s, 900.0)
+        s.on_news(.Flag { name: "pause", value: false })
+        plays_at(mut s, 1800.0)
+        act(mut s, if out { .SignOut } else { .Quit })
+        // What is on the disk by now has to do.
+        let t = next_run(s, ann())
+        line_is_back(mut t)
+        assert answer(mut t, "/UserItems/m/UserData", 200, left_json(9000000000))
+        assert sent(t, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+    }
+}
+
+test "a server that heard only the start puts the place there" {
+    // The film was left at ten minutes, and is watched from its start.
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
+    act(mut s, .Play { id: "m", resume: false })
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    let quick = s.clone()
+    start_film(mut s, 6000.0)
+    // The start changed nothing, neither for this app.
+    assert s.marks.lookup("m") is .Some(m) && m.heard && m.left == 600.0 && s.last_known(s.player.item, Choices {}) == 600.0
+    // The line dies before another report, and the film goes on from what was read ahead.
+    plays_at(mut s, 900.0)
+    press(mut s, .Stop)
+    assert answer(mut s, "/Sessions/Playing/Stopped", -1005, "")
+    // After some minutes of silence the server ended it where it began.
+    s.outbox = []
+    line_is_back(mut s)
+    let same = s.clone()
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0)) && sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":9000000000")
+    // Or it didn't, and the place is where it was before.
+    assert answer(mut same, "/UserItems/m/UserData", 200, left_json(6000000000)) && waiting(same, "/Sessions/Playing/Stopped") == 1
+    // The start may still be under way when it ends.
+    quick.on_news(.Loaded)
+    quick.on_news(.Number { name: "duration", value: 6000.0 })
+    quick.on_news(.Restarted)
+    plays_at(mut quick, 900.0)
+    press(mut quick, .Stop)
+    let next = next_run(quick, ann())
+    line_is_back(mut next)
+    assert answer(mut next, "/UserItems/m/UserData", 200, left_json(0)) && waiting(next, "/Sessions/Playing/Stopped") == 1
+    // What the server hadn't heard before, it hasn't heard with a start either.
+    let u = unheard()
+    assert start_of(mut u, left_json(6000000000)) == "1800.000"
+    start_film(mut u, 6000.0)
+    assert u.marks.lookup("m") is .Some(m) && !m.heard && m.left == 1800.0
+    // Once the server took a later place, the start is over, and a 0 is someone's own word.
+    let t = unheard()
+    t.outbox = []
+    line_is_back(mut t)
+    assert answer(mut t, "/UserItems/m/UserData", 200, left_json(0)) && waiting(t, "/Sessions/Playing/Stopped") == 0
+}
+
+test "what was watched elsewhere since counts for this app too" {
+    // When the app asks, or later, after the server has said that it heard the last position after all.
+    for later in [false, true] {
+        let s = if later { unheard() } else { next_run(unheard(), ann()) }
+        s.outbox = []
+        s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "m", name: "Film", kind: "Movie", user_data: UserData { playback_position_ticks: 30000000000 } }] }]
+        line_is_back(mut s)
+        assert answer(mut s, "/UserItems/m/UserData", 200, left_json(if later { 18000000000 } else { 30000000000 })) && s.prefs.last_words.is_empty()
+        if later { hears(mut s, "{\"MessageType\":\"UserDataChanged\",\"Data\":{\"UserId\":\"u\",\"UserDataList\":[{\"ItemId\":\"m\",\"PlaybackPositionTicks\":30000000000,\"Played\":false,\"IsFavorite\":false}]}}") }
+        // On another device it goes on where the page says.
+        s.remote = Remote { id: "tv", name: "TV" }
+        act(mut s, .Play { id: "m", resume: true })
+        assert sent(s, "/Sessions/tv/Playing").contains("startPositionTicks=30000000000")
+    }
+}
+
+/// Whether all that is left to say is that this title is back at its start, and this app knows it too.
+fn is_at_start(s: State, id: str) -> bool {
+    s.prefs.last_words.len() == 1 && s.prefs.last_words[0].id == id && s.prefs.last_words[0].body.contains("\"PositionTicks\":0,") && s.marks.lookup(id) is .Some(m) && m.left == 0.0
+}
+
+/// The server takes every mark, or fails with all of them.
+fn hear_marks(mut s: State, status: i32) { while answer(mut s, "/UserPlayedItems/", status, "{}") {} }
+
+test "what is marked by hand takes back what the server hasn't heard" {
+    // The film itself, one of several titles, and the show or season of an episode.
+    let film = unheard()
+    let one = film.clone()
+    act(mut one, .SetPlayed { id: "m", on: false })
+    hear_marks(mut one, 200)
+    assert is_at_start(one, "m")
+    let other = film.clone()
+    act(mut other, .SetPlayed { id: "x", on: false })
+    act(mut other, .Each { method: "DELETE", paths: ["/UserPlayedItems/x?userId=u"], said: "Done." })
+    act(mut other, .SetFavorite { id: "m", on: true })
+    hear_marks(mut other, 200)
+    assert answer(mut other, "/UserFavoriteItems/m", 200, "{}")
+    assert other.prefs.last_words == film.prefs.last_words && other.marks.lookup("m") is .Some(m) && m.left == 1800.0
+    act(mut other, .Each { method: "DELETE", paths: ["/UserPlayedItems/x?userId=u", "/UserPlayedItems/m?userId=u"], said: "Done." })
+    hear_marks(mut other, 200)
+    assert is_at_start(other, "m")
+    for of in ["s1", "s"] {
+        let s = small_episode()
+        plays_at(mut s, 600.0)
+        press(mut s, .Stop)
+        assert s.prefs.last_words.len() == 1 && s.prefs.last_words[0].id == "x2"
+        act(mut s, .SetPlayed { id: of.clone(), on: false })
+        hear_marks(mut s, 200)
+        assert is_at_start(s, "x2")
+    }
+    // One version stands for all, and so does the film.
+    for (seen, marked) in [("b", "m"), ("b", "b"), ("m", "b")] {
+        let s = two_versions()
+        if seen == "b" {
+            act(mut s, .PickSource(1))
+            assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 0))
+        }
+        act(mut s, .Play { id: seen.clone(), resume: false })
+        assert answer(mut s, "/PlaybackInfo", 200, ways_json([version_json(seen, "One")]))
+        start_film(mut s, 7200.0)
+        plays_at(mut s, 600.0)
+        press(mut s, .Stop)
+        assert s.prefs.last_words.len() == 1 && s.prefs.last_words[0].id == seen
+        if marked != seen {
+            act(mut s, .PickSource(1))
+            assert answer(mut s, "/Items/$marked?", 200, two_json(marked, marked, 0))
+        }
+        assert s.page().item.id == marked
+        act(mut s, .SetPlayed { id: marked.clone(), on: false })
+        // The page may be closed by the time the server answers.
+        act(mut s, .GoHome)
+        hear_marks(mut s, 200)
+        assert is_at_start(s, seen)
+    }
+    // A version that no page has heard of belongs to the film all the same.
+    let s = two_versions()
+    act(mut s, .PickSource(1))
+    assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 0))
+    s.prefs.last_words = [LastWord { server: ANN, user: "u", id: "c", of: ["c", "m"], body: "x" }]
+    assert s.unheard_of("b") == ["x"]
+}
+
+test "a mark that fails leaves the last position as it was" {
+    for (way, status) in [("on", -1009i32), ("off", 503), ("picks", -1005)] {
+        let s = unheard()
+        if way == "picks" { act(mut s, .Each { method: "POST", paths: ["/UserPlayedItems/x?userId=u", "/UserPlayedItems/m?userId=u"], said: "Done." }) } else { act(mut s, .SetPlayed { id: "m", on: way == "on" }) }
+        hear_marks(mut s, status)
+        assert s.toasts.len() == 1
+        let here = s.clone()
+        s.outbox = []
+        line_is_back(mut s)
+        assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+        assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+        here.outbox = []
+        assert start_of(mut here, left_json(6000000000)) == "1800.000"
+    }
+}
+
+test "a marked film is over for the server as well" {
+    for on in [true, false] {
+        // The stop got lost, so it thinks that the film still plays.
+        let s = unheard()
+        s.outbox = []
+        act(mut s, .SetPlayed { id: "m", on })
+        hear_marks(mut s, 200)
+        // Until it gives up waiting. Then the film is back where the server heard of it last.
+        for ticks in [0i64, 6000000000] {
+            let t = s.clone()
+            assert answer(mut t, "/UserItems/m/UserData", 200, user_data_json(ticks, on))
+            assert sent(t, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":0,")
+            assert answer(mut t, "/Sessions/Playing/Stopped", 204, "") && t.prefs.last_words.is_empty()
+        }
+        // In the next run of the app, too.
+        let u = next_run(s, ann())
+        line_is_back(mut u)
+        assert answer(mut u, "/UserItems/m/UserData", 200, user_data_json(6000000000, on)) && sent(u, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":0,")
+        // Or it was marked otherwise since.
+        let v = s.clone()
+        assert answer(mut v, "/UserItems/m/UserData", 200, user_data_json(0, !on)) && waiting(v, "/Sessions/Playing/Stopped") == 1
+        // Someone who goes on elsewhere is left alone.
+        assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(30000000000, on)) && waiting(s, "/Sessions/Playing/Stopped") == 0 && s.prefs.last_words.is_empty()
+    }
+}
+
+test "what waits behind a slow report doesn't undo a mark" {
+    // The app asks where the film is before the server has heard that report, or after it.
+    for (early, on) in [(true, true), (true, false), (false, true), (false, false)] {
+        let s = playing(0)
+        plays_at(mut s, 600.0)
+        s.on_news(.Flag { name: "pause", value: true })
+        plays_at(mut s, 5880.0)
+        s.on_news(.Flag { name: "pause", value: false })
+        plays_at(mut s, 5900.0)
+        press(mut s, .Stop)
+        act(mut s, .SetPlayed { id: "m", on })
+        assert waiting(s, "/UserPlayedItems/m") == 1 && s.reports.len() == 3
+        hear_marks(mut s, 200)
+        if early { assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(0, on)) }
+        assert answer(mut s, "/Sessions/Playing/Progress", 204, "")
+        if !early { assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(6000000000, on)) }
+        assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":0,") && answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+        assert s.prefs.last_words.is_empty() && waiting(s, "/Sessions/Playing") == 0
+        // That near its end the film would count as watched.
+        for j in s.outbox { if j is .Http { request, .. } { assert !request.body.contains("\"PositionTicks\":5") } }
+    }
+    // What was reported since then is newer, and so is what is about another title.
+    let t = playing(0)
+    plays_at(mut t, 600.0)
+    t.on_news(.Flag { name: "pause", value: true })
+    press(mut t, .Stop)
+    act(mut t, .SetPlayed { id: "m", on: true })
+    let (first, stop) = (t.reports[0].clone(), t.reports[1].clone())
+    let (other, newer) = (QueuedReport { item: "x", ..stop.clone() }, stop.clone())
+    newer.request.body = "newer"
+    t.reports = [first.clone(), other.clone(), stop.clone(), newer.clone()]
+    hear_marks(mut t, 200)
+    assert ["${r.item} ${r.request.body == "newer"}" for r in t.reports] == ["m false", "x false", "m true"]
+}
+
+test "what is under way already doesn't undo a mark either" {
+    for (at, on, item, again) in [(5900.0f64, false, "m", true), (5900.0, true, "m", false), (1800.0, false, "m", false), (5900.0, false, "x", false)] {
+        let s = playing(0)
+        hear_reports(mut s)
+        plays_at(mut s, at)
+        press(mut s, .Stop)
+        s.reports[0].item = item.clone()
+        act(mut s, .SetPlayed { id: "m", on })
+        hear_marks(mut s, 200)
+        assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(0, on))
+        // The server is slow with the stop, and carries it out after the mark. Near its end the film counts as watched then.
+        assert answer(mut s, "/Sessions/Playing/Stopped", 204, "") && waiting(s, "/UserPlayedItems/m") == (if again { 1 } else { 0 })
+        if again { assert sent(s, "/UserPlayedItems/m").starts_with("DELETE") && answer(mut s, "/UserPlayedItems/m", 200, "{}") }
+        assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":0,") && answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+        assert s.reports.is_empty() && s.prefs.last_words.is_empty()
+    }
+}
+
+test "a mark counts in whatever order the server took it and the stop" {
+    for (on, ticks, many) in [(true, 0i64, false), (false, 0, true), (true, 18000000000, true), (false, 18000000000, false)] {
+        let s = playing(0)
+        hear_reports(mut s)
+        plays_at(mut s, 1800.0)
+        press(mut s, .Stop)
+        if many { act(mut s, .Each { method: if on { "POST" } else { "DELETE" }, paths: ["/UserPlayedItems/m?userId=u"], said: "Done." }) } else { act(mut s, .SetPlayed { id: "m", on }) }
+        // It says first that it has heard the stop. That doesn't tell which came first.
+        assert answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+        let fails = s.clone()
+        hear_marks(mut s, 200)
+        assert is_at_start(s, "m") && s.last_known(Item { id: "m", kind: "Movie" }, Choices {}) == 0.0
+        assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(ticks, on))
+        assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":0,") && answer(mut s, "/Sessions/Playing/Stopped", 204, "") && s.prefs.last_words.is_empty()
+        // Without the mark all is said, and what someone else does with the film counts.
+        hear_marks(mut fails, 503)
+        assert fails.last_known(Item { id: "m", kind: "Movie" }, Choices {}) == 1800.0
+        assert answer(mut fails, "/UserItems/m/UserData", 200, user_data_json(0, false)) && waiting(fails, "/Sessions/Playing/Stopped") == 0 && fails.prefs.last_words.is_empty()
+    }
+}
+
+test "a place that is newer than a mark stays" {
+    // The film is played again before the server has answered.
+    let s = unheard()
+    act(mut s, .SetPlayed { id: "m", on: true })
+    assert start_of(mut s, left_json(6000000000)) == "1800.000"
+    start_film(mut s, 6000.0)
+    plays_at(mut s, 2400.0)
+    s.on_news(.Flag { name: "pause", value: true })
+    let t = s.clone()
+    hear_marks(mut t, 200)
+    assert t.marks.lookup("m") is .Some(m) && m.left == 2400.0
+    press(mut s, .Stop)
+    hear_marks(mut s, 200)
+    assert s.prefs.last_words.len() == 1 && s.prefs.last_words[0].body.contains("\"PositionTicks\":24000000000") && s.marks.lookup("m") is .Some(n) && n.left == 2400.0
+}
+
+test "a mark is for one's own account" {
+    for who in [boss(), Session { user_id: "v", user_name: "Vera", ..ann() }] {
+        let s = next_run(unheard(), who.clone())
+        act(mut s, .SetPlayed { id: "m", on: false })
+        hear_marks(mut s, 200)
+        assert s.prefs.last_words.len() == 1 && s.prefs.last_words[0].body.contains("\"PositionTicks\":18000000000")
+    }
+}
+
+test "what was seen to its end is said though it plays again" {
+    let s = playing(0)
+    plays_at(mut s, 600.0)
+    s.on_news(.Flag { name: "pause", value: true })
+    s.on_news(.Flag { name: "pause", value: false })
+    hear_reports(mut s)
+    // The line goes down, and the rest has been read ahead.
+    plays_at(mut s, 5900.0)
+    press(mut s, .Stop)
+    while answer(mut s, "/Sessions/Playing", -1009, "") {}
+    s.outbox = []
+    act(mut s, .Play { id: "m", resume: false })
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    start_film(mut s, 6000.0)
+    plays_at(mut s, 1.0)
+    // The server knows by now, or it doesn't.
+    for ticks in [0i64, 6000000000] {
+        let t = s.clone()
+        assert answer(mut t, "/UserItems/m/UserData", 200, user_data_json(ticks, true)) && waiting(t, "/Sessions/Playing/Stopped") == 0 && t.prefs.last_words.is_empty()
+    }
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000)) && sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":59000000000")
+    assert answer(mut s, "/Sessions/Playing/Stopped", 204, "") && s.prefs.last_words.is_empty()
+    // After a stop the server has to hear that something plays, and from where on.
+    plays_at(mut s, 2.0)
+    s.now += SECOND
+    s.tick()
+    assert waiting(s, "/Sessions/Playing/Progress") == 1
+}
+
+test "what was seen to its end is said before a later stop" {
+    // The film is played again and left at once, before the server has said what it knows; or it never heard the start.
+    for status in [204i32, -1005] {
+        let s = playing(0)
+        plays_at(mut s, 5900.0)
+        press(mut s, .Stop)
+        while answer(mut s, "/Sessions/Playing", -1009, "") {}
+        s.outbox = []
+        act(mut s, .Play { id: "m", resume: false })
+        assert answer(mut s, "/PlaybackInfo", 200, FILE)
+        start_film(mut s, 6000.0)
+        while answer(mut s, "/Sessions/Playing", status, "") {}
+        plays_at(mut s, 1200.0)
+        press(mut s, .Stop)
+        assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":59000000000") && answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+        // By then the server says of the film that it was watched. The later stop counts all the same.
+        assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":12000000000") && answer(mut s, "/Sessions/Playing/Stopped", -1005, "")
+        s.outbox = []
+        line_is_back(mut s)
+        assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(0, true)) && sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":12000000000")
+    }
+    // What waits already isn't said twice, and that of another title not without asking.
+    let t = playing(0)
+    t.prefs.last_words = [LastWord { server: t.base(), user: t.uid(), id: "x", own: [Spot { played: true }], body: "x" }]
+    plays_at(mut t, 5900.0)
+    press(mut t, .Stop)
+    act(mut t, .Play { id: "m", resume: false })
+    assert answer(mut t, "/PlaybackInfo", 200, FILE)
+    t.on_news(.Loaded)
+    t.on_news(.Number { name: "duration", value: 6000.0 })
+    t.on_news(.Restarted)
+    plays_at(mut t, 1200.0)
+    press(mut t, .Stop)
+    let ends = [r.request.body.contains("\"PositionTicks\":59000000000") for r in t.reports if r.kind == .Stop]
+    assert ends == [true, false]
+}
+
+test "last positions outlive the app, and each is for its own user" {
+    let s = next_run(unheard(), boss())
+    line_is_back(mut s)
+    assert waiting(s, "/UserData") == 0 && s.prefs.last_words.len() == 1 && s.marks.lookup("m").is_none()
+    act(mut s, .SignOut)
+    s.enter(ann())
+    line_is_back(mut s)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert answer(mut s, "/Sessions/Playing/Stopped", 204, "") && s.prefs.last_words.is_empty()
+}
+
+test "a film goes on where only the last run of the app knows it was left" {
+    for (ticks, start) in [(6000000000i64, "1800.000"), (30000000000, "3000.000")] {
+        let s = next_run(unheard(), ann())
+        assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
+        assert s.last_known(s.find("m") ?? Item {}, Choices {}) == 1800.0
+        // Marking another title changes nothing about this one.
+        act(mut s, .SetPlayed { id: "x", on: true })
+        assert start_of(mut s, left_json(ticks)) == start
+        assert s.prefs.last_words.len() == 1
+    }
+}
+
+test "a film that only shows why it doesn't play has no newer place" {
+    let s = unheard()
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", -1005, "") && answer(mut s, "/PlaybackInfo", -1005, "")
+    assert s.player.is_open() && !s.player.error.is_empty()
+    s.outbox = []
+    line_is_back(mut s)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+    // Neither has an episode after which it asks if anyone is there.
+    let t = left_alone(2)
+    t.unattended = 1
+    plays_at(mut t, 1799.9)
+    ends(mut t)
+    assert t.player.asks && answer(mut t, "/Sessions/Playing/Stopped", -1005, "")
+    t.outbox = []
+    line_is_back(mut t)
+    assert answer(mut t, "/UserItems/e2/UserData", 200, left_json(0)) && waiting(t, "/Sessions/Playing/Stopped") == 1
+    // But one that plays has.
+    let u = unheard()
+    assert start_of(mut u, left_json(6000000000)) == "1800.000"
+    start_film(mut u, 6000.0)
+    u.outbox = []
+    line_is_back(mut u)
+    let _ = answer(mut u, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert waiting(u, "/Sessions/Playing/Stopped") == 0 && u.prefs.last_words.is_empty()
+}
+
+test "a report that arrived, though its answer didn't, was nobody else's" {
+    // The stop follows it, or is waiting behind it already; and the server heard it, or may have.
+    for (behind, status) in [(false, -1001i32), (true, -1001), (true, 204), (false, 502)] {
+        let s = playing(0)
+        plays_at(mut s, 600.0)
+        s.on_news(.Flag { name: "pause", value: true })
+        hear_reports(mut s)
+        plays_at(mut s, 900.0)
+        s.on_news(.Flag { name: "pause", value: false })
+        if !behind { assert answer(mut s, "/Sessions/Playing/Progress", status, "") }
+        plays_at(mut s, 1800.0)
+        press(mut s, .Stop)
+        if behind { assert answer(mut s, "/Sessions/Playing/Progress", status, "") }
+        assert answer(mut s, "/Sessions/Playing/Stopped", -1005, "")
+        s.outbox = []
+        line_is_back(mut s)
+        assert answer(mut s, "/UserItems/m/UserData", 200, left_json(9000000000))
+        assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+        assert answer(mut s, "/Sessions/Playing/Stopped", -1005, "")
+        assert start_of(mut s, left_json(9000000000)) == "1800.000"
+    }
+}
+
+test "the server has limits of its own for what has begun and what was watched" {
+    // Four minutes of a film are nothing by the usual ones.
+    let s = playing(0)
+    plays_at(mut s, 240.0)
+    s.on_news(.Flag { name: "pause", value: true })
+    hear_reports(mut s)
+    plays_at(mut s, 1800.0)
+    press(mut s, .Stop)
+    assert answer(mut s, "/Sessions/Playing/Stopped", -1005, "")
+    s.outbox = []
+    line_is_back(mut s)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(2400000000)) && waiting(s, "/Sessions/Playing/Stopped") == 1
+    // And after nine tenths of one it counts as watched.
+    let t = playing(0)
+    plays_at(mut t, 5520.0)
+    press(mut t, .Stop)
+    assert answer(mut t, "/Sessions/Playing/Stopped", 204, "")
+    assert start_of(mut t, left_json(55200000000)) == "5520.000"
+}
+
+test "an audiobook counts by minutes" {
+    for (at, total, left, watched) in [
+        (290.0f64, 36000.0f64, 0.0f64, false), (310.0, 36000.0, 310.0, false), (35690.0, 36000.0, 35690.0, false), (35710.0, 36000.0, 0.0, true), (1510.0, 1800.0, 0.0, true), (250.0, 280.0, 0.0, false),
+    ] {
+        let p = Player { item: Item { kind: "AudioBook" }, duration: total, position: at }
+        assert p.left_at() == left && p.is_watched() == watched
+    }
+    let film = Player { item: Item { kind: "Movie" }, duration: 6000.0, position: 310.0 }
+    assert film.left_at() == 310.0 && !film.is_watched()
+}
+
+test "of many places the first and the last are kept" {
+    let r = QueuedReport { item: "m", own: [Spot { ticks: 9 }], kind: .Progress, request: Request.me() }
+    let all = r.tells([Spot { ticks: n * 100 } for n in 0i64..100], false)
+    assert all.len() == SPOTS_MOST && all[0].ticks == 0 && all[1].ticks == 100 && all[all.len() - 1].ticks == 9
+}
+
+test "a report the server refuses isn't sent for ever" {
+    let s = stopped_unheard()
+    assert answer(mut s, "/Sessions/Playing/Stopped", 404, "") && s.prefs.last_words.is_empty()
+    // A film that was heard leaves nothing behind either.
+    let t = stopped_unheard()
+    assert answer(mut t, "/Sessions/Playing/Stopped", 204, "") && t.prefs.last_words.is_empty()
+}
+
+test "a film that starts tells of the one before" {
+    let s = unheard()
+    s.outbox = []
+    s.play_list([clip("x")], 0, false, .None)
+    assert answer(mut s, "/UserItems/x/UserData", 200, left_json(0)) && answer(mut s, "/Items/x/PlaybackInfo", 200, FILE)
+    assert waiting(s, "/UserItems/m/UserData") == 0
+    s.on_news(.Loaded)
+    s.on_news(.Restarted)
+    assert answer(mut s, "/Sessions/Playing", 204, "")
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000)) && answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+    // The server now thinks that nothing plays, so it hears at once that this one does.
+    assert waiting(s, "/Sessions/Playing/Progress") == 0
+    s.now += SECOND / 2
+    s.tick()
+    assert sent(s, "/Sessions/Playing/Progress").contains("\"ItemId\":\"x\"")
+}
+
+test "whoever goes on during the credits has seen it" {
+    for (c, offered) in [(Control.Next, true), (.Skip, true), (.Next, false)] {
+        let s = episode_two()
+        s.prefs.offer_next = offered
+        assert answer(mut s, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Outro\",\"StartTicks\":14000000000,\"EndTicks\":18000000000}]}")
+        start_film(mut s, 1800.0)
+        plays_at(mut s, 1410.0)
+        s.outbox = []
+        press(mut s, c)
+        assert s.player.item.id == "e3" && sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+    }
+    // Not before them.
+    let s = episode_two()
+    start_film(mut s, 1800.0)
+    plays_at(mut s, 1410.0)
+    s.outbox = []
+    press(mut s, .Next)
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":14100000000")
+}
+
+// ---------------------------------------------------------------- channels
+
+const CHANNEL_WAY: str = "{\"MediaSources\":[{\"Id\":\"c\",\"SupportsDirectPlay\":true,\"LiveStreamId\":\"live\"}],\"PlaySessionId\":\"ps\"}"
+
+test "a channel left before it was tuned in to lets go of the tuner" {
+    let s = signed_in()
+    act(mut s, .WatchChannel { id: "c", name: "One" })
+    press(mut s, .Stop)
+    assert waiting(s, "/LiveStreams/Close") == 0
+    assert answer(mut s, "/Items/c/PlaybackInfo", 200, CHANNEL_WAY)
+    assert waiting(s, "/LiveStreams/Close?liveStreamId=live") == 1 && !s.player.is_open()
+}
+
+test "whoever goes while a channel is being tuned in to waits for the tuner" {
+    let s = signed_in()
+    act(mut s, .WatchChannel { id: "c", name: "One" })
+    act(mut s, .Quit)
+    assert s.quit_by.is_some() && s.owes_reports()
+    assert answer(mut s, "/Items/c/PlaybackInfo", 200, CHANNEL_WAY) && s.owes_reports()
+    assert answer(mut s, "/LiveStreams/Close?liveStreamId=live", 204, "") && !s.owes_reports()
+    // One that is tuned in to but hasn't shown a picture yet is given back as well.
+    let t = signed_in()
+    act(mut t, .WatchChannel { id: "c", name: "One" })
+    assert answer(mut t, "/Items/c/PlaybackInfo", 200, CHANNEL_WAY)
+    act(mut t, .Quit)
+    assert t.owes_reports() && answer(mut t, "/LiveStreams/Close?liveStreamId=live", 204, "") && !t.owes_reports()
+    // The account goes last, and only with an answer is there something to give back.
+    for (status, body) in [(200i32, CHANNEL_WAY), (-1001, "")] {
+        let u = signed_in()
+        u.accounts = [boss()]
+        act(mut u, .WatchChannel { id: "c", name: "One" })
+        act(mut u, .SignOut)
+        u.enter(boss())
+        assert whose(u, "/Sessions/Logout").is_empty() && answer(mut u, "/Items/c/PlaybackInfo", status, body)
+        if status == 200 {
+            assert whose(u, "/LiveStreams/Close") == ["tok http://srv/LiveStreams/Close?liveStreamId=live"] && whose(u, "/Sessions/Logout").is_empty()
+            assert answer(mut u, "/LiveStreams/Close", 204, "")
+        }
+        assert whose(u, "/Sessions/Logout") == ["tok http://srv/Sessions/Logout"] && whose(u, "/LiveStreams/Close").len() <= 1
+    }
+}
+
+test "a tuner is given back once" {
+    let s = signed_in()
+    act(mut s, .WatchChannel { id: "c", name: "One" })
+    assert answer(mut s, "/Items/c/PlaybackInfo", 200, CHANNEL_WAY)
+    start_film(mut s, 0.0)
+    s.outbox = []
+    // The report of the stop does it.
+    press(mut s, .Stop)
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"LiveStreamId\":\"live\"") && waiting(s, "/LiveStreams/Close") == 0
+}
+
+test "steps in something of unknown length" {
+    let s = playing(0)
+    s.player.duration = 0.0
+    s.player.item.run_time_ticks = .None
+    s.player.position = 100.0
+    s.outbox = []
+    press(mut s, .Forward)
+    assert was_told(s, "seek 130.000 absolute")
+    s.player.position = 5.0
+    press(mut s, .Back)
+    assert was_told(s, "seek 0.000 absolute")
+    // There is no timeline to drag.
+    press(mut s, .Scrub(0.5))
+    assert s.player.scrub.is_none()
+}

@@ -24,7 +24,7 @@ fn grid_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
 
 fn long_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.page()
-    if trouble(mut v, s, !p.items.is_empty(), p.loading) { return }
+    if trouble(mut v, s, !p.items.is_empty(), p.listing, p.list_error) { return }
     if p.items.is_empty() { empty_grid(mut v, s) } else { item_grid(mut v, s, mut want, p.items) }
 }
 
@@ -55,7 +55,7 @@ fn grid_head(mut v: ui.View<Msg>, s: State) {
         v.row("name", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
             line(mut v, "title", p.title, 24.0, ui.FACE_BOLD, TEXT)
             if is_list(p.side) && p.total > 0 { line(mut v, "count", "${p.total}", 14.0, ui.FACE_REGULAR, FAINT) }
-            if p.loading && !p.items.is_empty() && p.restart { spinner(mut v, "spin", 13.0) }
+            if p.listing && !p.items.is_empty() && p.restart { spinner(mut v, "spin", 13.0) }
             gap_x(mut v, "gap")
             if is_list(p.side) { list_buttons(mut v, s) }
         }
@@ -78,7 +78,8 @@ fn list_buttons(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
     let f = p.filter
     let plays = match p.side { "movies" | "musicvideos" | "videos" | "songs" | "albums" | "mixed" | "favorites" | "episodes" => true, _ => p.library.id.is_empty() && !f.parent.is_empty() && f.fixed.is_empty() && !in_photos(p) }
-    if plays && !p.items.is_empty() {
+    // What is in shows or albums can't be narrowed down like they are.
+    if plays && !p.items.is_empty() && (f.is_single() || f.is_whole()) {
         icon_button(mut v, "play-all", "play.fill", "Play all", IconLook { side: 32.0, size: 14.0 }, .PlayList(false))
         icon_button(mut v, "shuffle", "shuffle", "Shuffle", IconLook { side: 32.0, size: 14.0 }, .PlayList(true))
     }
@@ -204,6 +205,24 @@ fn item_grid(mut v: ui.View<Msg>, s: State, mut want: Wants, items: Vec<Item>) {
             }
         }
     }
+    list_end(mut v, s)
+}
+
+/// Says at the end of a list that there is more, or that it may have changed, when that couldn't be fetched.
+fn list_end(mut v: ui.View<Msg>, s: State) {
+    let p = s.page()
+    if p.list_error.is_empty() && p.is_a_draw() {
+        v.row("rest", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            line(mut v, "why", "These are ${p.items.len()} of ${p.total}, picked at random.", 13.0, ui.FACE_REGULAR, MUTED)
+            button(mut v, "again", .Quiet, "shuffle", "Others", .Sort(.Random))
+        }
+        return
+    }
+    if p.list_error.is_empty() { return }
+    v.row("rest", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        line(mut v, "why", "${if p.restart { "This list may have changed since." } else { "The rest couldn't be loaded." }} ${p.list_error}", 13.0, ui.FACE_REGULAR, MUTED)
+        button(mut v, "again", .Quiet, "arrow.clockwise", "Try Again", .LoadRest)
+    }
 }
 
 /// What a row begins with: its number where the order counts, else its picture.
@@ -318,7 +337,7 @@ fn guide_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let g = p.guide
     let w = s.w - 2.0 * PAD - SIGN_W
     let each = w / GUIDE_SPAN.to_f32()
-    if trouble(mut v, s, !g.channels.is_empty(), p.loading) { return }
+    if trouble(mut v, s, !g.channels.is_empty(), p.listing, p.list_error) { return }
     if g.channels.is_empty() { empty_grid(mut v, s); return }
     v.stack("times", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 20.0 } }) { mut v =>
         for n in 0..(GUIDE_SPAN / GUIDE_STEP) {
@@ -330,6 +349,7 @@ fn guide_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * GUIDE_ROW })
         for r in first..last { v.row_ix(r, ui.Box { h: .Fixed { pt: GUIDE_ROW }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => guide_row(mut v, s, mut want, g.channels[r], w, each) } }
     }
+    list_end(mut v, s)
 }
 
 fn guide_row(mut v: ui.View<Msg>, s: State, mut want: Wants, c: Item, w: f32, each: f32) {

@@ -82,6 +82,9 @@ pub struct Prefs {
 
     width: f32 = 1240.0
     height: f32 = 800.0
+
+    /// Where titles were left that a server hasn't heard of yet.
+    last_words: Vec<LastWord> = []
 }
 
 /// What makes subtitles stand out from the picture.
@@ -143,7 +146,7 @@ pub enum PageKind {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Menu { None, User, Peers, Party, Downloads, Filter, Sort, Days, Source, Audio, Subtitle, Second, Speed, Quality, Chapters, Queue, More, Fit, Repeat, Device }
+pub enum Menu { None, Libraries, User, Peers, Party, Downloads, Filter, Sort, Days, Source, Audio, Subtitle, Second, Speed, Quality, Chapters, Queue, More, Fit, Repeat, Device }
 
 /// One visited page with everything it shows, so Back returns to it as it was.
 pub struct Page {
@@ -184,17 +187,25 @@ pub struct Page {
     guide: Guide = Guide {}
     timers: Vec<Timer> = []
     repeats: Vec<Timer> = []
-    /// The newest request for `items`. Answers to older ones, for another order or filter, don't count.
+    /// The newest request for `items`, or for the guide's channels. Answers to older ones, for another order or
+    /// filter, don't count.
     asked: u64 = 0
     /// That request starts the list over. What it replaces stays on screen until the answer is here.
     restart: bool = false
+    /// It is under way, or why it failed.
+    listing: bool = false
+    list_error: str = ""
 
     // Detail
     item: Item = Item {}
+    /// The title as the library lists it, while `item` is another version of it.
+    main: Item = Item {}
     /// `item` came from its own page and not from a list, so it has people, sources and all.
     full: bool = false
     seasons: Vec<Item> = []
     season: str = ""
+    /// By the user, who then wants to stay there.
+    season_chosen: bool = false
     episodes: Vec<Item> = []
     /// The episode to continue a series with.
     next: Option<Item> = .None
@@ -239,21 +250,26 @@ pub enum Tag {
     /// How something is usually recorded.
     Defaults { series: bool }
     Item(u64)
+    /// The version of the page's title that was chosen, as a title of its own.
+    Version { page: u64, id: str }
     Seasons(u64)
     Episodes { page: u64, season: str }
     SeriesNext(u64)
     /// What was found for a text at one of the places to look.
     Search { text: str, path: str }
-    /// Played or favourite was set.
-    Marked
+    /// Played or favourite was set. `before` are the last words that are older; see `back_to_start`.
+    Marked { before: Vec<str>, on: bool }
     Playback(u64)
-    /// Where the item was left.
-    Place(u64)
-    /// The episodes beside this one, by its id.
-    Around(str)
+    /// Where this one, a title or a version of it, was left.
+    Place { key: u64, id: str }
+    /// The same about one the server hasn't heard the last of.
+    Word(LastWord)
+    /// The episodes beside the one that plays, which its season lists as `listed`, and which one that is.
+    Around { item: str, listed: str }
+    Listed(str)
     Segments(str)
     Lyrics(str)
-    /// All about the title that plays, by its id.
+    /// All about what plays, by its id or that of its version.
     Playing(str)
     /// What is in a list, to play it.
     Gathered(Purpose)
@@ -276,13 +292,13 @@ pub enum Tag {
     Ordered(PlayOrder)
     /// The photos beside this one, or those of a slideshow with "".
     Photos(str)
-    /// One of several titles; see `Batch`.
-    Each
+    /// One of several titles; see `Batch`, and `Marked` for the rest.
+    Each { before: Vec<str>, on: bool }
     /// The song of a page, and what is to be shown before these titles.
     Theme(u64)
-    Intros { items: Vec<Item>, plain: Vec<Item>, how: Choices }
-    /// Something for the group, the groups there are, titles of its list, and the server's time, asked at this one.
-    Party
+    Intros { items: Vec<Item>, plain: Vec<Item>, how: Choices, from: Option<f64> }
+    /// What the group was asked for, the groups there are, titles of its list, and the server's time, asked at this one.
+    Party(str)
     Circles
     PartyTitles(Vec<str>)
     Clock(u64)
@@ -297,15 +313,19 @@ pub enum Tag {
     PinUsed(str)
     /// A document of a page of rows.
     Doc { page: u64, name: str, text: bool }
-    /// Changed documents were sent back.
-    Saved(u64)
-    /// The server was told to do something.
-    Called { page: u64, said: str, missing: str, leave: bool }
+    /// A changed document was sent back, and these are to follow; see `on_saved`.
+    Saved { page: u64, left: Vec<Request>, made: str, user: std.json.Value }
+    /// The server was told to do something, namely `doing`.
+    Called { page: u64, said: str, missing: str, leave: bool, doing: str }
     /// The folders in one on the server.
     Folders(str)
-    /// An answer to an account that isn't the one in use.
-    Elsewhere
+    /// The last words to a server, and those still to come.
+    Farewell(Vec<Job>)
+    /// How to play a channel that isn't wanted any more: the tuner has to be given back, and then follow these.
+    Tuning { url: str, token: str, left: Vec<Job> }
     Ignored
+    /// Whether the server has started.
+    Awake
 }
 
 /// One request for the outside world.
@@ -331,6 +351,8 @@ pub enum Job {
     Visit(str)
     /// Save what is there as a file called `name` in the Downloads folder.
     Fetch { id: u64, url: str, token: str, name: str }
+    /// Stop it, and drop what is there of it.
+    Forget(u64)
     /// Open a file in the app the Mac opens such files with, or show it in the Finder.
     OpenFile { path: str, in_finder: bool }
     /// The live connection to the server; see `wire.blood`.
@@ -342,6 +364,7 @@ pub enum Job {
 pub enum Msg {
     Resized(ui.WindowInfo)
     Quit
+    QuitAnyway
 
     Typed { field: Field, text: str }
     Connect
@@ -404,6 +427,8 @@ pub enum Msg {
     Query(str)
     /// More of its list.
     More
+    /// Tries again to fetch what a list lacks.
+    LoadRest
     /// Opens or closes the choices of a row.
     Choose(str)
     /// Narrows down open choices.
@@ -577,9 +602,12 @@ pub struct State {
 
     /// Files on their way into the Downloads folder, and those that were.
     downloads: Vec<Download> = []
-    /// How many came since nothing was on its way.
-    fetched: u64 = 0
+    /// The titles of those that came since nothing was on its way.
+    fetched: Vec<str> = []
 
+    /// The newest request whose answer starts to play or show something. An older one comes too late: the user has
+    /// started something else since.
+    starts: u64 = 0
     /// Requests under way.
     tags: Map<u64, Tag> = Map.new()
     last_id: u64 = 0
@@ -642,10 +670,7 @@ pub fn State.next_tick(s: State) -> Option<u64> {
 
 /// Everything the pointer and keyboard can do.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    if s.would_lose_changes(msg) {
-        s.ask(Question { title: "Leave without saving?", text: "What you changed on this page is lost.", label: "Leave", bad: true, then: [move msg] })
-        return
-    }
+    if s.would_lose_changes(msg) { s.ask_to_leave(move msg); return }
     // A choice closes the menu it was made in, but only once it is carried out: that can take what the menu knows.
     let open = if s.title_menu is .Some(m) && msg.is_choice() { m.item.id.clone() } else { "" }
     carry_out(mut s, move msg, mut cmds)
@@ -657,8 +682,16 @@ fn Msg.is_choice(m: Msg) -> bool { match m { .Resized(_) | .Strip { .. } | .Scro
 
 fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
+        // Asking twice means it.
+        .Quit => {
+            let insists = s.question is .Some(q) && !q.then.is_empty() && q.then[0] is .QuitAnyway
+            let cost = s.lost_by_quitting()
+            if insists || cost.is_empty() { update(mut s, .QuitAnyway, mut cmds) }
+            else { s.ask(Question { title: "Quit now?", text: move cost, label: "Quit", bad: true, then: [.QuitAnyway] }) }
+        }
         // The last position still has to reach the server: `Outside.turn` waits for that, then ends the app.
-        .Quit => if s.quit_by.is_none() {
+        .QuitAnyway => if s.quit_by.is_none() {
+            s.question = .None
             s.quit_by = .Some(s.now + LAST_WORDS)
             s.leave_party()
             s.stop()
@@ -695,15 +728,12 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.form.stage = .Account
             s.form.error = ""
         }
-        .ChangeServer => s.form = Form { server: s.form.server.clone() }
-        .SignOut => {
-            s.send(.Ignored, Request.logout())
-            s.forget_session()
-            s.leave("")
-        }
+        .ChangeServer => { s.forget_requests(); s.form = Form { server: s.form.server.clone() } }
+        .SignOut => s.sign_out()
         .SwitchTo(n) => s.switch_to(n)
         .SignOutOf(n) => s.sign_out_of(n)
         .AddAccount => {
+            s.say_farewell([])
             s.leave("")
             s.form = Form { server: s.prefs.server.clone() }
         }
@@ -757,6 +787,8 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let look = s.pages[ix].filter.look
             s.pages[ix].filter.look.backwards = if look.sort == by { !look.backwards } else { false }
             s.pages[ix].filter.look.sort = by
+            // The letters only show beside names in their order.
+            if by != .Name { s.pages[ix].filter.letter = "" }
             s.keep_look()
             s.restart_grid()
         }
@@ -783,15 +815,16 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.list_anew(ix)
         }
         .GuideTo(at) => s.turn_guide(at)
-        .WatchChannel { id, name } => if s.in_party() { s.say(NO_CHANNELS) } else { s.close_menus(); s.queue = Queue { repeat: s.queue.repeat }; let known = s.find(id) ?? Item { id: id.clone(), name: name.clone(), kind: "TvChannel" }; s.begin(move known, Choices {}, .None) }
+        .WatchChannel { id, name } => if s.in_party() { s.say(NO_CHANNELS) } else { s.close_menus(); s.starts = 0; s.queue = Queue {}; let known = s.find(id) ?? Item { id: id.clone(), name: name.clone(), kind: "TvChannel" }; s.begin(move known, Choices {}, .None) }
         .Record { id, series } => s.record(id, series)
-        .PickSeason(id) => if s.page().season != id { s.show_season(s.top(), id) }
+        .PickSeason(id) => if s.page().season != id { let ix = s.top(); s.pages[ix].season_chosen = true; s.show_season(ix, id) }
         .PickSource(n) => {
             let ix = s.top()
             s.pages[ix].source = n
             s.pages[ix].audio = .None
             s.pages[ix].subtitle = .None
             s.pages[ix].menu = .None
+            s.show_version(ix)
         }
         .PickAudio(n) => {
             let ix = s.top()
@@ -804,14 +837,18 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.pages[ix].menu = .None
         }
         .SetPlayed { id, on } => {
+            let before = s.unheard_of(id)
             s.mark_played(id, on)
             // From here on that counts, for all episodes of a series too.
-            s.marks = Map.new()
-            s.send(.Marked, Request.set_played(s.uid(), id, on))
+            s.forget_marks()
+            s.send(.Marked { before: move before, on }, Request.set_played(s.uid(), id, on))
         }
         .SetFavorite { id, on } => {
-            s.each_copy(id) { mut d => d.is_favorite = on }
-            s.send(.Marked, Request.set_favorite(s.uid(), id, on))
+            // Whichever version a page or a list shows, its heart says the same.
+            for one in s.versions_of(id) {
+                s.each_copy(one) { mut d => d.is_favorite = on }
+                s.send(if one == id { .Marked { before: [], on } } else { .Ignored }, Request.set_favorite(s.uid(), one, on))
+            }
         }
         .DismissToast(id) => for t in mut s.toasts { if t.id == id { t.until = 0 } }
 
@@ -828,6 +865,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.pages[ix].panel.more += 1
             s.fetch_docs(ix, false)
         }
+        .LoadRest => s.load_rest()
         .Choose(path) => {
             let ix = s.top()
             s.filter = ""
@@ -841,7 +879,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let text = s.page().panel.str(path)
             s.outbox.push(.Write { path: move path, title: move title, text: move text })
         }
-        .Save => s.save()
+        .Save => s.save(s.top())
         .Discard => s.discard()
         // What was chosen has been dealt with, and may be gone.
         .Call(c) => { s.picks = []; s.call(c) }
@@ -858,8 +896,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let asked = std.mem.replace(mut s.question, .None)
             s.blank = .None
             if move asked is .Some(q) {
-                // Leaving a page with changes was one of the questions.
-                if !s.pages.is_empty() && s.would_lose_changes_to(q.then) { let ix = s.top(); s.pages[ix].panel.changed = [] }
+                if q.leaves && !s.pages.is_empty() { let ix = s.top(); s.pages[ix].panel.undo() }
                 for m in q.then { update(mut s, filled(m, q.blanks), mut cmds) }
             }
         }
@@ -877,8 +914,9 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Play { id, resume } => { s.close_menus(); s.play(id, resume) }
         .PlayAt { id, at } => if s.find(id) is .Some(i) {
             s.close_menus()
+            s.starts = 0
             let how = s.chosen(id)
-            if s.in_party() { s.play_for_all([move i], 0, at, how) } else { s.queue = Queue { repeat: s.queue.repeat }; s.begin(move i, move how, .Some(at)) }
+            if s.in_party() { s.play_for_all([move i], 0, at, how) } else { s.queue = Queue { repeat: s.repeat_for(i) }; s.begin(move i, move how, .Some(at)) }
         }
         .PlayHere(n) => { let all = s.page().items.clone(); if n < all.len() && !s.pick(all[n].id) { s.play_list(move all, n, false, .None) } }
         .PlayList(shuffled) => s.play_page(shuffled)
@@ -890,20 +928,21 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .PickAll => s.pick_all()
         .PickNone => s.picks = []
         .PlayPicks(how) => { let all = std.mem.take(mut s.picks); s.on_gathered(move all, how) }
-        .Each { method, paths, said } => { s.picks = []; s.send_each(method, paths, said) }
+        .Each { method, paths, said } => {
+            s.picks = []
+            if !paths.is_empty() && paths[0].starts_with("/UserPlayedItems/") { s.forget_marks() }
+            s.send_each(method, paths, said)
+        }
         .Slides { id, mixed } => s.start_slides(id, mixed)
         .SlidesFrom(id) => s.show_photo(id, true)
         .Photo(k) => s.on_photo_key(k)
         .EditPlaylist(id) => if s.find(id) is .Some(i) { s.close_menus(); s.send(.Playlist { id: id.clone(), name: i.name.clone() }, Request { path: "/Playlists/$id" }) }
         .Download(id) => s.download(id)
         .DropDownload(id) => s.drop_download(id)
-        .AgainDownload(id) => {
-            for d in mut s.downloads { if d.id == id { d.how = .Waiting; d.done = 0.0 } }
-            s.next_download()
-        }
-        .TidyDownloads => { s.close_menus(); s.downloads = [d.clone() for d in s.downloads if d.how == .Waiting || d.how == .Running] }
+        .AgainDownload(id) => s.again_download(id)
+        .TidyDownloads => { s.close_menus(); for id in [d.id for d in s.downloads if d.how == .Done || d.how == .Failed] { s.drop_download(id) } }
         .OpenBook(id) => if s.find(id) is .Some(i) { s.close_menus(); s.fetch_file(i, true) }
-        .OpenFile { path, in_finder } => { s.close_menus(); s.outbox.push(.OpenFile { path: move path, in_finder }) }
+        .OpenFile { path, in_finder } => { s.close_menus(); if in_finder { s.outbox.push(.OpenFile { path: move path, in_finder }) } else { s.open_file(path) } }
         .Delete(id) => { s.close_menus(); s.send(.Deleted(id.clone()), Request { method: "DELETE", path: "/Items/$id" }) }
         .Player(c) => s.control(c)
         .ShowPlaying(side) => s.show_playing(side)

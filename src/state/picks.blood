@@ -92,7 +92,7 @@ fn State.pick_choices(s: State) -> Vec<Choice> {
         if n > 1 && videos == n { out.push(pictured("arrow.triangle.merge", "Merge the Versions…", Msg.Ask(Question { title: "Make them one title?", text: "The $n titles you chose become versions of one film or episode. They can be split again.", label: "Merge", then: [call("POST", "/Videos/MergeVersions?ids=$ids", "They are one title now.")] }))) }
         out.push(pictured("arrow.triangle.2.circlepath", "Refresh Metadata…", refresh_question(all)))
     }
-    if policy.is_administrator || policy.enable_content_deletion { out.push(pictured("trash", "Delete…", warn("Delete ${if n == 1 { "“${all[0].name}”" } else { "these $n titles" }}?", "Their files are deleted from the server’s disk. This can't be undone.", "Delete", call("DELETE", "/Items?ids=$ids", "Deleted.")))) }
+    if policy.enable_content_deletion || !policy.enable_content_deletion_from_folders.is_empty() { out.push(pictured("trash", "Delete…", warn("Delete ${if n == 1 { "“${all[0].name}”" } else { "these $n titles" }}?", "Their files are deleted from the server’s disk. This can't be undone.", "Delete", call("DELETE", "/Items?ids=$ids", "Deleted.")))) }
     out
 }
 
@@ -108,7 +108,10 @@ fn State.send_each(mut s: State, method: str, paths: Vec<str>, said: str) {
     s.batch.left += paths.len()
     s.batch.all += paths.len()
     s.batch.said = said.clone()
-    for p in paths { s.send(.Each, Request { method: method.clone(), path: p.clone() }) }
+    for p in paths {
+        let before: Vec<str> = if p.starts_with("/UserPlayedItems/") { s.unheard_of(last_piece(p.split("?")[0], "/")) } else { [] }
+        s.send(.Each { before: move before, on: method == "POST" }, Request { method: method.clone(), path: p.clone() })
+    }
 }
 
 fn State.on_each(mut s: State, why: str) {

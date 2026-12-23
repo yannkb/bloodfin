@@ -21,9 +21,49 @@ test "a lost connection is opened again, later each time" {
     }
     assert waits == [2, 4, 8, 16, 32, 60, 60, 60] && opened(s) == 9
     // Once it is up again, what changed meanwhile is fetched, and the next loss is a first one.
-    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    line_is_back(mut s)
     assert s.wire.tries == 0 && s.wire.renew_at.is_some()
     assert sent(s, "/Sessions/Capabilities/Full").contains("\"SupportsMediaControl\":true")
+}
+
+test "a server that is still starting is left alone until it answers" {
+    let s = signed_in()
+    s.outbox = []
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    let waits: Vec<u64> = []
+    for _ in 0..3 {
+        assert answer(mut s, "/System/Info/Public", 503, "<html>") && s.wire.renew_at.is_none() && s.toasts.is_empty()
+        s.wire.alive_at = .None
+        assert s.wire.next_tick(false) == s.wire.ask_at
+        let at = s.wire.ask_at ?? 0
+        waits.push((at - s.now) / SECOND)
+        s.now = at
+        s.tick()
+    }
+    assert waits == [2, 4, 6] && waiting(s, "/Sessions/Capabilities/Full") == 0 && waiting(s, "/Users/Me") == 0
+    // The connection broke meanwhile. An answer to an older question says nothing about the new one.
+    let early = s.clone()
+    let _ = s.on_wire(0, [])
+    assert s.wire.ask_at.is_none()
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    assert answer(mut s, "/System/Info/Public", -1005, "") && waiting(s, "/Sessions/Capabilities/Full") == 0
+    // Then it hears what this app can do, and the app what it couldn't learn when it began.
+    assert answer(mut s, "/System/Info/Public", 200, "{}")
+    assert waiting(s, "/Sessions/Capabilities/Full") == 1 && waiting(s, "/Users/Me") == 1 && s.wire.renew_at.is_some() && s.wire.ask_at.is_none()
+    // Without a break of the line, it had to be waited for all the same.
+    assert answer(mut early, "/System/Info/Public", 503, "")
+    let _ = early.on_wire(0, [])
+    assert early.wire.ask_at.is_none()
+    let late = signed_in()
+    hears(mut late, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    assert answer(mut late, "/System/Info/Public", 503, "")
+    late.now = late.wire.ask_at ?? 0
+    late.tick()
+    assert answer(mut late, "/System/Info/Public", 200, "{}") && late.wire.renew_at.is_some()
+    // One that was there all the time is asked for nothing twice.
+    let t = signed_in()
+    line_is_back(mut t)
+    assert t.wire.renew_at.is_none() && waiting(t, "/Sessions/Capabilities/Full") == 1
 }
 
 test "the server hears a sign of life twice in the time it allows" {
@@ -33,6 +73,23 @@ test "the server hears a sign of life twice in the time it allows" {
     for _ in 0..4 { s.tick(); s.now += 15 * SECOND }
     for j in s.outbox { if j is .SendWire(m) && m.contains("KeepAlive") { n += 1 } }
     assert n == 2
+}
+
+test "what another user sends can't make this app call other addresses, or end it" {
+    let s = signed_in()
+    let from = s.outbox.len()
+    for id in ["../System/Shutdown?x=", "a/b", "a%2Fb", "x y", ""] {
+        for name in ["DisplayContent", "PlayTrailers"] { hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"$name\",\"Arguments\":{\"ItemId\":\"$id\",\"ItemName\":\"X\",\"ItemType\":\"Movie\"}}}") }
+    }
+    for n in from..s.outbox.len() { if s.outbox[n] is .Http { url, .. } { assert !url.contains("/Items/") } }
+    assert s.page().kind == .Home
+    hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"DisplayContent\",\"Arguments\":{\"ItemId\":\"0d4d2ff4-aB\",\"ItemName\":\"X\",\"ItemType\":\"Movie\"}}}")
+    assert waiting(s, "/Items/0d4d2ff4-aB") > 0
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":9223372036854775807}")
+    s.tick()
+    hears(mut s, "{\"MessageType\":\"Play\",\"Data\":{\"ItemIds\":[\"m\"],\"StartIndex\":-3,\"PlayCommand\":\"PlayNow\"}}")
+    assert answer(mut s, "ids=m", 200, list_json([movie_json("m", "")], 1))
+    assert s.player.item.id == "m"
 }
 
 test "changes on the server are fetched once they settle, and not behind a film" {

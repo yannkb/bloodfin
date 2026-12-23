@@ -31,7 +31,7 @@ fn new_user_rows(p: Panel) -> Vec<Row> {
 
 fn State.user_rows(s: State, p: Panel) -> Vec<Row> {
     let out: Vec<Row> = [Row.Sides([("", "Profile"), ("access", "Access"), ("limits", "Parental Control"), ("password", "Password")])]
-    let rest = match p.side { "access" => user_access(p), "limits" => user_limits(p), "password" => user_password(p), _ => s.user_profile(p) }
+    let rest = match p.side { "access" => user_access(p), "limits" => user_limits(p), "password" => user_password(p, p.str("user.Id") == s.uid()), _ => s.user_profile(p) }
     for r in move rest { out.push(move r) }
     out
 }
@@ -71,7 +71,7 @@ fn State.user_profile(s: State, p: Panel) -> Vec<Row> {
 /// Changing the picture of a user.
 fn picture_buttons(id: str, has: bool) -> Vec<Knob> {
     let out: Vec<Knob> = [knob("Choose a Picture", "photo", Msg.PickFile(Call { requests: [Request { method: "POST", path: "/UserImage?userId=$id", body: "{0}", kind: "image" }], said: "The picture was changed." }))]
-    if has { out.push(knob("Remove the Picture", "", call("DELETE", "/UserImage?userId=$id", "The picture was removed."))) }
+    if has { out.push(knob("Remove the Picture", "", warn("Remove the picture?", "", "Remove", call("DELETE", "/UserImage?userId=$id", "The picture was removed.")))) }
     out
 }
 
@@ -92,7 +92,7 @@ fn user_access(p: Panel) -> Vec<Row> {
 }
 
 /// Kinds of titles that may have no age rating.
-const UNRATED: [(str, str); 7] = [("Movie", "Movies"), ("Series", "Shows"), ("Music", "Music"), ("Book", "Books"), ("Trailer", "Trailers"), ("LiveTvProgram", "Live TV"), ("ChannelContent", "Channels")]
+const UNRATED: [(str, str); 7] = [("Movie", "Movies"), ("Series", "Shows"), ("Music", "Music"), ("Book", "Books"), ("Trailer", "Trailers"), ("LiveTvChannel", "Live TV"), ("ChannelContent", "Channels")]
 
 fn user_limits(p: Panel) -> Vec<Row> {
     // Ratings that let in the same titles are one choice.
@@ -132,16 +132,17 @@ fn user_limits(p: Panel) -> Vec<Row> {
 
 fn spaced_day(d: str) -> str { match d { "Everyday" => "Every day", "Weekday" => "Monday to Friday", "Weekend" => "Weekends", _ => d.clone() } }
 
-fn user_password(p: Panel) -> Vec<Row> {
+fn user_password(p: Panel, me: bool) -> Vec<Row> {
     let id = p.str("user.Id")
     let has = p.is_on("user.HasPassword")
+    if me { return [Row.Buttons([own_password(id, has)])] }
     let out: Vec<Row> = [Row.Note(if has { "Set a new password if this one was forgotten." } else { "This user has no password: anyone who can reach the server can sign in as them." })]
     let set = Msg.Ask(Question {
         title: "New password for ${p.str("user.Name")}", label: "Set", blanks: [Blank { label: "New password", kind: .Secret }]
         then: [call("POST", "/Users/Password?userId=$id", "The password was changed.", "{\"NewPw\":\"{0}\"}")]
     })
     let buttons: Vec<Knob> = [main_knob("Set a Password", "key", move set)]
-    if has { buttons.push(knob("Remove the Password", "", warn("Remove the password?", "Anyone who can reach the server can then sign in as ${p.str("user.Name")}.", "Remove", call("POST", "/Users/Password?userId=$id", "The password was removed.", "{\"ResetPassword\":true}")))) }
+    if has && !p.is_on("user.Policy.IsAdministrator") { buttons.push(knob("Remove the Password", "", warn("Remove the password?", "Anyone who can reach the server can then sign in as ${p.str("user.Name")}.", "Remove", call("POST", "/Users/Password?userId=$id", "The password was removed.", "{\"ResetPassword\":true}")))) }
     out.push(.Buttons(move buttons))
     out
 }

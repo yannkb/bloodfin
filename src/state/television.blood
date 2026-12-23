@@ -35,8 +35,6 @@ pub struct Guide {
     shows: Map<str, Vec<Item>> = Map.new()
     /// The newest request for them.
     asked: u64 = 0
-    /// More channels are on their way.
-    growing: bool = false
 }
 
 // ---------------------------------------------------------------- shelves
@@ -73,21 +71,21 @@ fn State.recording_shelves(s: State) -> Vec<Wanted> {
 
 fn State.load_guide(mut s: State, ix: u64) {
     if s.pages[ix].guide.from == 0 { s.pages[ix].guide.from = s.wall / GUIDE_STEP * GUIDE_STEP }
-    s.pages[ix].guide.channels = []
-    s.pages[ix].loading = true
     s.load_channels(ix, 0)
 }
 
 fn State.load_channels(mut s: State, ix: u64, start: u64) {
-    s.pages[ix].guide.growing = true
     s.send(.Channels(s.pages[ix].key), Request.get("/LiveTv/Channels", [("userId", s.uid()), ("enableFavoriteSorting", "true"), ("startIndex", "$start"), ("limit", "$CHANNELS_AT_ONCE")]))
+    s.expect_list(ix, start == 0)
 }
 
-fn State.on_channels(mut s: State, page: u64, body: [u8]) -> bool {
+fn State.on_channels(mut s: State, id: u64, page: u64, body: [u8]) -> bool {
     let .Some(ix) = s.page_index(page) else { return true }
+    if s.pages[ix].asked != id { return true }
     let .Some(r) = decoded<Items>(body) else { return false }
-    s.pages[ix].loading = false
-    s.pages[ix].guide.growing = false
+    if s.pages[ix].restart { s.pages[ix].guide.channels = [] }
+    s.pages[ix].restart = false
+    s.pages[ix].listing = false
     for c in r.items { s.pages[ix].guide.channels.push(c.clone()) }
     s.pages[ix].guide.total = if r.items.is_empty() { s.pages[ix].guide.channels.len() } else { r.total_record_count }
     s.load_listings(ix)
@@ -112,7 +110,7 @@ fn State.load_listings(mut s: State, ix: u64) {
 fn State.on_listings(mut s: State, id: u64, page: u64, body: [u8]) {
     let .Some(ix) = s.page_index(page) else { return }
     if s.pages[ix].guide.asked != id { return }
-    let .Some(r) = decoded<Items>(body) else { return }
+    let .Some(r) = decoded<Items>(body) else { s.toast(problem(UNREADABLE)); return }
     let all: Map<str, Vec<Item>> = Map.new()
     for c in s.pages[ix].guide.channels {
         let on = [i.clone() for i in r.items if i.channel_id is .Some(at) && at == c.id]
@@ -170,7 +168,7 @@ pub fn State.schedule_rows(s: State, p: Page) -> Vec<Row> {
         if !t.record_any_time { facts.push("at ${s.time_text(unix(t.start_date ?? ""))}") }
         out.push(.Line(Line {
             title: t.name.clone(), detail: std.text.join(facts, " "), symbol: "repeat.circle", open: if may { [show("series-timer", t.id)] } else { [] }
-            buttons: if may { [knob("Cancel", "xmark.circle", warn("Stop recording this series?", t.name, "Stop Recording", call("DELETE", "/LiveTv/SeriesTimers/${t.id}", "It won't be recorded any more.")))] } else { [] }
+            buttons: if may { [knob("Cancel", "xmark.circle", end_series(t.name, call("DELETE", "/LiveTv/SeriesTimers/${t.id}", "It won't be recorded any more.")))] } else { [] }
         }))
     }
     out
@@ -185,7 +183,7 @@ fn State.record(mut s: State, id: str, series: bool) {
 fn State.on_defaults(mut s: State, series: bool, body: [u8]) {
     let page = if s.pages.is_empty() { 0 } else { s.page().key }
     let request = Request { method: "POST", path: if series { "/LiveTv/SeriesTimers" } else { "/LiveTv/Timers" }, body: std.text.from_utf8_lossy(body) }
-    s.send(.Called { page, said: if series { "The series will be recorded." } else { "It will be recorded." }, missing: "", leave: false }, move request)
+    s.send(.Called { page, said: if series { "The series will be recorded." } else { "It will be recorded." }, missing: "", leave: false, doing: "" }, move request)
 }
 
 // ---------------------------------------------------------------- times

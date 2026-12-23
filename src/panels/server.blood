@@ -150,7 +150,7 @@ fn branding_rows(p: Panel) -> Vec<Row> { [
     p.switch("branding.SplashscreenEnabled", "Splash screen", "A picture shown while the web client starts.")
     Row.Buttons([
         knob("Upload a Picture", "square.and.arrow.up", Msg.PickFile(Call { requests: [Request { method: "POST", path: "/Branding/Splashscreen", body: "{0}", kind: "image" }], said: "The picture was replaced." }))
-        knob("Use the Built-in One", "", call("DELETE", "/Branding/Splashscreen", "The picture was removed.")),
+        knob("Use the Built-in One", "", warn("Use the built-in picture?", "The one that was uploaded is deleted.", "Use It", call("DELETE", "/Branding/Splashscreen", "The picture was removed."))),
     ])
     Row.Head("Web Client"), p.long("branding.CustomCss", "Custom CSS", "Changes the look of the web client. This app doesn't use it.")
 ] }
@@ -213,6 +213,8 @@ fn State.backups_rows(s: State, p: Panel) -> Vec<Row> {
     let out: Vec<Row> = [Row.Note("A backup holds the server's settings and users, and what you choose besides. It stays on the server's disk."), Row.Buttons([main_knob("New Backup", "plus", show("new-backup"))])]
     let all = p.each("backups")
     if all.is_empty() { out.push(.Note("There is no backup yet.")) }
+    // The newest first; the server lists its files as they come.
+    all.sort_by(|a, b| std.text.cmp(word(b, "DateCreated"), word(a, "DateCreated")))
     for b in all {
         let path = word(b, "Path")
         let file = last_piece(path.replace("\\", "/"), "/")
@@ -254,7 +256,7 @@ fn log_rows(p: Panel) -> Vec<Row> {
     let text = p.str("log")
     let all = text.lines()
     let from = if all.len() > LOG_LINES { all.len() - LOG_LINES } else { 0 }
-    let out: Vec<Row> = [Row.Buttons([knob("Copy All", "doc.on.doc", Msg.Copy(text.clone()))])]
+    let out: Vec<Row> = [Row.Buttons([knob("Load Again", "arrow.clockwise", .Reload), knob("Copy All", "doc.on.doc", Msg.Copy(text.clone()))])]
     if from > 0 { out.push(.Note("The last $LOG_LINES of ${all.len()} lines.")) }
     for i in from..all.len() { out.push(.Text(all[i].clone())) }
     out

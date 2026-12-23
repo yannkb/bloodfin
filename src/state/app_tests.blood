@@ -185,15 +185,99 @@ test "two answers to Quick Connect sign in once" {
 
 test "a refused token leads back to signing in" {
     let s = playing(0)
+    assert answer(mut s, "/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\"}")
     s.outbox = []
     act(mut s, .Reload)
     assert answer(mut s, "/UserViews", 401, "")
+    // It could be a right that is lacking. The server says whether it still knows the user, asked once.
+    assert s.session.is_some() && waiting(s, "/Users/Me") == 1
+    assert answer(mut s, "/Shows/NextUp", 401, "") && waiting(s, "/Users/Me") == 1
+    assert answer(mut s, "/Users/Me", 401, "")
     assert s.session.is_none() && s.pages.is_empty() && !s.player.is_open()
     assert s.form.stage == .Account && s.form.server_name == "Srv" && s.form.user == "Ann" && !s.form.error.is_empty()
     assert was_told(s, "close")
     let forgotten = false
     for j in s.outbox { if j is .KeepAccounts { forgotten = s.accounts.is_empty() } }
     assert forgotten
+}
+
+test "a right that is lacking signs nobody out" {
+    let s = in_a_list()
+    assert answer(mut s, "/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\"}")
+    act(mut s, .Call(Call { requests: [Request { method: "DELETE", path: "/Items?ids=m" }], said: "Deleted." }))
+    assert answer(mut s, "/Items?ids=m", 401, "Unauthorized access")
+    assert s.toasts.len() == 1 && s.toasts[0].text == "Your account isn't allowed to do that."
+    assert answer(mut s, "/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\"}")
+    assert s.uid() == "u" && s.page().kind == .Grid
+}
+
+/// The token and address of every request with `part` in its URL.
+fn whose(s: State, part: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in s.outbox { if j is .Http { url, token, .. } && url.contains(part) { out.push("$token $url") } }
+    out
+}
+
+fn boss() -> Session { Session { server: "http://other", server_name: "Other", user_id: "boss", user_name: "Boss", token: "tok2" } }
+
+test "a late answer to signing in counts for nothing at another server" {
+    let s = State { form: Form { stage: .Account, url: "http://nas:8096", server_name: "Nas", user: "ann" }, accounts: [boss()] }
+    act(mut s, .SignIn)
+    act(mut s, .ChangeServer)
+    assert !answer(mut s, "/Users/AuthenticateByName", 200, SESSION) && s.session.is_none()
+
+    s.form = Form { stage: .Account, url: "http://nas:8096", server_name: "Nas", user: "ann" }
+    act(mut s, .SignIn)
+    act(mut s, .SwitchTo(0))
+    assert !answer(mut s, "/Users/AuthenticateByName", 200, SESSION)
+    assert s.uid() == "boss" && s.accounts.len() == 1 && s.accounts[0].token == "tok2"
+}
+
+test "the server hears where playback stopped before its account goes" {
+    let s = playing(0)
+    s.keep_session(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+    s.know_also([boss()])
+    plays_at(mut s, 42.0)
+    s.on_news(.Flag { name: "pause", value: true })
+    let paused = waiting(s, "/Sessions/Playing/Progress")
+    act(mut s, .SwitchTo(0))
+    assert s.uid() == "boss" && s.accounts.len() == 2 && paused == 1
+    // One after the other: the pause is still under way, and what comes later has to arrive later.
+    assert waiting(s, "/Sessions/Playing/Stopped") == 0 && s.owes_reports()
+    assert answer(mut s, "/Sessions/Playing/Progress", 204, "")
+    assert whose(s, "/Sessions/Playing/Stopped") == ["tok http://srv/Sessions/Playing/Stopped"] && sent(s, "Stopped").contains("\"PositionTicks\":420000000")
+    assert answer(mut s, "/Sessions/Playing/Stopped", 204, "") && !s.owes_reports()
+
+    // Signing out ends the token, so that comes last.
+    let s2 = playing(0)
+    plays_at(mut s2, 42.0)
+    act(mut s2, .SignOut)
+    assert s2.session.is_none() && whose(s2, "/Sessions/Logout").is_empty()
+    assert answer(mut s2, "/Sessions/Playing/Stopped", -1001, "")
+    assert whose(s2, "/Sessions/Logout") == ["tok http://srv/Sessions/Logout"] && s2.owes_reports()
+    act(mut s2, .Quit)
+    assert answer(mut s2, "/Sessions/Logout", 204, "") && !s2.owes_reports()
+}
+
+test "a server that only leads to another address is asked there from then on" {
+    let s = State {}
+    act(mut s, .Typed { field: .Server, text: "http://media.example.org" })
+    act(mut s, .Connect)
+    let id: u64 = 0
+    s.tags.for_each { n, _ => id = n }
+    s.on_moved(id, "https://media.example.org/jf/System/Info/Public")
+    assert answer(mut s, "/System/Info/Public", 200, "{\"ServerName\":\"Media\",\"Id\":\"x\"}")
+    assert s.form.url == "https://media.example.org/jf"
+    act(mut s, .Typed { field: .User, text: "ann" })
+    act(mut s, .SignIn)
+    assert waiting(s, "https://media.example.org/jf/Users/AuthenticateByName") == 1
+}
+
+test "accounts the Keychain held back join the others" {
+    let s = signed_in()
+    s.keep_session(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "new" })
+    s.know_also([Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "old" }, boss()])
+    assert [a.token.clone() for a in s.accounts] == ["tok2", "new"]
 }
 
 test "home shelves follow the order of the libraries" {
@@ -233,9 +317,54 @@ test "a grid grows when its end comes near and starts over with a new order" {
     act(mut s, .Sort(.Added))
     assert s.page().items.len() == 100
     assert answer(mut s, "startIndex=100", 200, hundred(100))
-    assert s.page().items.len() == 100 && s.page().loading
+    assert s.page().items.len() == 100 && s.page().listing
     assert answer(mut s, "sortBy=DateCreated", 200, hundred(500))
-    assert s.page().items.len() == 100 && s.page().items[0].id == "500" && !s.page().loading
+    assert s.page().items.len() == 100 && s.page().items[0].id == "500" && !s.page().listing
+}
+
+test "titles marked in a list of unwatched ones make it skip none" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder", collection_type: .Some("movies") }]
+    act(mut s, .Open("lib"))
+    act(mut s, .Condition { name: "filters", value: "IsUnplayed" })
+    assert answer(mut s, "IsUnplayed", 200, hundred(0))
+    for id in ["3", "7"] { act(mut s, .SetPlayed { id: id.clone(), on: true }) }
+    s.pages[1].list_y = -3000.0
+    s.load_more()
+    // The server's list is two shorter by now, and so what comes next has moved up.
+    assert waiting(s, "startIndex=98&") == 1
+    assert answer(mut s, "startIndex=98&", 200, list_json([movie_json("${100 + i}", "") for i in 0u64..100], 248))
+    let ids = [i.id.clone() for i in s.page().items]
+    assert ids.len() == 200 && ids[99] == "99" && ids[100] == "100" && s.page().total == 250
+    // Nothing comes twice when titles came in at the front instead.
+    s.pages[1].list_y = -9000.0
+    s.load_more()
+    assert answer(mut s, "startIndex=198&", 200, list_json([movie_json("${190 + i}", "") for i in 0u64..60], 258))
+    assert s.page().items.len() == 250 && s.page().items[249].id == "249"
+}
+
+test "a random order comes in one piece" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder", collection_type: .Some("movies") }]
+    act(mut s, .Open("lib"))
+    act(mut s, .Sort(.Random))
+    assert sent(s, "sortBy=Random").contains("&startIndex=0&limit=1000")
+    assert answer(mut s, "sortBy=Random", 200, list_json([movie_json("$i", "") for i in 0u64..100], 5000))
+    s.pages[1].list_y = -3000.0
+    s.load_more()
+    assert waiting(s, "sortBy=Random") == 0 && s.page().total == 5000
+    // Its end says that these aren't all, and has a button for others.
+    assert s.page().is_a_draw()
+    act(mut s, .Sort(.Random))
+    assert !s.page().is_a_draw() && answer(mut s, "sortBy=Random", 200, list_json([movie_json("$i", "") for i in 0u64..100], 100)) && !s.page().is_a_draw()
+}
+
+test "another order forgets the letter, which nobody could take back" {
+    let s = in_a_list()
+    act(mut s, .Letter("E"))
+    assert sent(s, "/Items?").contains("nameStartsWith=E")
+    act(mut s, .Sort(.Added))
+    assert !sent(s, "/Items?").contains("nameStartsWith")
 }
 
 test "a failed page says why and tries again on request" {
@@ -243,11 +372,11 @@ test "a failed page says why and tries again on request" {
     s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder" }]
     act(mut s, .Open("lib"))
     assert answer(mut s, "/Items?", -1001, "")
-    assert s.page().error == "The server took too long to answer." && !s.page().loading
+    assert s.page().list_error == "The server took too long to answer." && !s.page().listing && s.toasts.is_empty()
     s.load_more()
     assert waiting(s, "/Items?") == 0
     act(mut s, .Reload)
-    assert waiting(s, "/Items?") == 1 && s.page().error.is_empty()
+    assert waiting(s, "/Items?") == 1 && s.page().list_error.is_empty()
 }
 
 test "watched and favourite show at once and come back when the server refuses" {
@@ -287,6 +416,73 @@ test "a series opens at the season being watched" {
     assert s.page().episodes.len() == 1
     act(mut s, .PickSeason("s1"))
     assert s.page().season == "s1" && s.page().episodes.is_empty()
+}
+
+test "the season the user chose stays, however late the next episode is known" {
+    let next = "{\"Items\":[{\"Id\":\"e9\",\"Name\":\"Nine\",\"Type\":\"Episode\",\"SeasonId\":\"s2\"}],\"TotalRecordCount\":1}"
+    let seasons = "{\"Items\":[{\"Id\":\"s1\",\"Name\":\"Season 1\",\"Type\":\"Season\",\"IndexNumber\":1},{\"Id\":\"s2\",\"Name\":\"Season 2\",\"Type\":\"Season\",\"IndexNumber\":2},{\"Id\":\"s3\",\"Name\":\"Season 3\",\"Type\":\"Season\",\"IndexNumber\":3}],\"TotalRecordCount\":3}"
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "s", name: "Show", kind: "Series" }, Item { id: "s3", name: "Season 3", kind: "Season", series_id: .Some("s"), series_name: .Some("Show") }] }]
+    act(mut s, .Open("s"))
+    assert answer(mut s, "/Seasons", 200, seasons)
+    act(mut s, .PickSeason("s3"))
+    assert answer(mut s, "/Shows/NextUp?userId=u&seriesId=s", 200, next) && s.page().season == "s3"
+    act(mut s, .Back)
+    // Opened by one of its seasons, it is the same.
+    act(mut s, .Open("s3"))
+    assert answer(mut s, "/Shows/NextUp?userId=u&seriesId=s", 200, next) && answer(mut s, "/Seasons", 200, seasons)
+    assert s.page().season == "s3" && s.page().next.is_some()
+    // Without its seasons the page looks as if there were none, so it says why.
+    act(mut s, .Reload)
+    assert answer(mut s, "/Seasons", 500, "") && s.toasts.len() == 1
+}
+
+test "a shelf that failed is asked for again" {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "m", name: "Film", kind: "Movie" }] }]
+    act(mut s, .Open("m"))
+    assert answer(mut s, "/Items/m/Similar", -1001, "") && s.toasts.len() == 1 && s.page().shelf("similar").is_none()
+    assert waiting(s, "/Items/m/Similar") == 0 && answer(mut s, "/Items/m?", 200, movie_json("m", ""))
+    assert waiting(s, "/Items/m/Similar") == 1
+
+    // On the page of a library, whichever of them it is that failed.
+    let l = signed_in()
+    l.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder", collection_type: .Some("movies") }]
+    act(mut l, .OpenSide { id: "lib", side: "suggestions" })
+    assert answer(mut l, "/UserItems/Resume?userId=u&limit=24&mediaTypes=Video&parentId=lib", 500, "") && l.toasts.len() == 1
+    assert answer(mut l, "/Items/Latest", 200, "[${movie_json("1", "")}]") && l.has_shelves(l.page().shelves)
+    // What an account may not see isn't worth a word.
+    l.toasts = []
+    act(mut l, .Reload)
+    assert answer(mut l, "/UserItems/Resume?userId=u&limit=24&mediaTypes=Video&parentId=lib", 403, "") && l.toasts.is_empty()
+}
+
+test "what the user started last is what plays" {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "list", name: "Mix", kind: "Playlist" }, film("a"), film("b")] }]
+    act(mut s, .PlayAs { id: "list", how: .All })
+    act(mut s, .PlayAs { id: "list", how: .Last })
+    act(mut s, .Play { id: "b", resume: true })
+    assert answer(mut s, "/Playlists/list/Items", 200, list_json([movie_json("1", ""), movie_json("2", "")], 2))
+    assert s.player.item.id == "b" && s.queue.items.is_empty()
+    // Adding to the queue replaces nothing, so it is never too late for that.
+    assert answer(mut s, "/Playlists/list/Items", 200, list_json([movie_json("3", "")], 1))
+    assert [i.id.clone() for i in s.queue.items] == ["b", "3"]
+    act(mut s, .PlayAs { id: "list", how: .Shuffled })
+    act(mut s, .PlayAs { id: "list", how: .All })
+    assert answer(mut s, "/Playlists/list/Items", 200, list_json([movie_json("4", "")], 1)) && s.player.item.id == "b"
+    assert answer(mut s, "/Playlists/list/Items", 200, list_json([movie_json("5", "")], 1)) && s.player.item.id == "5"
+}
+
+test "the search shows what became of the titles found" {
+    let s = signed_in()
+    act(mut s, .Typed { field: .Search, text: "ma" })
+    s.now += SECOND
+    s.tick()
+    assert answer(mut s, "/Items?userId=u&searchTerm=ma&", 200, list_json([movie_json("1", ""), movie_json("2", "")], 2))
+    act(mut s, call("DELETE", "/Items?ids=1,2", "Deleted."))
+    // The first went before the second was refused.
+    assert answer(mut s, "/Items?ids=1,2", 500, "") && waiting(s, "/Items?userId=u&searchTerm=ma&") == 1
 }
 
 test "search asks once typing pauses, and only the newest question counts" {
@@ -362,6 +558,28 @@ test "quitting during a film saves where it stopped" {
     assert s.next_tick() == .Some(s.now + 2 * SECOND)
 }
 
+test "quitting asks when something would be lost, and asked twice it goes" {
+    let s = signed_in()
+    s.fetch_file(film("a"), false)
+    act(mut s, .Quit)
+    let .Some(q) = s.question else { assert false; return }
+    assert s.quit_by.is_none() && q.text == "“Film a” is still on the way to your Downloads folder."
+    act(mut s, .Escape)
+    assert s.question.is_none() && s.quit_by.is_none()
+    act(mut s, .Quit)
+    act(mut s, .Quit)
+    assert s.quit_by.is_some()
+    // An answer to the question does the same.
+    let s2 = signed_in()
+    act(mut s2, .Show { name: "display", id: "" })
+    let ix = s2.top()
+    s2.pages[ix].panel.changed = ["app.volume"]
+    act(mut s2, .Quit)
+    assert s2.quit_by.is_none() && s2.question is .Some(q2) && q2.text.contains("isn’t saved")
+    act(mut s2, .Answer)
+    assert s2.quit_by.is_some() && s2.question.is_none()
+}
+
 test "a message after a long rest is handled at the current time" {
     let s = playing(0)
     s.now = 1
@@ -398,13 +616,39 @@ test "a list ends where the server has no more" {
     // It said 250 but has only the first hundred by now.
     assert answer(mut s, "startIndex=100", 200, list_json([], 250))
     s.load_more()
-    assert waiting(s, "/Items?") == 0 && s.page().total == 100 && s.page().error.is_empty()
+    assert waiting(s, "/Items?") == 0 && s.page().total == 100 && s.page().list_error.is_empty()
 
+    // A part that fails isn't asked for over and over, but once more when the user wants it.
     s.pages[1].total = 250
     s.load_more()
     assert answer(mut s, "startIndex=100", 200, "<html>")
     s.load_more()
-    assert waiting(s, "/Items?") == 0 && !s.page().error.is_empty() && s.page().items.len() == 100
+    assert waiting(s, "/Items?") == 0 && !s.page().list_error.is_empty() && s.page().items.len() == 100 && s.toasts.is_empty()
+    act(mut s, .LoadRest)
+    assert answer(mut s, "startIndex=100", 200, hundred(100)) && s.page().items.len() == 200 && s.page().list_error.is_empty()
+    // The same when all of it was to be fetched anew. The old one stays meanwhile.
+    s.refresh_lists()
+    assert answer(mut s, "startIndex=0&limit=200", -1005, "") && s.page().items.len() == 200 && s.toasts.len() == 1
+    act(mut s, .LoadRest)
+    assert waiting(s, "startIndex=0&limit=200") == 1
+}
+
+test "a list that is still on its way isn't an empty one" {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "a", name: "Record", kind: "MusicAlbum" }] }]
+    act(mut s, .Open("a"))
+    let album = "{\"Id\":\"a\",\"Name\":\"Record\",\"Type\":\"MusicAlbum\"}"
+    assert answer(mut s, "/Items/a?", 200, album)
+    assert s.page().listing && !s.page().loading
+    assert answer(mut s, "parentId=a&", 200, hundred(0)) && s.page().items.len() == 100
+    // While all of it is fetched anew, the next part has to wait: its answer would count instead.
+    s.pages[1].list_y = -30000.0
+    s.refresh()
+    s.load_more()
+    assert waiting(s, "parentId=a&") == 1
+    assert answer(mut s, "parentId=a&", 200, hundred(0))
+    s.load_more()
+    assert waiting(s, "startIndex=100&") == 1
 }
 
 fn show_json(left: i64) -> str {
@@ -477,4 +721,15 @@ test "a masked password has the length of the real one, character by character" 
     assert masked("a é€😀b") == "**·•🔹*"
     assert masked("s3cret pass&é").len() == "s3cret pass&é".len()
     assert masked("").is_empty()
+}
+
+test "what the first version kept is still read" {
+    let one = "{\"server\":\"http://srv:8096\",\"server_name\":\"Home\",\"user_id\":\"u\",\"user_name\":\"ann\",\"token\":\"t\"}"
+    assert decoded<Vec<Session>>(std.bytes.of_str(one)).is_none()
+    let .Some(x) = decoded<Session>(std.bytes.of_str(one)) else { assert false; return }
+    assert x.server == "http://srv:8096" && x.user_id == "u" && x.token == "t"
+    let old = "{\"device_id\":\"d\",\"server\":\"http://srv:8096\",\"volume\":63.0,\"muted\":true,\"subtitle_scale\":1.25,\"bitrate\":8000000,\"autoplay\":false,\"width\":1500.0,\"height\":900.0}"
+    let .Some(p) = decoded<Prefs>(std.bytes.of_str(old)) else { assert false; return }
+    assert p.device_id == "d" && p.volume == 63.0 && p.muted && p.subtitle_scale == 1.25 && p.bitrate == 8000000 && !p.autoplay && p.width == 1500.0
+    assert p.forward == 30.0 && p.read_ahead && p.own_layer
 }

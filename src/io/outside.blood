@@ -18,6 +18,7 @@ const PICTURE_BYTES: u64 = 160000000
 /// Copying a poster to the graphics card takes a fraction of a millisecond; many at once would drop a frame.
 const UPLOADS_PER_TURN: u64 = 16
 const PICTURE_RETRY: u64 = 30 * SECOND
+const NOT_KEPT: str = "The Keychain refused to keep your sign-in, so you will have to sign in again next time."
 /// The longest the window's loop sleeps when nothing is due.
 const LONGEST_SLEEP: u64 = 60 * SECOND
 /// So much of the disk's free space may a film take while it plays, one part in ...
@@ -73,6 +74,8 @@ pub struct Outside {
     used: Map<str, u64> = Map.new()
     turns: u64 = 0
 
+    /// The Keychain didn't say who is signed in.
+    locked: bool = false
     /// Where the text being written goes.
     writing: str = ""
     /// The file opened last. For tests, which only pretend to open any.
@@ -254,6 +257,9 @@ fn Outside.replies(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Mai
         let (status, len, w, h): (i32, u64, u32, u32) = (0, 0, 0, 0)
         let id = Native.http_next(mut status, mut len, mut w, mut h)
         if id == 0 { return changed }
+        let from: [u8; 1024] = [0; 1024]
+        let from_len = Native.http_from(mut from)
+        if from_len > 0 { s.on_moved(id, std.text.from_utf8_lossy(from[0..from_len])) }
         let bytes = std.bytes.Bytes.zeroed(len)
         Native.http_take(mut bytes)
         if id != WIRE { changed = true }
@@ -439,7 +445,6 @@ fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
         return
     }
     if l.video { o.make_screen(mut s, mut r) }
-    o.mpv.set("http-header-fields", "Authorization: MediaBrowser Token=\"${escaped(l.token)}\"")
     // Twenty minutes ahead in one go, on the disk instead of in memory: a weak connection has time to recover,
     // and the server's disk can rest. mpv only ever adds to the file, and drops it when the film ends.
     let room = o.disk_room()
@@ -467,10 +472,10 @@ fn Outside.sing(mut o: Outside, s: State) needs { Native } {
     }
     if !o.singer.is_open() {
         let all = [x.clone() for x in o.mpv_options]
-        for x in ["vid=no", "volume=${decimal(s.prefs.volume * THEME_VOLUME)}", "audio-device=${if s.prefs.audio_device.is_empty() { "auto" } else { s.prefs.audio_device }}", "http-header-fields=Authorization: MediaBrowser Token=\"${escaped(s.token())}\""] { all.push(x.clone()) }
+        for x in ["vid=no", "volume=${decimal(s.prefs.volume * THEME_VOLUME)}", "audio-device=${if s.prefs.audio_device.is_empty() { "auto" } else { s.prefs.audio_device }}"] { all.push(x.clone()) }
         o.singer = Mpv.open_quiet(all)
     }
-    o.singer.command(["loadfile", "${s.base()}/Audio/${o.song}/stream?static=true"])
+    o.singer.command(["loadfile", "${s.base()}${with_query("/Audio/${o.song}/stream", [("static", "true"), ("ApiKey", s.token())])}"])
 }
 
 /// What is free on the disk the read-ahead goes to, in bytes.
@@ -494,16 +499,22 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .Http { id, url, request, token } => {
             let headers = "Authorization: ${authorization(s.device, s.prefs.device_id, token)}\nAccept: application/json"
             if !request.body.is_empty() { headers.push("\nContent-Type: ${if request.kind.is_empty() { "application/json" } else { request.kind }}") }
-            Native.http_start(id, std.bytes.of_str(request.method), std.bytes.of_str(url), std.bytes.of_str(headers), std.bytes.of_str(request.body))
+            Native.http_start(id, std.bytes.of_str(request.method), std.bytes.of_str(url), std.bytes.of_str(headers), std.bytes.of_str(request.body), request.seconds)
         }
         .Cancel(id) => Native.http_cancel(id)
         .KeepAccounts => {
+            // Who couldn't be read at the start mustn't get lost now.
+            if o.locked {
+                let .Some(all) = load_accounts() else { s.toast(NOT_KEPT); return }
+                o.locked = false
+                s.know_also(all)
+            }
             // Removed before it is written: updated in place, an entry from an earlier build would still belong
             // to that build, and macOS would ask for a password at every start.
             let removed = try ui.desktop.CredentialHost.delete(KEYCHAIN, ACCOUNT)
             if removed is .Err(.Failed) { Native.keychain_remove(std.bytes.of_str(KEYCHAIN), std.bytes.of_str(ACCOUNT)) }
             let saved = s.accounts.is_empty() || (try ui.desktop.CredentialHost.set(KEYCHAIN, ACCOUNT, std.bytes.of_str(std.json.encode(s.accounts)))).is_ok()
-            if !saved { s.toast("The Keychain refused to keep your sign-in, so you will have to sign in again next time.") }
+            if !saved { s.toast(NOT_KEPT) }
         }
         .KeepPrefs => o.keep_prefs(mut s)
         .Load(l) => o.load(mut s, mut r, l)
@@ -532,6 +543,9 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             o.announced = ""
             o.cover = 0
             Native.now_playing_clear()
+            Native.sheets_drop()
+            o.sheets = Map.new()
+            o.unpacked = []
         }
         .Write { path, title, text } => {
             o.writing = path.clone()
@@ -544,7 +558,9 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             for d in mut s.downloads { if d.id == id { d.path = path.clone() } }
             Native.download_start(id, std.bytes.of_str(url), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, token)}"), std.bytes.of_str(path))
         }
+        .Forget(id) => Native.download_forget(id)
         .OpenFile { path, in_finder } => {
+            if !((try std.sys.Fs.exists(path)).ok() ?? false) { s.lost_file(path); return }
             o.opened = path.clone()
             if o.pretends { return }
             if in_finder { let _ = try ui.desktop.reveal_file(path) } else { Native.open_file(std.bytes.of_str(path)) }
@@ -581,7 +597,9 @@ fn Outside.far_of_downloads(mut o: Outside, mut s: State) -> bool needs { Native
 
 /// Has a file chosen and sends it with the call.
 fn Outside.pick_file(mut o: Outside, mut s: State, c: Call) needs { ui.desktop.Host, std.sys.Fs } {
-    let .Ok(picked) = (try ui.desktop.open_files(ui.desktop.OpenFileOptions {})) else { s.toast("The file dialog couldn't be opened."); return }
+    // The server takes any file for a picture, and then has none to show.
+    let kinds: Vec<str> = if c.requests[0].kind == "image" { ["jpg", "jpeg", "png", "webp", "gif"] } else { [] }
+    let .Ok(picked) = (try ui.desktop.open_files(ui.desktop.OpenFileOptions { allowed_extensions: kinds })) else { s.toast("The file dialog couldn't be opened."); return }
     let .Some(files) = picked else { return }
     if files.is_empty() { return }
     let .Ok(bytes) = (try std.sys.Fs.read(files[0])) else { s.toast("The file couldn't be read."); return }
@@ -605,19 +623,25 @@ pub fn load_prefs(dir: str) -> Prefs needs { std.sys.Fs } {
     decoded<Prefs>(std.bytes.of_str(text)) ?? Prefs {}
 }
 
-/// Everyone who signed in, the one who used the app last at the end.
-pub fn load_accounts() -> Vec<Session> needs { ui.desktop.CredentialHost } {
-    let .Ok(secret) = (try ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT)) else { return [] }
-    if decoded<Vec<Session>>(secret) is .Some(all) { return all.clone() }
-    // Earlier versions knew one.
-    if decoded<Session>(secret) is .Some(x) { [x.clone()] } else { [] }
+/// Everyone who signed in, the one who used the app last at the end. None when the Keychain didn't say.
+pub fn load_accounts() -> Option<Vec<Session>> needs { ui.desktop.CredentialHost } {
+    match (try ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT)) {
+        .Ok(secret) => {
+            if decoded<Vec<Session>>(secret) is .Some(all) { return .Some(all.clone()) }
+            // Earlier versions knew one.
+            .Some(if decoded<Session>(secret) is .Some(x) { [x.clone()] } else { [] })
+        }
+        .Err(.NotFound) => .Some([])
+        .Err(_) => .None
+    }
 }
 
 // ---------------------------------------------------------------- system
 
 /// Keeps the display on while a video plays, and the pointer and the window's buttons out of it.
 fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
-    let awake = if s.photos.is_open() && s.photos.runs && !s.player.fills() { 1 } else if !s.player.started || s.player.paused || s.player.asks { 0 } else if s.player.item.is_music() { 2 } else { 1 }
+    let shows = if s.photos.is_open() && s.photos.runs && !s.player.fills() { 1 } else if !s.player.started || s.player.paused || s.player.asks { 0 } else if s.player.item.is_music() { 2 } else { 1 }
+    let awake = if shows == 0 && s.is_fetching() { 3 } else { shows }
     if awake != o.awake {
         o.awake = awake
         Native.keep_awake(awake)

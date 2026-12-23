@@ -110,8 +110,9 @@ fn top_controls(mut v: ui.View<Msg>, s: State) {
             icon(mut v, "party", "person.2.fill", 13.0, ACCENT)
             line(mut v, "members", if s.waits_for_others() { "Waiting for the others" } else { std.text.join(s.party.members, ", ") }, 12.5, ui.FACE_MEDIUM, TEXT)
         }
-        let loved = i.user_data.is_favorite
-        icon_button(mut v, "favorite", if loved { "heart.fill" } else { "heart" }, if loved { "Remove from favorites" } else { "Add to favorites" }, IconLook { on: loved, left: true }, .SetFavorite { id: i.id.clone(), on: !loved })
+        let main = s.main_of(i)
+        let loved = main.user_data.is_favorite
+        icon_button(mut v, "favorite", if loved { "heart.fill" } else { "heart" }, if loved { "Remove from favorites" } else { "Add to favorites" }, IconLook { on: loved, left: true }, .SetFavorite { id: main.id.clone(), on: !loved })
     }
 }
 

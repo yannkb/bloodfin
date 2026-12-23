@@ -78,6 +78,8 @@ pub struct Item {
     parent_thumb_image_tag: Option<str> = .None
     people: Vec<Person> = []
     media_sources: Vec<Source> = []
+    /// The folder it is in, once everything about it is known. Another version that lies beside the title itself has none.
+    parent_id: Option<str> = .None
     /// Only told about what plays on another device.
     media_streams: Vec<Stream> = []
     chapters: Vec<Chapter> = []
@@ -144,9 +146,9 @@ pub fn Request.latest(uid: str, view: str) -> Request {
     Request.get("/Items/Latest", [("userId", uid.clone()), ("parentId", view.clone()), ("limit", "24")])
 }
 
-/// Everything there is to play in a list or a library, in the order it plays.
-pub fn Request.everything_in(uid: str, i: Item, shuffled: bool) -> Request {
-    let most = "$LIST_MOST"
+/// Everything there is to play in a list or a library, in the order it plays, or only the first `limit` of it.
+pub fn Request.everything_in(uid: str, i: Item, shuffled: bool, limit: u64) -> Request {
+    let most = if limit == 0 { "" } else { "$limit" }
     let fields = "MediaSources"
     if i.is("Playlist") { return Request.get("/Playlists/${i.id}/Items", [("userId", uid.clone()), ("limit", move most)]) }
     let sort = match i.kind {
@@ -251,7 +253,8 @@ pub fn Item.years(i: Item) -> str {
     if !i.is("Series") { return "$from" }
     if i.status == .Some("Continuing") { return "$from – Present" }
     let .Some(end) = i.end_date else { return "$from" }
-    if end.len() < 4 || end[0..4] == "$from" { "$from" } else { "$from – ${end[0..4]}" }
+    let to = cut(end, 0, 4)
+    if to.is_empty() || to == "$from" { "$from" } else { "$from – $to" }
 }
 
 /// What a card says: an episode goes by its series.

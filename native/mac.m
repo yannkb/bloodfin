@@ -226,14 +226,16 @@ void jf_keep_awake(int32_t on) {
     held = kIOPMNullAssertionID;
     what = on;
     if (on) IOPMAssertionCreateWithName(on == 1 ? kIOPMAssertionTypePreventUserIdleDisplaySleep : kIOPMAssertionTypePreventUserIdleSystemSleep,
-                                        kIOPMAssertionLevelOn, on == 1 ? CFSTR("Playing video") : CFSTR("Playing music"), &held);
+                                        kIOPMAssertionLevelOn, on == 1 ? CFSTR("Playing video") : on == 2 ? CFSTR("Playing music") : CFSTR("Downloading"), &held);
 }
 
 void jf_window_float(uint64_t window, int32_t on) { window_of(window).level = on ? NSFloatingWindowLevel : NSNormalWindowLevel; }
 
 double jf_free_space(const uint8_t *dir, size_t len) {
     NSURL *u = [NSURL fileURLWithPath:text(dir, len)];
-    return [[u resourceValuesForKeys:@[ NSURLVolumeAvailableCapacityForImportantUsageKey ] error:nil][NSURLVolumeAvailableCapacityForImportantUsageKey] doubleValue];
+    NSDictionary *v = [u resourceValuesForKeys:@[ NSURLVolumeAvailableCapacityForImportantUsageKey, NSURLVolumeAvailableCapacityKey ] error:nil];
+    // The first also counts what macOS would clear away, but is 0 for every disk except the one macOS is on.
+    return [v[NSURLVolumeAvailableCapacityForImportantUsageKey] doubleValue] ?: [v[NSURLVolumeAvailableCapacityKey] doubleValue];
 }
 
 void jf_open_file(const uint8_t *path, size_t len) { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:text(path, len)]]; }

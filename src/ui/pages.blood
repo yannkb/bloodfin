@@ -19,6 +19,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Wants) {
     v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, ctrl: true }, .Fullscreen)
         v.key(.Escape, ui.Mods {}, .Escape)
+        // An open menu lies over the notices, or they would hide some of what it offers.
+        let menu = s.has_menu()
+        if menu { toasts(mut v, s) }
         if playing {
             stage(mut v, s, mut want)
         } else if s.session.is_none() {
@@ -44,7 +47,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Wants) {
             title_menu(mut v, s)
         }
         question(mut v, s)
-        toasts(mut v, s)
+        if !menu { toasts(mut v, s) }
     }
 }
 
@@ -89,6 +92,7 @@ fn sign_in(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                 }
                 centered(mut v, "title", title, 22.0, ui.FACE_BOLD, TEXT)
                 centered(mut v, "detail", detail, 13.0, ui.FACE_REGULAR, MUTED)
+                if f.stage != .Server && is_open(f.url) { centered(mut v, "open", "This connection isn’t encrypted: anyone on the way can read your password. Use https:// if your server has it.", 12.0, ui.FACE_REGULAR, BAD) }
             }
             match s.form.stage {
                 .Server => {
@@ -222,12 +226,25 @@ fn top_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         if s.pages.len() > 1 { icon_button(mut v, "back", "chevron.left", "Back (⌘[)", IconLook { side: 30.0, size: 14.0 }, .Back) } else { v.spacer("back", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }) }
         let here = s.page().library.id.clone()
         tab(mut v, "home", "Home", s.page().kind == .Home, .GoHome)
-        // As many libraries as fit; the rest are on the home page.
+        // As many libraries as fit, and a menu with the rest.
         let room = s.w - left - 30.0 - 72.0 - 364.0 - (if s.may_party() { 34.0 } else { 0.0 }) - (if s.downloads.is_empty() { 0.0 } else { 34.0 })
+        let wide = [x.name.str_width().to_f32() * 7.4 + 24.0 for x in s.views]
+        let all: f32 = 0.0
+        for w in wide { all += w }
+        if all > room { room -= 34.0 }
+        let rest: Vec<Choice> = []
+        let inside = false
         for i in 0..s.views.len() {
-            room -= s.views[i].name.str_width().to_f32() * 7.4 + 24.0
-            if room < 0.0 { break }
-            tab(mut v, "tab-$i", s.views[i].name, s.page().kind == .Grid && here == s.views[i].id, .Open(s.views[i].id.clone()))
+            let on = s.page().kind == .Grid && here == s.views[i].id
+            room -= wide[i]
+            if room >= 0.0 { tab(mut v, "tab-$i", s.views[i].name, on, .Open(s.views[i].id.clone())) }
+            else { rest.push(choice(s.views[i].name, "", on, .Open(s.views[i].id.clone()))); if on { inside = true } }
+        }
+        if !rest.is_empty() {
+            v.stack("rest", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                icon_button(mut v, "button", "chevron.down", "More Libraries", IconLook { side: 30.0, size: 12.0, on: inside, open: s.page().menu == .Libraries }, .Menu(.Libraries))
+                if s.page().menu == .Libraries { menu(mut v, rest, 240.0, 440.0, Anchor { w: 30.0, h: 30.0 }) }
+            }
         }
         gap_x(mut v, "gap")
         search_box(mut v, s)
@@ -266,19 +283,23 @@ fn top_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
 const DOWNLOADS_W: f32 = 380.0
 const DOWNLOAD_H: f32 = 52.0
 
-/// The files on their way and those that are there, the newest first, under their button.
+/// The files on their way and those that are there, under their button.
 fn downloads_list(mut v: ui.View<Msg>, s: State) { hanging(mut v, DOWNLOADS_W, Anchor { w: 30.0, h: 30.0, left: true }) { mut v => downloads_panel(mut v, s) } }
 
 fn downloads_panel(mut v: ui.View<Msg>, s: State) {
-    let all = s.downloads
+    let all = s.downloads_in_order()
+    let shown = std.num.min<u64>(all.len(), DOWNLOADS_SHOWN)
+    let more = all.len() - shown
+    let rows = (if more > 0 { shown + 1 } else { shown }).to_f32()
     let panel = v.style(ui.Style { pad: ui.Insets.all(6.0), ..menu_style() })
     v.col("panel", ui.Box { style: panel, w: .Fixed { pt: DOWNLOADS_W }, h: .Hug }) { mut v =>
         v.row("head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
             fill_line(mut v, "title", "Downloads", 14.0, ui.FACE_SEMIBOLD, TEXT)
             button(mut v, "tidy", .Quiet, "", "Clear", .TidyDownloads)
         }
-        v.scroll("rows", ui.Box { h: .Fixed { pt: std.num.min<f32>(all.len().to_f32() * DOWNLOAD_H, std.num.min<f32>(s.h - 150.0, 420.0)) } }) { mut v =>
-            for n in 0..all.len() { let d = all[all.len() - 1 - n]; v.col("one-${d.id}", ui.Box { h: .Fixed { pt: DOWNLOAD_H } }) { mut v => download_row(mut v, d) } }
+        v.scroll("rows", ui.Box { h: .Fixed { pt: std.num.min<f32>(rows * DOWNLOAD_H, std.num.min<f32>(s.h - 150.0, 420.0)) } }) { mut v =>
+            for n in 0..shown { let d = s.downloads[all[n]]; v.col("one-${d.id}", ui.Box { h: .Fixed { pt: DOWNLOAD_H } }) { mut v => download_row(mut v, d) } }
+            if more > 0 { v.row("more", ui.Box { h: .Fixed { pt: DOWNLOAD_H }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => fill_line(mut v, "text", "and $more more", 13.0, ui.FACE_REGULAR, MUTED) } }
         }
     }
 }
@@ -347,10 +368,11 @@ fn body(mut v: ui.View<Msg>, s: State, top: f32, gap: f32, content: |mut ui.View
 }
 
 /// What a page shows instead of content, or nothing when it has some.
-fn trouble(mut v: ui.View<Msg>, s: State, has_content: bool, loading: bool) -> bool {
+fn trouble(mut v: ui.View<Msg>, s: State, has_content: bool, loading: bool, why: str = "") -> bool {
     if has_content { return false }
-    if !s.page().error.is_empty() {
-        notice(mut v, s, "error", "exclamationmark.triangle", "This page couldn't be loaded", s.page().error, .Some(.Reload), "Try Again")
+    let error = if why.is_empty() { s.page().error.clone() } else { why.clone() }
+    if !error.is_empty() {
+        notice(mut v, s, "error", "exclamationmark.triangle", "This page couldn't be loaded", error, .Some(.Reload), "Try Again")
         return true
     }
     if loading {

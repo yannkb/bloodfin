@@ -105,7 +105,7 @@ fn State.plugin_rows(s: State, p: Panel) -> Vec<Row> {
             let path = with_query("/Packages/Installed/${escaped(word(x, "name"))}", [("assemblyGuid", word(x, "guid")), ("version", version.clone()), ("repositoryUrl", from.clone())])
             let day = word(v, "timestamp")
             out.push(.Line(Line {
-                title: if installed { "$version · installed" } else { version.clone() }, detail: "${if day.len() >= 10 { date_text(day) } else { "" }} · ${word(v, "changelog").replace("\n", " ")}", symbol: "shippingbox"
+                title: if installed { "$version · installed" } else { version.clone() }, detail: "${date_text(day)} · ${word(v, "changelog").replace("\n", " ")}", symbol: "shippingbox"
                 buttons: if installed { [] } else { [knob("Install", "square.and.arrow.down", ask("Install ${word(x, "name")} $version?", "It comes from ${if word(v, "repositoryName").is_empty() { from } else { word(v, "repositoryName") }}. A plugin can do anything the server can.", "Install", call("POST", path, "It is being installed, and starts with the next restart.")))] }
             }))
         }
@@ -137,10 +137,17 @@ fn value_rows(mut out: Vec<Row>, p: Panel, at: str, v: std.json.Value) {
                         for n in 0..items.len() { out.push(.Head("$label ${n + 1}")); value_rows(mut out, p, "$path.$n", items[n]) }
                     } else { out.push(p.text(path, label, if items.len() == 0 { "Words separated by commas, if it takes words." } else { "Separated by commas." })) }
                 }
-                _ => out.push(if label.lower().contains("password") || label.lower().contains("secret") { p.secret(path, label) } else { p.text(path, label) })
+                _ => out.push(if is_private(label) { p.secret(path, label) } else { p.text(path, label) })
             }
         }
     }
+}
+
+/// Whether a value with this name is nobody's business.
+fn is_private(label: str) -> bool {
+    let name = label.lower()
+    for w in ["password", "secret", "token", "apikey"] { if name.contains(w) { return true } }
+    name == "key" || name.ends_with(" key")
 }
 
 /// `EnableAutoLogin` as `Enable auto login`.

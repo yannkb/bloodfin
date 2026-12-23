@@ -14,6 +14,9 @@ const SETTLE_IN: u64 = 5 * SECOND
 const PROBES: u64 = 8
 const PROBES_SOON: u64 = 3
 const PROBE_EVERY: u64 = 60 * SECOND
+/// What the group needs is asked again after this long when the server didn't answer, and each time later.
+const ASK_AGAIN: u64 = 3 * SECOND
+const ASK_AGAIN_MOST: u64 = 60 * SECOND
 pub const NO_CHANNELS: str = "A channel can't be watched together."
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
@@ -99,6 +102,7 @@ pub struct Party {
     at: u64 = 0
     updated: f64 = 0.0
     shuffled: bool = false
+    repeat: Repeat = .Off
     /// Where the title starts, and whether it was moving on from there when that was said.
     starts: f64 = 0.0
     moves: bool = false
@@ -106,6 +110,7 @@ pub struct Party {
     /// Its titles, as far as the server has told about them, and whether the one whose turn it is has to be opened.
     known: Vec<Item> = []
     unknown: Vec<str> = []
+    titles_at: Option<u64> = .None
     opens: bool = false
     /// The version and tracks this user chose for a title before asking for it.
     wished: str = ""
@@ -120,6 +125,10 @@ pub struct Party {
     awaits: bool = false
     /// It was told that this app has to wait for its stream.
     held_up: bool = false
+    /// It didn't hear that this app could go on, and is told again then. The others wait for that.
+    ready_at: Option<u64> = .None
+    /// So many times in a row it didn't answer about what the group needs.
+    unheard: u64 = 0
 
     probes: Vec<Probe> = []
     probed: u64 = 0
@@ -171,7 +180,31 @@ pub fn moment_text(at: f64) -> str {
 // ---------------------------------------------------------------- joining and leaving
 
 /// A request about the group. What comes of it arrives over the live connection.
-fn State.ask_party(mut s: State, what: str, body: str) { s.send(.Party, Request { method: "POST", path: "/SyncPlay/$what", body: body.clone() }) }
+fn State.ask_party(mut s: State, what: str, body: str) { s.send(.Party(what.clone()), Request { method: "POST", path: "/SyncPlay/$what", body: body.clone() }) }
+
+/// The server didn't answer, and may the next time. It would only say no again to what it refused.
+fn may_answer(status: i32) -> bool { status < 400 || status >= 500 }
+
+/// When to ask again for what the group needs.
+fn State.later(mut s: State) -> Option<u64> {
+    let wait = std.num.min<u64>(ASK_AGAIN << s.party.unheard, ASK_AGAIN_MOST)
+    s.party.unheard = std.num.min<u64>(s.party.unheard + 1, 5)
+    .Some(s.now + wait)
+}
+
+/// The group wasn't told, or didn't want it.
+fn State.on_party_refused(mut s: State, what: str, status: i32, why: str) {
+    s.party.brings = false
+    if !s.in_party() { if what != "Leave" && what != "SetIgnoreWait" { s.toast(why) }; return }
+    match what {
+        "Ready" => if may_answer(status) { s.party.ready_at = s.later(); return }
+        "Buffering" | "Ping" => { return }
+        // It paused here already, and the others go on.
+        "Pause" => if s.party.step == .Play { s.set("pause", "no") }
+        _ => {}
+    }
+    s.toast(why)
+}
 
 fn State.ask_circles(mut s: State) { s.send(.Circles, Request { path: "/SyncPlay/List" }) }
 
@@ -201,8 +234,8 @@ fn State.on_party_act(mut s: State, a: PartyAct) {
 fn State.leave_party(mut s: State) {
     if !s.party.is_on() { return }
     s.ask_party("Leave", "")
+    if s.party.follows { s.set("speed", "1") }
     s.party = Party {}
-    s.set("speed", "1")
 }
 
 /// Ends the playback here. The others go on, and no longer wait for this app.
@@ -219,7 +252,15 @@ fn State.halt_party(mut s: State) {
 
 fn State.on_joined(mut s: State, c: Circle) {
     let again = s.party.id == c.group_id
-    if again { s.party.members = c.participants.clone(); return }
+    if again {
+        s.party.members = c.participants.clone()
+        // For the server this app is new in it, and the others would wait for it.
+        if !s.party.follows { s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":true}") }
+        // The Mac may have slept.
+        s.party.probed = 0
+        s.party.probe_at = .Some(s.now)
+        return
+    }
     let brings = s.party.brings
     // Another device can't be in it for this one.
     if s.remote.is_on() { s.play_here() }
@@ -240,8 +281,8 @@ fn State.on_joined(mut s: State, c: Circle) {
 fn State.on_party_over(mut s: State, why: str) {
     if !s.party.is_on() { return }
     let name = s.party.name.clone()
+    if s.party.follows { s.set_speed(1.0) }
     s.party = Party {}
-    s.set_speed(1.0)
     s.say(if why.is_empty() { "You left “$name”." } else { why.clone() })
 }
 
@@ -270,6 +311,7 @@ fn State.ask_entry(mut s: State, what: str, entry: str) { s.ask_party(what, "{\"
 
 /// Tells the server that this app waits for its stream, or that it could go on.
 fn State.tell_party(mut s: State, what: str, moving: bool) {
+    s.party.ready_at = .None
     s.ask_party(what, "{\"When\":\"${moment_text(s.party.server_time(s.now))}\",\"PositionTicks\":${(s.player.position * TICKS).to_i64()},\"IsPlaying\":$moving,\"PlaylistItemId\":${std.json.encode(s.party.entry())}}")
 }
 
@@ -312,7 +354,7 @@ fn State.on_party_queue(mut s: State, q: PartyQueue) {
     s.party.entries = q.playlist.clone()
     s.party.at = std.num.max<i64>(q.playing_item_index, 0).to_u64()
     s.party.shuffled = q.shuffle_mode == "Shuffle"
-    s.queue.repeat = repeat_of(q.repeat_mode)
+    s.party.repeat = repeat_of(q.repeat_mode)
     let anew = among(["NewPlaylist", "SetCurrentItem", "NextItem", "PreviousItem"], q.reason)
     if anew || s.party.entry() != before {
         s.party.opens = true
@@ -334,7 +376,7 @@ fn State.open_party_title(mut s: State) {
     let list = [Item { playlist_item_id: .Some(e.playlist_item_id.clone()), ..in_list(s.party.known, e.item_id) ?? Item { id: e.item_id.clone(), name: "Unknown title", kind: "Video" } } for e in s.party.entries]
     if list.is_empty() || s.party.at >= list.len() { return }
     let first = list[s.party.at].clone()
-    s.queue = Queue { items: move list, at: s.party.at, repeat: s.queue.repeat }
+    s.queue = Queue { items: move list, at: s.party.at, repeat: s.party.repeat }
     if !s.party.opens { s.neighbours(); return }
     s.party.opens = false
     s.party.awaits = true
@@ -348,7 +390,16 @@ fn State.open_party_title(mut s: State) {
     s.neighbours()
 }
 
+/// The server didn't say what the group plays. What it won't tell about has to do without a name.
+fn State.on_no_titles(mut s: State, ids: Vec<str>, status: i32, why: str) {
+    if !s.party.is_on() { return }
+    if may_answer(status) { s.party.titles_at = s.later(); return }
+    s.toast(why)
+    s.on_party_titles(ids, [])
+}
+
 fn State.on_party_titles(mut s: State, ids: Vec<str>, body: [u8]) {
+    s.party.unheard = 0
     let all = titles_in(body) ?? []
     for id in ids { if in_list(all, id) is .Some(i) { s.party.known.push(i.clone()) } else { s.party.unknown.push(id.clone()) } }
     s.open_party_title()
@@ -376,7 +427,7 @@ fn State.on_party_order(mut s: State, o: PartyOrder) {
 
 /// Works out when to do what the group was told, once the server's clock is known.
 fn State.plan_step(mut s: State) {
-    if s.party.step == .None || s.party.ahead.is_none() { return }
+    if !s.party.follows || s.party.step == .None || s.party.ahead.is_none() { return }
     let from_now = s.party.when - s.party.server_time(s.now)
     // Another clock can be wrong by a lot; nobody is told to wait for minutes.
     s.party.due = .Some(if from_now > 0.0 && from_now < 30.0 { s.now + (from_now * SECOND.to_f64()).to_u64() } else { s.now })
@@ -428,7 +479,15 @@ fn State.tick_party(mut s: State) {
         s.party.probe_at = .None
         s.send(.Clock(s.now), Request { path: "/GetUtcTime" })
     }
-    if !s.party.follows || !s.player.started || s.player.over { return }
+    if s.party.titles_at is .Some(at) && at <= s.now {
+        s.party.titles_at = .None
+        s.open_party_title()
+    }
+    if !s.keeps_step() { return }
+    if s.party.ready_at is .Some(at) && at <= s.now {
+        s.party.ready_at = .None
+        if !s.party.awaits && !s.party.held_up { s.tell_party("Ready", !s.player.paused) }
+    }
     if s.party.due is .Some(at) && at <= s.now {
         s.party.due = .None
         s.take_step()
@@ -452,6 +511,9 @@ fn State.tick_party(mut s: State) {
     }
     if !busy { s.keep_in_step() }
 }
+
+/// Whether something of the group's plays here.
+fn State.keeps_step(s: State) -> bool { s.in_party() && s.player.started && !s.player.over }
 
 /// Makes up for a small distance with a little more or less speed, and for a large one with a jump.
 fn State.keep_in_step(mut s: State) {
@@ -482,12 +544,18 @@ fn State.stop_nudging(mut s: State) {
 
 /// The server said what time it is.
 fn State.on_clock_said(mut s: State, sent: u64, body: [u8]) {
+    s.party.unheard = 0
     s.party.probed += 1
     s.party.probe_at = .Some(s.now + (if s.party.probed < PROBES_SOON { SECOND } else { PROBE_EVERY }))
     let .Some(c) = decoded<ServerClock>(body) else { return }
     let (left, back) = (sent.to_f64() / SECOND.to_f64(), s.now.to_f64() / SECOND.to_f64())
     let (came, went) = (moment(c.request_reception_time), moment(c.response_transmission_time))
-    s.party.probes.push(Probe { ahead: ((came - left) + (went - back)) / 2.0, delay: (back - left) - (went - came) })
+    let ahead = ((came - left) + (went - back)) / 2.0
+    let delay = (back - left) - (went - came)
+    // This app's clock stands still while the Mac sleeps. What was found out before that is wrong by as much, and by
+    // more than a slow answer explains.
+    s.party.probes = [p for p in s.party.probes if (p.ahead - ahead).abs() < 1.0 + (p.delay + delay) / 2.0]
+    s.party.probes.push(Probe { ahead, delay })
     if s.party.probes.len() > PROBES { s.party.probes = s.party.probes.slice(1, s.party.probes.len()) }
     let best = s.party.probes[0]
     for p in s.party.probes { if p.delay < best.delay { best = p } }
@@ -500,8 +568,11 @@ fn State.on_clock_said(mut s: State, sent: u64, body: [u8]) {
 fn State.party_tick_at(s: State) -> Option<u64> {
     if !s.party.is_on() { return .None }
     let at = s.party.probe_at
-    if s.party.due is .Some(d) && s.player.started { at = .Some(std.num.min<u64>(at ?? d, d)) }
-    if s.in_party() && s.party.step == .Play && !s.party.held_up && s.player.busy_since is .Some(t) { at = .Some(std.num.min<u64>(at ?? t + HOLD_UP, t + HOLD_UP)) }
+    if s.party.titles_at is .Some(t) { at = .Some(std.num.min<u64>(at ?? t, t)) }
+    if !s.keeps_step() { return at }
+    if s.party.ready_at is .Some(t) { at = .Some(std.num.min<u64>(at ?? t, t)) }
+    if s.party.due is .Some(d) { at = .Some(std.num.min<u64>(at ?? d, d)) }
+    else if s.party.step == .Play && !s.party.held_up && !s.party.awaits && s.player.busy_since is .Some(t) { at = .Some(std.num.min<u64>(at ?? t + HOLD_UP, t + HOLD_UP)) }
     at
 }
 

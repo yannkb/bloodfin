@@ -37,19 +37,26 @@ pub struct Panel {
     query: str = ""
 
     docs: Map<str, std.json.Value> = Map.new()
-    /// Where each document came from or is coming from, and the newest request for it.
+    /// Those the user changed something in, as they were without that.
+    before: Map<str, std.json.Value> = Map.new()
+    /// Where each document came from or is coming from, and the newest request for it, unless that failed.
     paths: Map<str, str> = Map.new()
     newest: Map<str, u64> = Map.new()
     again_at: Option<u64> = .None
-    /// Why a document couldn't be had.
+    /// Why a document couldn't be had, and why nothing could be looked up.
     failed: str = ""
+    lost: str = ""
 
-    /// What the user changed, by path.
+    /// What the user changed, by path, and what of it is on its way to the server.
     changed: Vec<str> = []
+    sent: Vec<str> = []
     /// What was typed into fields, by path: `1.` is no number yet but has to stay as typed.
     typed: Map<str, str> = Map.new()
-    /// Requests under way that save them.
-    saving: u64 = 0
+    /// The fields where that can't be the value, such as letters in place of a number.
+    wrong: Vec<str> = []
+    saving: bool = false
+    /// Save was asked for, and waits for documents that are on their way.
+    saves_next: bool = false
     /// The path of the row whose choices are open.
     open: str = ""
 }
@@ -162,6 +169,18 @@ fn dig(v: std.json.Value, parts: Vec<str>, n: u64) -> std.json.Value {
     .Null
 }
 
+/// The JSON at `path`, or None when there is no such place.
+fn Panel.json_at(p: Panel, path: str) -> Option<str> {
+    let parts = path.split(".")
+    if parts.len() == 1 { return p.docs.lookup(path).map({ move v => std.json.encode(v) }) }
+    let last = parts[parts.len() - 1].clone()
+    parts.truncate(parts.len() - 1)
+    let inside = p.value(std.text.join(parts, "."))
+    if inside.get_view(last) is .Some(x) { return .Some(std.json.encode(x)) }
+    if inside.is_array() && whole(last) is .Some(i) && i >= 0 && inside.at_view(i.to_u64()) is .Some(x) { return .Some(std.json.encode(x)) }
+    .None
+}
+
 fn whole(s: str) -> Option<i64> {
     let n: Option<i64> = try std.num.parse_i64(s)
     n
@@ -209,14 +228,119 @@ fn json_with(v: std.json.Value, parts: Vec<str>, n: u64, x: Option<str>) -> str 
 fn quoted(s: str) -> str { std.json.encode(s.clone()) }
 
 /// Puts the JSON `x` at `path`, or takes away what is there.
-fn Panel.put(mut p: Panel, path: str, x: Option<str>) {
+fn Panel.place(mut p: Panel, path: str, x: Option<str>) {
     let parts = path.split(".")
     let text = if parts.len() == 1 { (x ?? "null").clone() } else { json_with(p.docs.lookup(parts[0]) ?? std.json.Value.Null, parts, 1, x) }
-    let .Some(v) = decoded<std.json.Value>(std.bytes.of_str(text)) else { return }
-    p.docs.insert(parts[0].clone(), move v)
-    // A draft on a page that makes nothing new is only what to look for.
-    if !p.changed.contains(path) && (parts[0] != "draft" || p.name.starts_with("new-")) { p.changed.push(path.clone()) }
+    if decoded<std.json.Value>(std.bytes.of_str(text)) is .Some(v) { p.docs.insert(parts[0].clone(), v.clone()) }
 }
+
+/// The same as something the user did.
+fn Panel.put(mut p: Panel, path: str, x: Option<str>) {
+    let name: str = path.split(".")[0].clone()
+    if !p.before.contains(name) { let was = p.docs.lookup(name) ?? std.json.Value.Null; p.before.insert(name, move was) }
+    p.place(path, x)
+    p.note(path)
+}
+
+fn Panel.note(mut p: Panel, path: str) {
+    // A draft on a page that makes nothing new is only what to look for.
+    if path.starts_with("draft.") && !p.name.starts_with("new-") { return }
+    // Save was pressed for what stood here before, not for the half of a number. The app's own settings are no part of it.
+    if !path.starts_with("app.") { p.saves_next = false }
+    if !p.changed.contains(path) { p.changed.push(path.clone()) }
+}
+
+/// Keeps in mind whether what a field holds can be its value.
+fn Panel.judge(mut p: Panel, path: str, right: bool) {
+    p.wrong = [w.clone() for w in p.wrong if w != path]
+    if !right { p.wrong.push(path.clone()); p.note(path) }
+}
+
+/// Undoes what the user changed and didn't save.
+fn Panel.undo(mut p: Panel) {
+    p.before.for_each { name, v => p.docs.insert(name.clone(), v.clone()) }
+    p.before = Map.new()
+    p.changed = []
+    p.sent = []
+    p.typed = Map.new()
+    p.wrong = []
+    p.saves_next = false
+    p.open = ""
+}
+
+/// Whether something the user changed isn't on the server yet, as far as this app knows. A backup takes minutes, and
+/// what was chosen for it is nothing to lose.
+fn Panel.is_unsaved(p: Panel) -> bool { !p.changed.is_empty() || (!p.sent.is_empty() && p.name != "new-backup") }
+
+/// Takes in a newer version of a document. What the user changed, saved or not, goes into it: with the old
+/// version sent back whole, anything that changed on the server meanwhile would be lost.
+fn Panel.take_in(mut p: Panel, name: str, new: std.json.Value) {
+    let old = p.docs.lookup(name) ?? std.json.Value.Null
+    let mine: Vec<(str, Option<str>)> = []
+    let moved: Map<str, str> = Map.new()
+    let touched = [c.clone() for c in p.changed if c == name || c.starts_with("$name.")]
+    for c in p.sent { if c == name || c.starts_with("$name.") { touched.push(c.clone()) } }
+    // A list that goes back as a whole keeps all its numbers.
+    let whole: Vec<str> = []
+    for c in touched {
+        let from = c.split(".")
+        let n = place_in(old, new, from).len()
+        if n < from.len() { from.truncate(n); whole.push(std.text.join(from, ".")) }
+    }
+    for c in touched {
+        let from = c.split(".")
+        let to = place_in(old, new, from)
+        for w in whole { if c.starts_with("$w.") { to.truncate(std.num.min<u64>(to.len(), w.split(".").len())) } }
+        let now = to.clone()
+        for n in to.len()..from.len() { now.push(from[n].clone()) }
+        moved.insert(c.clone(), std.text.join(now, "."))
+        from.truncate(to.len())
+        mine.push((std.text.join(to, "."), p.json_at(std.text.join(from, "."))))
+    }
+    p.docs.insert(name.clone(), new.clone())
+    if mine.is_empty() { let _ = p.before.remove(name); return }
+    p.before.insert(name.clone(), new.clone())
+    for (path, x) in mine { p.place(path, x) }
+    // What was changed is known by where it is now.
+    p.changed = moved_to(moved, p.changed)
+    p.sent = moved_to(moved, p.sent)
+    p.wrong = moved_to(moved, p.wrong)
+    let typed: Map<str, str> = Map.new()
+    p.typed.for_each { path, text => typed.insert((moved.lookup(path) ?? path).clone(), text.clone()) }
+    p.typed = move typed
+}
+
+fn moved_to(moved: Map<str, str>, all: Vec<str>) -> Vec<str> { [(moved.lookup(path) ?? path).clone() for path in all] }
+
+/// Where the one with this id is in a list, such as `livetv.TunerHosts.0`. Its number changes when another one goes.
+fn Panel.place_of(p: Panel, list: str, id: str) -> Option<str> {
+    let all = p.each(list)
+    for i in 0..all.len() { if word(all[i], "Id") == id { return .Some("$list.$i") } }
+    .None
+}
+
+/// Where the place `parts` leads to in `old` is in `new`. In a list a thing is known by its id. One without an id
+/// may be another by now, so its list counts as a whole, and the way ends there.
+fn place_in(old: std.json.Value, new: std.json.Value, parts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [parts[0].clone()]
+    let (a, b) = (old.clone(), new.clone())
+    for n in 1..parts.len() {
+        let at = parts[n].clone()
+        if a.is_array() {
+            let id = id_of(dig(a, [at.clone()], 0))
+            if id.is_empty() || n + 1 == parts.len() { return out }
+            let found = false
+            for i in 0..b.len() { if !found && b.at_view(i) is .Some(x) && id_of(x) == id { found = true; at = "$i" } }
+            if !found { return out }
+        }
+        a = dig(a, [parts[n].clone()], 0)
+        b = dig(b, [at.clone()], 0)
+        out.push(move at)
+    }
+    out
+}
+
+fn id_of(v: std.json.Value) -> str { let id = word(v, "ItemId"); if id.is_empty() { word(v, "Id") } else { id } }
 
 /// Whether the user changed anything at or below `path`.
 pub fn Panel.is_changed(p: Panel, path: str) -> bool {
@@ -283,9 +407,10 @@ fn choices(all: Vec<std.json.Value>, value: str, label: str, none: str = "") -> 
 // ---------------------------------------------------------------- changing
 
 /// Numbers with a fraction, and numbers that may be missing, which their value therefore can't tell.
-const FRACTIONS: [str; 11] = ["DownMixAudioBoost", "TonemappingDesat", "TonemappingPeak", "TonemappingParam", "VppTonemappingBrightness", "VppTonemappingContrast", "CommunityRating", "CriticRating", "StartHour", "EndHour", "Number"]
-const WHOLES: [str; 12] = ["MaxParentalRating", "MaxParentalSubRating", "ProductionYear", "IndexNumber", "ParentIndexNumber", "AirsBeforeSeasonNumber", "AirsAfterSeasonNumber", "AirsBeforeEpisodeNumber", "GuideDays", "LibraryScanFanoutConcurrency", "ParallelImageEncodingLimit", "MaxRuntimeTicks"]
-
+const FRACTIONS: [str; 15] = ["back", "forward", "subtitle_scale", "slide_seconds", "DownMixAudioBoost", "TonemappingDesat", "TonemappingPeak", "TonemappingParam", "VppTonemappingBrightness", "VppTonemappingContrast", "CommunityRating", "CriticRating", "StartHour", "EndHour", "Number"]
+const WHOLES: [str; 13] = ["ActivityLogRetentionDays", "MaxParentalRating", "MaxParentalSubRating", "ProductionYear", "IndexNumber", "ParentIndexNumber", "AirsBeforeSeasonNumber", "AirsAfterSeasonNumber", "AirsBeforeEpisodeNumber", "GuideDays", "LibraryScanFanoutConcurrency", "ParallelImageEncodingLimit", "MaxRuntimeTicks"]
+/// Fractions that may be missing.
+const SCORES: [str; 2] = ["CommunityRating", "CriticRating"]
 const DAY_FIELDS: [str; 3] = ["PremiereDate", "EndDate", "DateCreated"]
 /// Lists the server leaves out while they are empty.
 const LISTS: [str; 5] = ["Genres", "Tags", "Taglines", "LockedFields", "ProductionLocations"]
@@ -294,14 +419,23 @@ const NUMBER_LISTS: [str; 1] = ["WidthResolutions"]
 
 /// The words of a list in one line, separated by commas, or by semicolons when one of them has a comma in it.
 fn in_line(all: Vec<str>) -> str {
-    for w in all { if w.contains(",") { return if all.len() == 1 { "$w;" } else { std.text.join(all, "; ") } } }
-    std.text.join(all, ", ")
+    if !has_sign(all, ",") { return std.text.join(all, ", ") }
+    if all.len() == 1 { "${all[0]};" } else { std.text.join(all, "; ") }
 }
 
-/// The words of such a line.
-fn cut_up(text: str) -> Vec<str> {
+fn has_sign(all: Vec<str>, sign: str) -> bool {
+    for w in all { if w.contains(sign) { return true } }
+    false
+}
+
+/// What is said below a field with such a line.
+fn line_note(all: Vec<str>, note: str) -> str { if has_sign(all, ",") { note.replace("by commas", "by semicolons") } else { note.clone() } }
+
+/// The words of such a line. `old` are those it had: a semicolon in one of them separates nothing.
+fn cut_up(text: str, old: Vec<str> = []) -> Vec<str> {
     let out: Vec<str> = []
-    for w in text.replace("\n", ",").split(if text.contains(";") { ";" } else { "," }) { let one: str = w.trim(); if !one.is_empty() { out.push(one.clone()) } }
+    let by_semicolons = text.contains(";") && (has_sign(old, ",") || !has_sign(old, ";"))
+    for w in text.replace("\n", ",").split(if by_semicolons { ";" } else { "," }) { let one: str = w.trim(); if !one.is_empty() { out.push(one.clone()) } }
     out
 }
 
@@ -310,13 +444,15 @@ fn typed_json(old: std.json.Value, path: str, text: str) -> Option<str> {
     let name = last_piece(path, ".")
     let t: str = text.trim()
     if among(FRACTIONS, name) {
-        if t.is_empty() { return .Some("null") }
+        if t.is_empty() { return if among(SCORES, name) { .Some("null") } else { .None } }
         let n = try std.num.parse_f64(t.replace(",", "."))
         return if n is .Ok(x) { .Some(std.json.encode(x)) } else { .None }
     }
     if old.is_number() || among(WHOLES, name) {
-        if t.is_empty() { return .Some(if old.is_number() && !among(WHOLES, name) { "0" } else { "null" }) }
-        return if whole(t) is .Some(x) { .Some("$x") } else { .None }
+        if t.is_empty() { return if among(WHOLES, name) { .Some("null") } else { .None } }
+        if whole(t) is .Some(x) { return .Some("$x") }
+        // Nobody says which numbers of a plugin are whole.
+        return if path.starts_with("settings.") && (try std.num.parse_f64(t.replace(",", "."))) is .Ok(x) { .Some(std.json.encode(x)) } else { .None }
     }
     if old.is_bool() { return .Some(if t == "true" { "true" } else { "false" }) }
     // No day is no empty text to the server.
@@ -324,7 +460,7 @@ fn typed_json(old: std.json.Value, path: str, text: str) -> Option<str> {
     if old.is_array() || (old.is_null() && among(LISTS, name)) {
         let numbers = among(NUMBER_LISTS, name) || (old.len() > 0 && old.at_view(0) is .Some(x) && x.is_number())
         let all: Vec<str> = []
-        for one in cut_up(text) {
+        for one in cut_up(text, words_in(old)) {
             if numbers && whole(one).is_none() { return .None }
             all.push(if numbers { one.clone() } else { quoted(one) })
         }
@@ -339,13 +475,16 @@ fn Panel.edit(mut p: Panel, path: str, how: How, text: str) {
     match how {
         .Text => {
             p.typed.insert(path.clone(), text.clone())
-            if typed_json(old, path, text) is .Some(x) { p.put(path, .Some(move x)) }
+            let new = typed_json(old, path, text)
+            p.judge(path, new.is_some())
+            if new is .Some(x) { p.put(path, .Some(x.clone())) }
         }
         .Units(n) => {
             p.typed.insert(path.clone(), text.clone())
             let t: str = text.trim()
-            if t.is_empty() { p.put(path, .Some("0")); return }
-            if (try std.num.parse_f64(t.replace(",", "."))) is .Ok(x) { p.put(path, .Some("${(x * n).round().to_i64()}")) }
+            let new: Option<f64> = if t.is_empty() { .Some(0.0) } else { (try std.num.parse_f64(t.replace(",", "."))).ok() }
+            p.judge(path, new.is_some())
+            if new is .Some(x) { p.put(path, .Some("${(x * n).round().to_i64()}")) }
         }
         .Json => p.put(path, .Some(text.clone()))
         .Merge => if decoded<std.json.Value>(std.bytes.of_str(text)) is .Some(new) && new is .Object { keys, values } {
@@ -374,7 +513,7 @@ fn Panel.edit(mut p: Panel, path: str, how: How, text: str) {
         .Names => {
             p.typed.insert(path.clone(), text.clone())
             let all: Vec<str> = []
-            for one in cut_up(text) { all.push("{\"Name\":${quoted(one)}}") }
+            for one in cut_up(text, [word(x, "Name") for x in members(old)]) { all.push("{\"Name\":${quoted(one)}}") }
             p.put(path, .Some("[${std.text.join(all, ",")}]"))
         }
         .Query => {}
@@ -414,7 +553,7 @@ fn Panel.shown(p: Panel, path: str, unit: f64 = 0.0) -> str {
     if n == 0.0 { "" } else if n == n.round() { "${n.to_i64()}" } else { "$n" }
 }
 
-fn Panel.text(p: Panel, path: str, label: str, note: str = "", hint: str = "") -> Row { field_row(path, label, note, .Text { now: p.shown(path), hint: hint.clone(), how: .Text, secret: false }) }
+fn Panel.text(p: Panel, path: str, label: str, note: str = "", hint: str = "") -> Row { field_row(path, label, line_note(p.words(path), note), .Text { now: p.shown(path), hint: hint.clone(), how: .Text, secret: false }) }
 
 fn Panel.secret(p: Panel, path: str, label: str, note: str = "") -> Row { field_row(path, label, note, .Text { now: p.shown(path), hint: "", how: .Text, secret: true }) }
 
@@ -430,6 +569,9 @@ fn Panel.pick(p: Panel, path: str, label: str, of: Vec<(str, str)>, note: str = 
 /// Choices called what they are.
 fn plain(all: Vec<str>) -> Vec<(str, str)> { [(a.clone(), a.clone()) for a in all] }
 
+/// What stands in place of what was looked up while there is nothing: `none` once the server has looked.
+fn Panel.none_found(p: Panel, none: str) -> str { if !p.lost.is_empty() { p.lost.clone() } else if p.has("found?") { none.clone() } else { "Looking…" } }
+
 // ---------------------------------------------------------------- questions
 
 /// Something the user has to say yes to, with or without filling something in.
@@ -443,6 +585,8 @@ pub struct Question {
     blanks: Vec<Blank> = []
     /// What happens then. `{0}` in a request or a change stands for what the first blank holds.
     then: Vec<Msg>
+    /// It asks whether what was changed on the page may go.
+    leaves: bool = false
 }
 
 /// `only` shows it while the first blank holds that.
@@ -509,10 +653,24 @@ fn filled(m: Msg, blanks: Vec<Blank>) -> Msg {
 
 /// Something for the server to do. Afterwards the page is fetched again, or left. `missing` is what to say when it
 /// answers that there is no such thing.
-pub struct Call { requests: Vec<Request>, said: str = "", missing: str = "", leave: bool = false }
+pub struct Call {
+    requests: Vec<Request>
+    said: str = ""
+    missing: str = ""
+    leave: bool = false
+    /// It names one of a list by its number. Where that one stood when the row was made, and what it was: the
+    /// server numbers the rest anew when one goes.
+    at: str = ""
+    was: str = ""
+}
 
 fn call(method: str, path: str, said: str, body: str = "") -> Msg {
     Msg.Call(Call { requests: [Request { method: method.clone(), path: path.clone(), body: body.clone() }], said: said.clone() })
+}
+
+/// `call` about the one at `at` in a list, by its number.
+fn Panel.call_by_number(p: Panel, at: str, method: str, path: str, said: str) -> Msg {
+    Msg.Call(Call { requests: [Request { method: method.clone(), path: path.clone() }], said: said.clone(), at: at.clone(), was: p.json_at(at) ?? "" })
 }
 
 /// `call` for something after which its page has nothing left to show.
@@ -525,7 +683,7 @@ fn call_and_leave(method: str, path: str, said: str, body: str = "") -> Msg {
 pub fn with_file(c: Call, path: str, bytes: [u8]) -> Call {
     let name = last_piece(path, "/")
     let end = last_piece(name, ".").lower()
-    let kind = match end { "png" => "image/png", "webp" => "image/webp", "gif" => "image/gif", "svg" => "image/svg+xml", _ => "image/jpeg" }
+    let kind = match end { "png" => "image/png", "webp" => "image/webp", "gif" => "image/gif", _ => "image/jpeg" }
     let out: Vec<Request> = []
     for r in c.requests {
         let body = r.body.clone()
@@ -555,17 +713,22 @@ fn State.show(mut s: State, name: str, id: str) {
     s.fetch_docs(s.top(), false)
 }
 
-/// Fetches what a page needs and doesn't have, or everything again.
-fn State.fetch_docs(mut s: State, ix: u64, again: bool) {
+/// Fetches what a page needs and doesn't have, or everything again. What failed is asked for again only when the user
+/// does something other than typing.
+fn State.fetch_docs(mut s: State, ix: u64, again: bool, by_user: bool = true) {
+    // What another side of the page needs is out of date as well then, and is fetched once that shows.
+    if again { s.pages[ix].panel.paths = Map.new(); s.pages[ix].panel.failed = "" }
     let all = s.docs_of(s.pages[ix].panel)
     let any_live = false
     for d in all {
         if d.live { any_live = true }
         if d.path.is_empty() {
-            if !s.pages[ix].panel.has(d.name) && decoded<std.json.Value>(std.bytes.of_str(d.start)) is .Some(v) { s.pages[ix].panel.docs.insert(d.name.clone(), v.clone()) }
+            // The app's own settings change in other places too, and at once.
+            if (d.name == "app" || !s.pages[ix].panel.has(d.name)) && decoded<std.json.Value>(std.bytes.of_str(d.start)) is .Some(v) { s.pages[ix].panel.docs.insert(d.name.clone(), v.clone()) }
             continue
         }
-        if !again && s.pages[ix].panel.paths.lookup(d.name) == .Some("${d.path}${d.body}") { continue }
+        let same = s.pages[ix].panel.paths.lookup(d.name) == .Some("${d.path}${d.body}")
+        if same && !(by_user && !s.pages[ix].panel.newest.contains(d.name)) { continue }
         s.fetch_doc(ix, d)
     }
     s.pages[ix].panel.again_at = if any_live { .Some(s.now + LIVE_EVERY) } else { .None }
@@ -597,25 +760,51 @@ fn State.on_doc(mut s: State, id: u64, page: u64, name: str, text: bool, body: [
     let .Some(ix) = s.page_index(page) else { return }
     if s.pages[ix].panel.newest.lookup(name) != .Some(id) { return }
     let v = if text { Option.Some(std.json.Value.Str { value: std.text.from_utf8_lossy(body) }) } else { decoded<std.json.Value>(body) }
-    let .Some(new) = v else { s.fail_doc(page, name, problem(UNREADABLE)); return }
-    s.pages[ix].panel.failed = ""
-    // What the user is changing right now stays.
-    if s.pages[ix].panel.is_changed(name) { return }
-    s.pages[ix].panel.docs.insert(name.clone(), new.clone())
+    let .Some(new) = v else { s.fail_doc(id, page, name, problem(UNREADABLE)); return }
+    s.pages[ix].panel.take_in(name, new)
+    // Otherwise the page still has to say why there is nothing to see.
+    if s.has_docs(s.pages[ix].panel) { s.pages[ix].panel.failed = "" }
     // Some documents are known only once others are here.
-    s.fetch_docs(ix, false)
+    s.fetch_docs(ix, false, false)
+    if s.pages[ix].panel.saves_next { s.save(ix) }
 }
 
-fn State.fail_doc(mut s: State, page: u64, name: str, why: str, gone: bool = false) {
+fn State.fail_doc(mut s: State, id: u64, page: u64, name: str, why: str, gone: bool = false) {
     let .Some(ix) = s.page_index(page) else { return }
+    if s.pages[ix].panel.newest.lookup(name) != .Some(id) { return }
+    if name == "found?" { s.pages[ix].panel.lost = why.clone() }
     if name.ends_with("?") {
         // Such as lyrics that were just deleted.
         if gone && !s.pages[ix].panel.is_changed(name) { let _ = s.pages[ix].panel.docs.remove(name) }
         return
     }
-    // It may be asked for again.
-    if !s.pages[ix].panel.has(name) { let _ = s.pages[ix].panel.paths.remove(name) }
     s.pages[ix].panel.failed = why.clone()
+    let _ = s.pages[ix].panel.newest.remove(name)
+    let waits = std.mem.replace(mut s.pages[ix].panel.saves_next, false)
+    if !s.pages[ix].panel.has(name) { return }
+    // The page goes on showing what it has, until what it has must be sure. What changes by itself is asked for again
+    // soon anyway.
+    for d in s.docs_of(s.pages[ix].panel) { if d.name == name && (!d.live || waits) { s.toast(why) } }
+}
+
+/// Whether the documents a save goes by are what the server has now.
+fn State.is_sure(s: State, ix: u64) -> bool {
+    let p = s.pages[ix].panel
+    let busy = s.is_busy(s.pages[ix].key)
+    for d in s.docs_of(p) {
+        // Something new is made from what the server offers.
+        if d.path.is_empty() || d.extra() || !(p.is_changed(d.name) || p.name.starts_with("new-")) { continue }
+        if busy || !p.newest.contains(d.name) || s.is_asked(ix, d.name) { return false }
+    }
+    true
+}
+
+/// Whether the server still does something that was asked for on a page.
+fn State.is_busy(s: State, page: u64) -> bool {
+    let out = false
+    let id = if s.page_index(page) is .Some(ix) { s.pages[ix].panel.id.clone() } else { "" }
+    s.tags.for_each { _, t => if t is .Called { page: at, doing, .. } && (at == page || (!id.is_empty() && doing.contains(id))) { out = true } }
+    out
 }
 
 /// Whether everything the page needs is here.
@@ -629,39 +818,76 @@ fn Doc.extra(d: Doc) -> bool { d.name.ends_with("?") }
 
 // ---------------------------------------------------------------- saving and calling
 
-/// Sends what was changed.
-fn State.save(mut s: State) {
-    let ix = s.top()
-    if s.pages[ix].panel.saving > 0 { return }
-    let why = s.pages[ix].panel.missing()
+/// Sends what was changed on a page.
+fn State.save(mut s: State, ix: u64) {
+    if s.pages[ix].panel.saving { return }
+    s.pages[ix].panel.saves_next = false
+    let p = s.pages[ix].panel.clone()
+    for w in p.wrong { s.toast("“${s.label_of(p, w) ?? last_piece(w, ".")}” needs a number."); return }
+    let why = p.missing()
     if !why.is_empty() { s.toast(why); return }
-    let all = s.saves_of(s.pages[ix].panel)
-    s.pages[ix].panel.saving = all.len()
-    let key = s.pages[ix].key
-    for r in all { s.send(.Saved(key), r.clone()) }
-}
-
-fn State.on_saved(mut s: State, page: u64, why: str, body: [u8]) {
-    let .Some(ix) = s.page_index(page) else { return }
-    s.pages[ix].panel.saving -= std.num.min<u64>(s.pages[ix].panel.saving, 1)
-    if !why.is_empty() { s.toast(why); return }
-    if s.pages[ix].panel.name == "new-user" && decoded<std.json.Value>(body) is .Some(made) && first_policy(s.pages[ix].panel, made) is .Some(r) {
-        s.pages[ix].panel.saving += 1
-        s.send(.Saved(page), r.clone())
+    let all = s.saves_of(p)
+    if all.is_empty() { return }
+    // Documents go back whole. An old one would undo what has changed on the server since.
+    if !s.is_sure(ix) {
+        s.pages[ix].panel.saves_next = true
+        s.fetch_docs(ix, false)
         return
     }
-    if s.pages[ix].panel.saving > 0 { return }
-    s.pages[ix].panel.changed = []
-    s.pages[ix].panel.typed = Map.new()
-    s.say("Saved.")
-    if s.pages[ix].panel.name.starts_with("new-") {
-        if ix == s.top() { s.back() }
-        s.refresh()
-    } else {
-        s.home.stale = true
-        for n in 0..s.pages.len() { if n != ix { s.pages[n].stale = true; s.pages[n].outdated = true } }
-        s.fetch_docs(ix, true)
+    // What changes from now on isn't in these.
+    s.pages[ix].panel.saving = true
+    s.pages[ix].panel.sent = std.mem.take(mut s.pages[ix].panel.changed)
+    s.send_saves(s.pages[ix].key, all, if p.name == "new-user" { p.value("draft") } else { .Null })
+}
+
+/// What the row at a path is called, when the page has one there.
+fn State.label_of(s: State, p: Panel, path: str) -> Option<str> {
+    for r in s.rows_of(p) { if r is .Edit(e) && e.path == path { return .Some(e.label.clone()) } }
+    .None
+}
+
+/// Sends the first of these, and each other once the one before was accepted: they may be about the same thing.
+fn State.send_saves(mut s: State, page: u64, all: Vec<Request>, user: std.json.Value) { s.send(.Saved { page, left: all.slice(1, all.len()), made: "", user: user.clone() }, all[0].clone()) }
+
+/// One of them was accepted, or not, and `why`. `made` is a user who is there already, `user` what was typed about one
+/// who is to be.
+fn State.on_saved(mut s: State, page: u64, left: Vec<Request>, made: str, user: std.json.Value, why: str, body: [u8]) {
+    let fine = why.is_empty()
+    if fine && !left.is_empty() { s.send_saves(page, left, user); return }
+    let at = s.page_index(page)
+    if fine && !user.is_null() && decoded<std.json.Value>(body) is .Some(new) && first_policy(user, new) is .Some(r) {
+        s.send(.Saved { page, left: [], made: word(new, "Name"), user: .Null }, r.clone())
+        return
     }
+    // Even when the page was left meanwhile.
+    if fine { s.say("Saved.") } else { s.toast(if made.is_empty() { why } else { "$made can sign in now, but doesn’t see any library yet. $why" }) }
+    if at is .Some(ix) {
+        s.pages[ix].panel.saving = false
+        let sent = std.mem.take(mut s.pages[ix].panel.sent)
+        if !fine && made.is_empty() {
+            for c in sent { s.pages[ix].panel.note(c) }
+            return
+        }
+        // Fields that weren't touched since show what the server made of them.
+        let typed: Map<str, str> = Map.new()
+        s.pages[ix].panel.typed.for_each { path, text => if s.pages[ix].panel.changed.contains(path) { typed.insert(path.clone(), text.clone()) } }
+        s.pages[ix].panel.typed = move typed
+        if s.pages[ix].panel.changed.is_empty() { s.pages[ix].panel.before = Map.new() }
+        if s.pages[ix].panel.name.starts_with("new-") {
+            if ix == s.top() {
+                // Whether to leave is settled then.
+                if s.question is .Some(q) && q.leaves { s.question = .None }
+                s.pages[ix].panel.changed = []
+                s.back()
+            } else { let _ = try s.pages.remove(ix) }
+            s.refresh()
+        } else {
+            s.home.stale = true
+            for n in 0..s.pages.len() { if n != ix { s.pages[n].stale = true; s.pages[n].outdated = true } }
+            s.fetch_docs(ix, true)
+            s.catch_up()
+        }
+    } else if fine || !made.is_empty() { s.refresh_lists() } else { return }
     s.renew()
 }
 
@@ -676,20 +902,33 @@ fn State.renew(mut s: State) {
 /// Forgets what was changed.
 fn State.discard(mut s: State) {
     let ix = s.top()
-    s.pages[ix].panel.changed = []
-    s.pages[ix].panel.typed = Map.new()
-    s.pages[ix].panel.open = ""
-    for d in s.docs_of(s.pages[ix].panel) { if d.path.is_empty() { let _ = s.pages[ix].panel.docs.remove(d.name) } }
+    s.pages[ix].panel.undo()
     s.fetch_docs(ix, true)
 }
 
+/// Has the server do something. Some of it takes minutes, and the answer comes only then.
 fn State.call(mut s: State, c: Call) {
     let page = if s.pages.is_empty() { 0 } else { s.page().key }
+    if !c.at.is_empty() && !s.still_there(c) { s.toast("The list is just changing. Look at it once more."); return }
+    let what = std.text.join(["${r.method} ${r.path} ${r.body}" for r in c.requests], "\n")
+    let twice = false
+    s.tags.for_each { _, t => if t is .Called { doing, .. } && doing == what { twice = true } }
+    if twice { s.say("The server is still busy with that."); return }
     for i in 0..c.requests.len() {
         // Several requests are one thing to the user.
         let last = i + 1 == c.requests.len()
-        s.send(.Called { page, said: if last { c.said.clone() } else { "" }, missing: c.missing.clone(), leave: c.leave && last }, c.requests[i].clone())
+        s.send(.Called { page, said: if last { c.said.clone() } else { "" }, missing: c.missing.clone(), leave: c.leave && last, doing: what.clone() }, Request { seconds: 600, ..c.requests[i].clone() })
     }
+}
+
+/// Whether what a call goes by still has its number: the page's list as it was, and nothing under way that could change it.
+fn State.still_there(mut s: State, c: Call) -> bool {
+    if s.pages.is_empty() { return false }
+    let (ix, name): (u64, str) = (s.top(), c.at.split(".")[0].clone())
+    // A list that couldn't be fetched again may have been another for long.
+    if !s.pages[ix].panel.newest.contains(name) { s.fetch_docs(ix, false); return false }
+    if s.page().panel.json_at(c.at) != .Some(c.was.clone()) { return false }
+    !s.is_asked(ix, name) && !s.is_busy(s.page().key)
 }
 
 fn State.on_called(mut s: State, page: u64, said: str, leave: bool) {
@@ -708,19 +947,38 @@ fn State.turn_to(mut s: State, side: str, query: str) {
     s.pages[ix].panel.open = ""
     s.pages[ix].panel.more = 0
     // The answer to another question is no answer to this one.
-    let _ = s.pages[ix].panel.docs.remove("found")
-    let _ = s.pages[ix].panel.paths.remove("found")
+    let _ = s.pages[ix].panel.docs.remove("found?")
+    let _ = s.pages[ix].panel.paths.remove("found?")
+    s.pages[ix].panel.lost = ""
     s.fetch_docs(ix, false)
 }
 
 fn State.edit(mut s: State, path: str, how: How, text: str) {
     let ix = s.top()
     s.pages[ix].panel.open = ""
+    if path.starts_with("app.") { s.fetch_docs(ix, false, false) }
     if how == .Query { let side = s.pages[ix].panel.side.clone(); s.turn_to(side, text); return }
+    // Hours that end before they start never come: the user would be locked out.
+    if path.ends_with(".AccessSchedules") && how == .Add && decoded<std.json.Value>(std.bytes.of_str(text)) is .Some(v) && amount(v, "StartHour") >= amount(v, "EndHour") {
+        s.toast("The hours have to end after they start. For a night, add two: one up to 24:00 and one from 0:00.")
+        return
+    }
+    // The order shows as a whole, so it is kept as one. The server's order for places left open is another.
+    if path.starts_with(HOME_PART) {
+        let now = s.home_parts()
+        for i in 0..7u64 { if s.pages[ix].panel.str("$HOME_PART$i").is_empty() { s.pages[ix].panel.put("$HOME_PART$i", .Some(quoted(if i < now.len() { now[i] } else { "none" }))) } }
+    }
+    let shown = [w.clone() for w in s.pages[ix].panel.wrong if s.label_of(s.pages[ix].panel, w).is_some()]
     s.pages[ix].panel.edit(path, how, text)
+    // Another kind of tuner has other fields. What was typed into one that is gone counts for nothing.
+    for w in shown {
+        if s.label_of(s.pages[ix].panel, w).is_some() { continue }
+        s.pages[ix].panel.judge(w, true)
+        let _ = s.pages[ix].panel.typed.remove(w)
+    }
     if path.starts_with("app.") { s.take_prefs() }
     // Which documents are needed may depend on it.
-    s.fetch_docs(ix, false)
+    s.fetch_docs(ix, false, false)
 }
 
 /// Puts the user's libraries into the order `order`, a JSON list of their ids.
@@ -735,13 +993,27 @@ fn State.reorder(mut s: State, order: str) {
 
 /// Whether carrying out `m` would throw away what the user changed on this page.
 fn State.would_lose_changes(s: State, m: Msg) -> bool {
-    if s.pages.is_empty() || s.page().kind != .Panel || s.page().panel.changed.is_empty() || s.question.is_some() { return false }
-    match m { .Show { .. } | .Back | .GoHome | .GoSearch | .Open(_) | .SwitchTo(_) | .AddAccount | .SignOut => true, .Typed { field, .. } => field == .Search, _ => false }
+    if s.pages.is_empty() || s.page().kind != .Panel || !s.page().panel.is_unsaved() || s.question.is_some() { return false }
+    match m { .Show { .. } | .Back | .GoHome | .GoSearch | .Open(_) | .SwitchTo(_) | .AddAccount | .SignOut => true, .Call(c) => c.leave, .SignOutOf(n) => n < s.accounts.len() && s.session is .Some(x) && x.is_same(s.accounts[n]), .Typed { field, .. } => field == .Search, _ => false }
 }
 
-fn State.would_lose_changes_to(s: State, all: Vec<Msg>) -> bool {
-    for m in all { if s.would_lose_changes(m) { return true } }
-    false
+/// What the user would lose by quitting now, in words, or "".
+fn State.lost_by_quitting(s: State) -> str {
+    let out: Vec<str> = []
+    for p in s.pages { if p.kind == .Panel && p.panel.is_unsaved() { out.push("What you changed on “${s.title_of(p.panel)}” isn’t saved."); break } }
+    let left = [d.item.name.clone() for d in s.downloads if d.how == .Running || d.how == .Waiting]
+    if !left.is_empty() { out.push("${if left.len() == 1 { "“${left[0]}” is" } else { "${left.len()} files are" }} still on the way to your Downloads folder.") }
+    std.text.join(out, " ")
+}
+
+/// Asks before `m` throws them away.
+fn State.ask_to_leave(mut s: State, move m: Msg) {
+    let waits = s.page().panel.changed.is_empty() || s.page().panel.saves_next
+    s.ask(Question {
+        title: if waits { "Leave before it is saved?" } else { "Leave without saving?" }
+        text: if s.page().panel.saves_next { "It hasn't gone out yet. If you leave now, what you changed is lost." } else if waits { "The server hasn't answered yet. What it doesn't take is lost." } else { "What you changed on this page is lost." }
+        label: "Leave", bad: true, then: [move m], leaves: true
+    })
 }
 
 /// A moment in the past in few words, such as `5 min ago` or `23 Dec 2026`.
@@ -778,13 +1050,16 @@ fn State.on_folders(mut s: State, at: str, body: [u8]) {
     s.folders.list = move out
 }
 
-/// The folder a folder is in, "" above the topmost ones.
+/// The folder a folder is in, "" above the topmost ones. On Windows those are `C:\` and `\\server\share`.
 fn folder_above(at: str) -> str {
-    let sep = if at.contains("\\") { "\\" } else { "/" }
+    let windows = at.contains("\\") || at.ends_with(":")
+    let sep = if windows { "\\" } else { "/" }
+    let far = at.starts_with("\\\\")
     let parts = [p.clone() for p in at.split(sep) if !p.is_empty()]
-    if !parts.is_empty() { parts.truncate(parts.len() - 1) }
-    if parts.is_empty() { return if at.starts_with("/") && at.len() > 1 { "/" } else { "" } }
-    if at.starts_with("/") { "/${std.text.join(parts, "/")}" } else { std.text.join(parts, sep) }
+    if parts.len() < (if far { 3 } else if windows { 2 } else { 1 }) { return "" }
+    parts.truncate(parts.len() - 1)
+    let up = std.text.join(parts, sep)
+    if !windows { "/$up" } else if far { "\\\\$up" } else if parts.len() == 1 { "$up\\" } else { up }
 }
 
 fn State.on_blank(mut s: State, n: u64, text: str) {

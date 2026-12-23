@@ -19,7 +19,9 @@ fn detail_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         if p.has_list() && !p.items.is_empty() {
             if i.is_channel() { subtitle(mut v, "coming", "What's On") }
             item_grid(mut v, s, mut want, p.items)
-        } else if p.has_list() && p.full && !p.loading && !i.is_channel() {
+        } else if p.has_list() && !p.list_error.is_empty() { list_end(mut v, s) } else if p.has_list() && p.listing {
+            v.row("listing", ui.Box { pad: ui.Insets.xy(PAD, 0.0) }) { mut v => spinner(mut v, "spin", 18.0) }
+        } else if p.has_list() && p.full && !i.is_channel() {
             v.row("nothing", ui.Box { pad: ui.Insets.xy(PAD, 0.0) }) { mut v => line(mut v, "text", "There is nothing in it yet.", 14.0, ui.FACE_REGULAR, MUTED) }
         }
         if i.chapters.len() > 1 { scenes(mut v, s, mut want) }
@@ -233,7 +235,7 @@ fn actions(mut v: ui.View<Msg>, s: State) {
         } else if s.is_on(i) && i.channel_id is .Some(c) {
             button(mut v, "watch", .Primary, "play.fill", "Watch", .WatchChannel { id: c.clone(), name: (i.channel_name ?? "").clone() })
         }
-        if i.is_program() && s.me.policy.records() {
+        if (i.is_program() || i.is("Recording")) && s.me.policy.records() {
             let all: Vec<Choice> = []
             s.record_choices(mut all, i)
             for n in 0..all.len() { button(mut v, "record-$n", .Plain, all[n].symbol, all[n].label, all[n].msg.clone()) }
@@ -242,8 +244,9 @@ fn actions(mut v: ui.View<Msg>, s: State) {
         if i.is_program() { return }
         let seen = i.user_data.played
         if !i.is_square() && !i.is("Person") && !i.is_channel() { icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { side: 36.0, size: 19.0, on: seen }, .SetPlayed { id: i.id.clone(), on: !seen }) }
-        let liked = i.user_data.is_favorite
-        icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { side: 36.0, size: 19.0, on: liked }, .SetFavorite { id: i.id.clone(), on: !liked })
+        let main = s.main_of(i)
+        let liked = main.user_data.is_favorite
+        icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { side: 36.0, size: 19.0, on: liked }, .SetFavorite { id: main.id.clone(), on: !liked })
         if i.has_menu() { icon_button(mut v, "menu", "ellipsis", "More", IconLook { side: 36.0, size: 17.0 }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }) }
     }
 }
@@ -322,10 +325,13 @@ fn episode_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: all.len().to_f32() * EPISODE_H } }) { mut v =>
         v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * EPISODE_H })
         for n in first..last {
-            v.col_ix(n, ui.Box { h: .Fixed { pt: EPISODE_H }, pad: ui.Insets.xy(PAD - 10.0, 0.0) }) { mut v => episode_row(mut v, s, mut want, all[n], all[n].id == s.page().item.id) }
+            v.col_ix(n, ui.Box { h: .Fixed { pt: EPISODE_H }, pad: ui.Insets.xy(PAD - 10.0, 0.0) }) { mut v => episode_row(mut v, s, mut want, all[n], all[n].is_same_episode(s.page().item)) }
         }
     }
 }
+
+/// Whether it is this one, or another version of it.
+fn Item.is_same_episode(e: Item, i: Item) -> bool { e.id == i.id || (i.is("Episode") && e.index_number.is_some() && e.index_number == i.index_number && e.parent_index_number == i.parent_index_number) }
 
 fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bool) {
     let h = (STILL_W * 9.0 / 16.0).round()
@@ -345,7 +351,7 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
         v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
             let number = if e.index_number is .Some(n) { "$n. " } else { "" }
             fill_line(mut v, "name", "$number${e.name}", 15.0, ui.FACE_SEMIBOLD, TEXT)
-            let date = if e.premiere_date is .Some(d) && d.len() >= 10 { date_text(d) } else { "" }
+            let date = if e.premiere_date is .Some(d) { date_text(d) } else { "" }
             let length = runtime_text(e.seconds())
             line(mut v, "facts", if date.is_empty() || length.is_empty() { "$length$date" } else { "$length   $date" }, 12.0, ui.FACE_REGULAR, FAINT)
             if e.overview is .Some(text) {
@@ -360,8 +366,8 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
 /// `2021-03-09T…` as `9 Mar 2021`.
 pub fn date_text(iso: str) -> str {
     let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    let month = (try std.num.parse_u64(iso[5..7])).ok() ?? 0
-    let day = (try std.num.parse_u64(iso[8..10])).ok() ?? 0
+    let month = (try std.num.parse_u64(cut(iso, 5, 7))).ok() ?? 0
+    let day = (try std.num.parse_u64(cut(iso, 8, 10))).ok() ?? 0
     if month < 1 || month > 12 || day == 0 { return "" }
-    "$day ${names[month - 1]} ${iso[0..4]}"
+    "$day ${names[month - 1]} ${cut(iso, 0, 4)}"
 }

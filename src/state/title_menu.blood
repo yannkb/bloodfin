@@ -5,6 +5,9 @@ namespace bloodfin
 @derive(Copy, Eq, Show)
 pub enum Purpose { All, Shuffled, Next, Last, Mix, Download }
 
+/// Whether it takes the place of what plays.
+fn Purpose.starts(p: Purpose) -> bool { p is .All | .Shuffled | .Mix }
+
 pub struct TitleMenu {
     item: Item
     x: f32
@@ -41,18 +44,23 @@ fn State.play_as(mut s: State, id: str, how: Purpose) {
     let .Some(i) = s.find(id) else { return }
     s.close_menus()
     if i.is_playable() && how != .Mix { s.on_gathered([move i], how); return }
-    let request = if how == .Mix { Request.get("/Items/$id/InstantMix", [("userId", s.uid()), ("limit", "200")]) } else { Request.everything_in(s.uid(), i, how == .Shuffled) }
+    let request = if how == .Mix { Request.get("/Items/$id/InstantMix", [("userId", s.uid()), ("limit", "200")]) } else { Request.everything_in(s.uid(), i, how == .Shuffled, if how == .Download { 0 } else { LIST_MOST }) }
+    s.gather(how, move request)
+}
+
+/// Asks for titles to do something with all of them.
+fn State.gather(mut s: State, how: Purpose, move request: Request) {
     s.send(.Gathered(how), move request)
+    if how.starts() { s.starts = s.last_id }
 }
 
 /// Plays all of the page's list, not only what is loaded of it.
 fn State.play_page(mut s: State, shuffled: bool) {
     let f = s.page().filter.clone()
-    let single = among(["Movie", "Audio", "Episode", "Video", "MusicVideo"], f.types)
-    if !single { s.send(.Gathered(if shuffled { .Shuffled } else { .All }), Request.everything_in(s.uid(), Item { id: f.parent.clone() }, shuffled)); return }
+    if !f.is_single() { s.gather(if shuffled { .Shuffled } else { .All }, Request.everything_in(s.uid(), Item { id: f.parent.clone() }, shuffled, LIST_MOST)); return }
     // The list as it is narrowed down, and in its own order.
     if shuffled { f.look.sort = .Random }
-    s.send(.Gathered(.All), Request.items(s.uid(), f, 0, LIST_MOST))
+    s.gather(.All, Request.items(s.uid(), f, 0, LIST_MOST))
 }
 
 fn State.on_gathered(mut s: State, move all: Vec<Item>, how: Purpose) {
@@ -64,8 +72,12 @@ fn State.on_gathered(mut s: State, move all: Vec<Item>, how: Purpose) {
         .Next => s.enqueue(all, true)
         .Last => s.enqueue(all, false)
         .Download => {
-            for i in all { s.fetch_file(i, false) }
-            s.say(if all.len() == 1 { "Downloading “${all[0].name}”" } else { "Downloading ${all.len()} files" })
+            // Those that came before stay as they are, unless all of them did.
+            let new = [i.clone() for i in all if !s.has_file(i.id)]
+            let list = if new.is_empty() { all.clone() } else { new }
+            for i in list { s.fetch_file(i, false) }
+            let rest = all.len() - list.len()
+            s.say("${if list.len() == 1 { "Downloading “${list[0].name}”" } else { "Downloading ${list.len()} files" }}${if rest == 0 { "" } else if rest == 1 { "; one other is there already" } else { "; $rest others are there already" }}")
         }
     }
 }
@@ -144,7 +156,7 @@ pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
     }
     match i.kind { "Audio" | "MusicAlbum" | "MusicArtist" | "MusicGenre" => out.push(pictured("dot.radiowaves.left.and.right", "Instant Mix", .PlayAs { id: id.clone(), how: .Mix })), _ => {} }
 
-    if i.is_program() && s.me.policy.records() {
+    if (i.is_program() || i.is("Recording")) && s.me.policy.records() {
         out.push(rule())
         s.record_choices(mut out, i)
     }
@@ -153,14 +165,15 @@ pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
         out.push(rule())
         let seen = i.user_data.played
         if !i.is("Person") && !i.is("Photo") && !i.is("PhotoAlbum") && !i.is_channel() && !i.is_music() && !i.is("MusicAlbum") && !i.is("MusicArtist") && !i.is("Playlist") { out.push(pictured(if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as Unwatched" } else { "Mark as Watched" }, .SetPlayed { id: id.clone(), on: !seen })) }
-        let loved = i.user_data.is_favorite
-        out.push(pictured(if loved { "heart.fill" } else { "heart" }, if loved { "Remove from Favorites" } else { "Add to Favorites" }, .SetFavorite { id: id.clone(), on: !loved }))
+        let main = s.main_of(i)
+        let loved = main.user_data.is_favorite
+        out.push(pictured(if loved { "heart.fill" } else { "heart" }, if loved { "Remove from Favorites" } else { "Add to Favorites" }, .SetFavorite { id: main.id.clone(), on: !loved }))
     }
 
     if (i.is_playable() && !i.is_channel()) || i.is_list() {
         out.push(rule())
         if !i.is("Playlist") { out.push(pictured("text.badge.plus", "Add to a Playlist…", .AddTo { ids: id.clone(), playlist: true })) }
-        if s.me.policy.collects() && !i.is_music() && !i.is("Playlist") && !i.is("BoxSet") { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: id.clone(), playlist: false })) }
+        if s.me.policy.collects() && !i.is_music() && !i.is("Playlist") && !i.is("BoxSet") { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: s.main_of(i).id.clone(), playlist: false })) }
         if p.item.is("Playlist") && i.playlist_item_id is .Some(entry) {
             out.push(pictured("minus.circle", "Remove from This Playlist", call("DELETE", "/Playlists/${p.item.id}/Items?entryIds=${escaped(entry)}", "Removed.")))
             if p.place_of(entry) is .Some(n) {
@@ -227,13 +240,19 @@ fn tidied(all: Vec<Choice>) -> Vec<Choice> {
     out
 }
 
-/// Recording a programme or its series, or no longer.
+/// Recording a programme or its series, or no longer. What is under way already stays as far as it got.
 fn State.record_choices(s: State, mut out: Vec<Choice>, i: Item) {
-    if i.timer_id is .Some(t) && !t.is_empty() { out.push(pictured("xmark.circle", "Don't Record It", call("DELETE", "/LiveTv/Timers/$t", "It won't be recorded."))) }
-    else if unix(i.end_date ?? "") > s.wall { out.push(pictured("record.circle", "Record", .Record { id: i.id.clone(), series: false })) }
-    if i.series_timer_id is .Some(t) && !t.is_empty() { out.push(pictured("xmark.circle", "Stop Recording the Series", warn("Stop recording this series?", i.name, "Stop Recording", call("DELETE", "/LiveTv/SeriesTimers/$t", "It won't be recorded any more.")))) }
-    else if i.is_series == .Some(true) { out.push(pictured("repeat.circle", "Record the Series", .Record { id: i.id.clone(), series: true })) }
+    if i.timer_id is .Some(t) && !t.is_empty() {
+        if i.status == .Some("InProgress") { out.push(pictured("stop.circle", "Stop Recording", warn("Stop recording “${i.name}”?", "What was recorded so far is kept.", "Stop Recording", call("DELETE", "/LiveTv/Timers/$t", "The recording was stopped.")))) }
+        else { out.push(pictured("xmark.circle", "Don't Record It", call("DELETE", "/LiveTv/Timers/$t", "It won't be recorded."))) }
+    }
+    else if i.is_program() && unix(i.end_date ?? "") > s.wall { out.push(pictured("record.circle", "Record", .Record { id: i.id.clone(), series: false })) }
+    if i.series_timer_id is .Some(t) && !t.is_empty() { out.push(pictured("xmark.circle", "Stop Recording the Series", end_series(i.name, call("DELETE", "/LiveTv/SeriesTimers/$t", "It won't be recorded any more.")))) }
+    else if i.is_program() && i.is_series == .Some(true) { out.push(pictured("repeat.circle", "Record the Series", .Record { id: i.id.clone(), series: true })) }
 }
+
+/// Asks before a series is recorded no more, which `then` sees to.
+fn end_series(name: str, move then: Msg) -> Msg { warn("Stop recording this series?", "“$name” won't be recorded any more. If an episode is being recorded right now, that ends too, and what there is of it is kept.", "Stop Recording", move then) }
 
 /// Has the server look at titles again.
 fn refresh_question(all: Vec<Item>) -> Msg {

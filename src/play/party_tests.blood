@@ -191,3 +191,162 @@ test "a group started during a film brings the film" {
     let queue = sent(s, "/SyncPlay/SetNewQueue")
     assert queue.contains("\"PlayingQueue\":[\"m\"]") && queue.contains("\"StartPositionTicks\":500000000")
 }
+
+/// Has stopped watching along, and watches something of their own.
+fn on_their_own() -> State {
+    let s = group_plays()
+    press(mut s, .Stop)
+    s.party.follows = false
+    s.queue = Queue {}
+    s.begin(clip("x"), Choices {}, .Some(0.0))
+    assert answer(mut s, "/Items/x/PlaybackInfo", 200, FILE)
+    start_film(mut s, 600.0)
+    plays_at(mut s, 50.0)
+    s
+}
+
+test "whoever watches alone isn't told what to do" {
+    let s = on_their_own()
+    s.player.paused = true
+    s.outbox = []
+    for order in ["Unpause", "Pause", "Seek"] {
+        group_order(mut s, order, 1.0, 300.0)
+        s.now += 2 * SECOND
+        let _ = s.tick()
+    }
+    assert told(s).is_empty() && s.party.due.is_none()
+    // Nothing of the group's keeps the app awake either.
+    s.party.probe_at = .None
+    assert s.party_tick_at().is_none()
+    // But it is known where the group is.
+    group_order(mut s, "Unpause", 0.0, 400.0)
+    s.now += 10 * SECOND
+    act(mut s, .Party(.Follow))
+    assert s.player.item.id == "m" && (s.player.position - 410.0).abs() < 0.01
+}
+
+test "the group's repeating isn't that of a film watched alone" {
+    let s = on_their_own()
+    s.now += SECOND
+    let now = moment_text(s.party.server_time(s.now))
+    group_news(mut s, "PlayQueue", "{\"Reason\":\"RepeatMode\",\"LastUpdate\":\"$now\",\"Playlist\":[{\"ItemId\":\"m\",\"PlaylistItemId\":\"p1\"}],\"PlayingItemIndex\":0,\"RepeatMode\":\"RepeatAll\"}")
+    assert s.queue.repeat == .Off && s.party.repeat == .All
+    act(mut s, .Party(.Follow))
+    assert s.queue.repeat == .All
+}
+
+test "whoever is back on the line but watches alone keeps nobody waiting" {
+    let s = on_their_own()
+    s.outbox = []
+    group_news(mut s, "GroupJoined", "{\"GroupId\":\"g\",\"GroupName\":\"Ben's group\",\"Participants\":[\"Ben\",\"Ann\"],\"LastUpdatedAt\":\"${moment_text(THEN)}\"}")
+    assert sent(s, "/SyncPlay/SetIgnoreWait").contains("true") && !s.in_party() && s.player.item.id == "x"
+    let t = group_plays()
+    t.outbox = []
+    group_news(mut t, "GroupJoined", "{\"GroupId\":\"g\",\"GroupName\":\"Ben's group\",\"Participants\":[\"Ben\",\"Ann\"],\"LastUpdatedAt\":\"${moment_text(THEN)}\"}")
+    assert sent(t, "/SyncPlay/SetIgnoreWait").is_empty() && t.in_party()
+}
+
+test "after a sleep the server's clock is looked at anew" {
+    let s = group_plays()
+    // This Mac's own clock stood still for an hour.
+    let time = "\"${moment_text(s.party.server_time(s.now) + 3600.0)}\""
+    s.send(.Clock(s.now), Request { path: "/GetUtcTime" })
+    // The answer took longer than the one before, which would make that the better one.
+    s.now += SECOND / 5
+    assert answer(mut s, "/GetUtcTime", 200, "{\"RequestReceptionTime\":$time,\"ResponseTransmissionTime\":$time}")
+    assert s.party.probes.len() == 1 && (s.party.server_time(s.now) - THEN - 3600.7).abs() < 0.2
+}
+
+test "one slow answer doesn't undo what is known about the server's clock" {
+    let s = group_plays()
+    s.send(.Clock(s.now), Request { path: "/GetUtcTime" })
+    // The question took four seconds to get there and the answer none, so by this one the clock is two seconds off.
+    s.now += 4 * SECOND
+    let right = s.party.server_time(s.now)
+    let time = "\"${moment_text(right)}\""
+    assert answer(mut s, "/GetUtcTime", 200, "{\"RequestReceptionTime\":$time,\"ResponseTransmissionTime\":$time}")
+    assert s.party.probes.len() == 2 && (s.party.server_time(s.now) - right).abs() < 0.001
+}
+
+/// How often the user was told that something went wrong.
+fn bad_news(s: State) -> u64 { [t.id for t in s.toasts if t.bad].len() }
+
+test "what the group didn't hear is said again" {
+    let s = at_the_start()
+    assert answer(mut s, "/SyncPlay/Ready", -1005, "") && bad_news(s) == 0
+    s.outbox = []
+    assert s.party_tick_at() is .Some(at) && at <= s.now + 3 * SECOND
+    s.now += 3 * SECOND
+    let _ = s.tick()
+    assert sent(s, "/SyncPlay/Ready").contains("\"IsPlaying\":false") && s.party.ready_at.is_none()
+    // Each time it waits longer, until the server answers again.
+    assert answer(mut s, "/SyncPlay/Ready", -1005, "") && s.party.ready_at == .Some(s.now + 6 * SECOND)
+    s.now += 6 * SECOND
+    let _ = s.tick()
+    assert answer(mut s, "/SyncPlay/Ready", 204, "") && s.party.unheard == 0
+    // What it refuses it would refuse again.
+    let t = at_the_start()
+    assert answer(mut t, "/SyncPlay/Ready", 403, "") && bad_news(t) == 1 && t.party.ready_at.is_none()
+}
+
+test "a pause the group didn't hear is taken back" {
+    let s = group_plays()
+    press(mut s, .Pause)
+    s.on_news(.Flag { name: "pause", value: true })
+    s.outbox = [j.clone() for j in s.outbox if j is .Http { .. }]
+    assert answer(mut s, "/SyncPlay/Pause", -1005, "") && was_told(s, "pause=no") && bad_news(s) == 1
+}
+
+test "titles of the group that couldn't be had are asked for again" {
+    let s = joined()
+    group_list(mut s, "NewPlaylist", 0, 100.0)
+    assert answer(mut s, "ids=m%2Cn", 500, "") && !s.player.is_open()
+    s.now += 3 * SECOND
+    let _ = s.tick()
+    assert answer(mut s, "ids=m%2Cn", 200, list_json([movie_json("m", "")], 1))
+    // One it says nothing about may not be seen by this user.
+    assert s.player.item.name == "Movie m" && s.queue.items[1].name == "Unknown title"
+}
+
+test "the group's titles aren't asked for without end" {
+    let s = joined()
+    s.party.probe_at = .None
+    group_list(mut s, "NewPlaylist", 0, 100.0)
+    for wait in [3u64, 6, 12, 24, 48, 60, 60] {
+        assert answer(mut s, "ids=m%2Cn", -1001, "") && bad_news(s) == 0
+        s.now += wait * SECOND - 1
+        let _ = s.tick()
+        assert waiting(s, "ids=m%2Cn") == 0
+        s.now += 1
+        let _ = s.tick()
+    }
+    assert answer(mut s, "ids=m%2Cn", 403, "") && bad_news(s) == 1 && s.party.titles_at.is_none()
+    // It plays all the same, if the server lets it.
+    assert waiting(s, "/Items/m/PlaybackInfo") == 1 && s.player.item.name == "Unknown title"
+}
+
+test "the app rests while the group's film opens" {
+    let s = joined()
+    s.party.probe_at = .None
+    group_list(mut s, "NewPlaylist", 0, 100.0)
+    assert answer(mut s, "ids=m%2Cn", 200, list_json([movie_json("m", ""), movie_json("n", "")], 2))
+    group_order(mut s, "Unpause", 0.0, 100.0)
+    s.now += 5 * SECOND
+    let _ = s.tick()
+    s.now += 5 * SECOND
+    let _ = s.tick()
+    assert s.party_tick_at() is .None || s.party_tick_at() is .Some(at) && at > s.now
+}
+
+test "trying again after a failure is about the title that failed" {
+    let s = on_their_own()
+    s.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    assert !s.player.error.is_empty()
+    press(mut s, .Retry)
+    assert s.player.item.id == "x" && !s.in_party()
+    let t = group_plays()
+    t.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    assert !t.in_party()
+    press(mut t, .Retry)
+    assert t.player.item.id == "m" && t.in_party()
+}

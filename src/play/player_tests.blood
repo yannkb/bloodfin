@@ -3,7 +3,7 @@ namespace bloodfin
 
 test "playing resumes, tells the server and reports every ten seconds" {
     let s = playing(6000000000)
-    assert was_told(s, "load http://srv/Videos/m/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag start=600.000 aid=1 sid=1")
+    assert was_told(s, "load http://srv/Videos/m/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag&ApiKey=tok start=600.000 aid=1 sid=1")
     let start = sent(s, "/Sessions/Playing")
     assert start.contains("\"PositionTicks\":6000000000") && start.contains("\"PlaySessionId\":\"ps\"") && start.contains("\"PlayMethod\":\"DirectPlay\"") && start.contains("\"AudioStreamIndex\":2")
     assert waiting(s, "/Sessions/Playing/Progress") == 0
@@ -416,16 +416,18 @@ test "another stream of the same episode still gets its neighbours and its intro
     assert e3 == "e3" && answer(mut s, "/MediaSegments/e3", 200, "{\"Items\":[{\"Type\":\"Intro\",\"StartTicks\":0,\"EndTicks\":1}]}") && s.player.segments.is_empty()
 }
 
-test "the token goes to no other site" {
+test "mpv gets the key in the server's own addresses and nowhere else" {
     for url in ["http://elsewhere/0.srt", "http://srv.elsewhere/0.srt", "http://srv@elsewhere/0.srt"] {
         let s = signed_in()
         assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
         act(mut s, .Play { id: "m", resume: false })
         assert answer(mut s, "/PlaybackInfo", 200, FILE.replace("/sub/0.srt", url))
+        for x in told(s) { assert !x.contains("tok") || x.starts_with("load http://srv/Videos/m/stream?") }
         start_film(mut s, 6000.0)
         s.outbox = []
         press(mut s, .Subtitle(0))
-        assert told(s) == ["sid=no"] && s.toasts.len() == 1
+        assert was_told(s, "sub-add $url select")
+        for x in told(s) { assert !x.contains("tok") }
     }
 }
 
@@ -461,7 +463,7 @@ fn next_is_ready() -> State {
 
 test "the next episode is opened early and follows by itself" {
     let s = next_is_ready()
-    assert told(s) == ["follow http://srv/Videos/e3/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag start=20.000 aid=1 sid=1"]
+    assert told(s) == ["follow http://srv/Videos/e3/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag&ApiKey=tok start=20.000 aid=1 sid=1"]
     s.outbox = []
     s.on_news(.Ended { reason: .Finished, message: "", at: 1799.99 })
     assert s.player.item.id == "e3" && s.player.position == 20.0 && s.player.opened
@@ -500,7 +502,7 @@ test "an episode that ends before the next is ready waits for the answers under 
     ends(mut s)
     assert s.player.item.id == "e3" && waiting(s, "/Items/e3/PlaybackInfo") == 1
     assert answer(mut s, "/UserItems/e3/UserData", 200, left_json(0)) && answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE)
-    assert was_told(s, "load http://srv/Videos/e3/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag start=0.000 aid=1 sid=1")
+    assert was_told(s, "load http://srv/Videos/e3/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag&ApiKey=tok start=0.000 aid=1 sid=1")
 }
 
 const NEXT_FILE: str = "{\"PlaySessionId\":\"ps\",\"MediaSources\":[{\"Id\":\"v3\",\"MediaStreams\":[{\"Index\":1,\"Type\":\"Audio\",\"Language\":\"eng\"},{\"Index\":2,\"Type\":\"Audio\",\"Language\":\"fra\",\"Title\":\"Commentary\"},{\"Index\":3,\"Type\":\"Audio\",\"Language\":\"fra\"},{\"Index\":4,\"Type\":\"Subtitle\",\"Language\":\"eng\"}]}]}"
@@ -516,7 +518,7 @@ test "a language chosen for one episode is looked for in the next" {
     plays_at(mut s, 1770.0)
     // The server's answer tells the tracks. Playing the file as it is, choosing among them takes no other.
     assert answer(mut s, "/Items/e3/PlaybackInfo", 200, NEXT_FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
-    assert was_told(s, "follow http://srv/Videos/e3/stream?static=true&mediaSourceId=v3&playSessionId=ps start=0.000 aid=3 sid=no") && waiting(s, "/PlaybackInfo") == 0
+    assert was_told(s, "follow http://srv/Videos/e3/stream?static=true&mediaSourceId=v3&playSessionId=ps&ApiKey=tok start=0.000 aid=3 sid=no") && waiting(s, "/PlaybackInfo") == 0
     // It lasts for more than one episode, also for whoever goes on early.
     plays_at(mut s, 1799.9)
     ends(mut s)
@@ -525,7 +527,7 @@ test "a language chosen for one episode is looked for in the next" {
     s.outbox = []
     press(mut s, .Next)
     assert answer(mut s, "/Items/e4/PlaybackInfo", 200, NEXT_FILE) && answer(mut s, "/UserItems/e4/UserData", 200, left_json(0))
-    assert was_told(s, "load http://srv/Videos/e4/stream?static=true&mediaSourceId=v3&playSessionId=ps start=0.000 aid=3 sid=no")
+    assert was_told(s, "load http://srv/Videos/e4/stream?static=true&mediaSourceId=v3&playSessionId=ps&ApiKey=tok start=0.000 aid=3 sid=no")
 }
 
 test "what the server converts is asked for again in the chosen language" {
@@ -596,6 +598,38 @@ test "a preview is found on its sheet" {
     let .Some(last) = i.preview("v1", 1000000.0) else { assert false; return }
     assert last.path.contains("/320/5.jpg") && last.x == 2880 && last.y == 1620
     assert i.preview("v2", 10.0).is_none() && Item {}.preview("v1", 10.0).is_none()
+    // Numbers no server should send must not end the app.
+    for p in [Previews { width: 4000000, height: 4000000, tile_width: 10, tile_height: 10, thumbnail_count: 5, interval: 1000 }, Previews { width: 320, height: 180, tile_width: 4000000, tile_height: 4000000, thumbnail_count: 5, interval: 1000 }] {
+        let one: Map<str, Previews> = Map.new()
+        one.insert("320", p)
+        let all: Map<str, Map<str, Previews>> = Map.new()
+        all.insert("v1", move one)
+        assert Item { id: "m", trickplay: move all }.preview("v1", 10.0).is_none()
+    }
+}
+
+test "days the server got wrong leave a gap" {
+    assert date_text("2021-03-09T00:00:00Z") == "9 Mar 2021"
+    for odd in ["", "2021", "2021-03", "2021-13-09", "20é1-03-09T", "ééééééééé"] { let _ = date_text(odd) }
+    assert date_text("2021-03").is_empty() && Item { kind: "Series", production_year: .Some(2019), end_date: .Some("20") }.years() == "2019"
+}
+
+test "a paused film stays paused when its stream is opened anew" {
+    let s = playing(0)
+    plays_at(mut s, 42.0)
+    s.on_news(.Flag { name: "pause", value: true })
+    s.outbox = []
+    press(mut s, .Limit(3000000))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    let paused = false
+    for j in s.outbox { if j is .Load(l) { paused = l.paused } }
+    assert paused && s.player.paused
+    // Trying again after a failure is meant to play.
+    s.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    press(mut s, .Retry)
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    for j in s.outbox { if j is .Load(l) { paused = l.paused } }
+    assert !paused
 }
 
 test "a second subtitle shows beside the first" {

@@ -35,8 +35,9 @@ void jf_mpv_text(uint8_t *dst, size_t cap);
 #define JF_EV_OPENING 8 // on to the next file
 
 // --- HTTP (net.m): URLSession, so TLS and certificate checks are the system's. `headers` are "Name: value" lines.
+// `seconds` is how long the server may be silent.
 void jf_http_start(uint64_t id, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
-    const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len);
+    const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t seconds);
 // A picture, cached on disk and answered as RGBA: its middle in the shape of `w` by `h` and no larger, or all
 // of it with `whole`. With `w` 0 the file as it is.
 void jf_picture_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, uint32_t w, uint32_t h, int32_t whole);
@@ -44,17 +45,23 @@ void jf_picture_start(uint64_t id, const uint8_t *url, size_t url_len, const uin
 void jf_sheet_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len);
 int32_t jf_sheet_crop(uint64_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst, size_t cap);
 void jf_sheets_drop(void);
-// Saves a reply as the file `path`. Its answer comes when it is done, and is the number of bytes as text.
+// Saves a reply as the file `path`, or beside it under the next free name. Its answer comes when it is done: the
+// number of bytes, a line feed and the path. One that broke off goes on where it was when it is started again
+// with the same id, unless it was forgotten.
 void jf_download_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, const uint8_t *path, size_t path_len);
 int32_t jf_download_far(uint64_t id, double *done, double *all); // bytes so far and in all, below 0 when unknown; 0 when it isn't running
+void jf_download_forget(uint64_t id);
 void jf_http_cancel(uint64_t id);
 // The oldest finished request, or 0. `status` is the HTTP status, a negative NSURLError code or one of
 // these. `w` and `h` are a picture's size.
 uint64_t jf_http_next(int32_t *status, uint64_t *len, uint32_t *w, uint32_t *h);
+size_t jf_http_from(uint8_t *dst, size_t cap); // the address that answered it, when a redirect led to another one; else 0
 void jf_http_take(uint8_t *dst, size_t cap); // copies that request's body and forgets it
 
 #define JF_BAD_PICTURE 1 // no picture macOS can read
 #define JF_DISK_ERROR 2  // the download couldn't be put in its place
+#define JF_NO_ROOM 3     // there isn't enough room on the disk for it
+#define JF_SPARE_ROOM 1e9 // so many bytes stay free
 
 // The live connection (a web socket). There is one; opening it again replaces it. Its messages come through
 // `jf_http_next` with the id JF_LINE and one of these as status.
@@ -75,7 +82,7 @@ void jf_video_close(void);
 void jf_layer_show(void *layer, void *surface); // from any thread
 void jf_window_player(uint64_t window, int32_t on, int32_t controls); // hides the title bar buttons with the player's controls
 int32_t jf_window_fullscreen(uint64_t window); // 0 in a window, 1 in full screen, 2 on the way in or out
-void jf_keep_awake(int32_t on); // the display with 1, only the Mac with 2, neither with 0
+void jf_keep_awake(int32_t on); // the display with 1, only the Mac with 2 or 3, neither with 0
 double jf_free_space(const uint8_t *dir, size_t len); // in bytes, 0 when unknown
 void jf_open_file(const uint8_t *path, size_t len); // in whatever app opens such files
 // Asks for text of several lines in a panel of its own. The answer comes through `jf_edited`.

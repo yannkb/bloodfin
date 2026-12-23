@@ -24,6 +24,8 @@ pub struct Request {
     body: str = ""
     /// What `body` is, "" for JSON. `image` stands for a picture in base64, the way the server takes them.
     kind: str = ""
+    /// How long the server may be silent.
+    seconds: u32 = 30
 }
 
 // ---------------------------------------------------------------- replies
@@ -130,9 +132,26 @@ pub fn server_url(typed: str) -> str {
     let s = all[0..end].clone()
     if s.is_empty() || s.starts_with("http://") || s.starts_with("https://") { return s }
     let host: str = s.split("/")[0].clone()
-    let name: str = host.split(":")[0].clone()
-    let local = host.contains(":") || !name.contains(".") || name.ends_with(".local") || is_ipv4(name)
-    if local { "http://$s" } else { "https://$s" }
+    if host.contains(":") || is_near(host) || is_ipv4(host) { "http://$s" } else { "https://$s" }
+}
+
+/// Whether what is sent to this address crosses the internet for everyone on the way to read.
+pub fn is_open(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let rest = url[7..url.len()].clone()
+    let host: str = rest.split("/")[0].clone()
+    !is_near(if host.starts_with("[") { host } else { host.split(":")[0].clone() })
+}
+
+/// Whether a host's name or number is one of a home network.
+fn is_near(host: str) -> bool {
+    if is_ipv4(host) {
+        let part = [whole(p) ?? 0 for p in host.split(".")]
+        return part[0] == 10 || part[0] == 127 || (part[0] == 192 && part[1] == 168) || (part[0] == 172 && part[1] >= 16 && part[1] < 32) || (part[0] == 169 && part[1] == 254) || (part[0] == 100 && part[1] >= 64 && part[1] < 128)
+    }
+    if host.starts_with("[") { return host.starts_with("[::1]") || host.starts_with("[fd") || host.starts_with("[fc") || host.starts_with("[fe80") }
+    for end in [".local", ".lan", ".home", ".internal", ".home.arpa", ".fritz.box"] { if host.ends_with(end) { return true } }
+    !host.contains(".")
 }
 
 fn is_ipv4(s: str) -> bool {
@@ -179,6 +198,9 @@ struct QuickBody { secret: str }
 pub fn Request.quick_login(secret: str) -> Request { Request.post("/Users/AuthenticateWithQuickConnect", QuickBody { secret: secret.clone() }) }
 
 // ---------------------------------------------------------------- text
+
+/// The bytes of `s` from `a` to `b`, or "" when it has no such part.
+pub fn cut(s: str, a: u64, b: u64) -> str { if a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b) { s[a..b].clone() } else { "" } }
 
 /// `2h 14m`, `48m`, or "" when unknown.
 pub fn runtime_text(seconds: f64) -> str {

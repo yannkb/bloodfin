@@ -45,6 +45,7 @@ fn State.photos_beside(s: State, id: str) -> Vec<Item> {
 /// Shows a photo, from which the user can go on to those beside it.
 fn State.show_photo(mut s: State, id: str, runs: bool) {
     s.close_menus()
+    s.starts = 0
     s.open_photos(s.photos_beside(id), id, runs)
     let p = s.page()
     // Only a part of a long list is here yet.
@@ -69,6 +70,7 @@ fn State.start_slides(mut s: State, id: str, mixed: bool) {
     f.recursive = true
     if mixed { f.look.sort = .Random }
     s.send(.Photos(""), Request.items(s.uid(), f, 0, PHOTO_MOST))
+    s.starts = s.last_id
 }
 
 /// The photos asked for are here: the rest of those beside `id`, or a slideshow.
@@ -147,7 +149,8 @@ fn State.tick_photos(mut s: State) -> bool {
 
 fn Photos.next_tick(p: Photos, now: u64) -> Option<u64> {
     if !p.is_open() { return .None }
-    let at: Option<u64> = if p.buttons { .Some(p.until) } else { .None }
+    // They stay on under a menu, and go with it.
+    let at: Option<u64> = if p.buttons && p.until > now { .Some(p.until) } else { .None }
     // Past its time it waits for the next picture.
     if p.runs { let turn = if p.turn_at > now { p.turn_at } else { now + SECOND / 4 }; at = .Some(std.num.min<u64>(at ?? turn, turn)) }
     at

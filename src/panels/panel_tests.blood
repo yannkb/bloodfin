@@ -45,12 +45,15 @@ test "members of lists come, go and change places" {
 test "typed text becomes what the value was" {
     assert typed_json(value_of("3"), "config.Port", " 8096 ") == .Some("8096")
     assert typed_json(value_of("3"), "config.Port", "80a") == .None
-    assert typed_json(value_of("3"), "config.Port", "") == .Some("0")
+    assert typed_json(value_of("3"), "config.Port", "") == .None
     // A number that may be missing.
     assert typed_json(value_of("null"), "item.ProductionYear", "1999") == .Some("1999")
     assert typed_json(value_of("1999"), "item.ProductionYear", "") == .Some("null")
     assert typed_json(value_of("null"), "item.CommunityRating", "7,5") == .Some("7.5")
     assert typed_json(value_of("7.5"), "item.CommunityRating", "seven") == .None
+    assert typed_json(value_of("7.5"), "item.CommunityRating", "") == .Some("null") && typed_json(value_of("2.0"), "encoding.DownMixAudioBoost", "") == .None
+    // Which numbers of a plugin are whole nobody says.
+    assert typed_json(value_of("1"), "settings.Share", "0,75") == .Some("0.75") && typed_json(value_of("1"), "settings.Share", "3") == .Some("3") && typed_json(value_of("1"), "config.Port", "0.75") == .None
     assert typed_json(value_of("true"), "config.On", "false") == .Some("false")
     assert typed_json(value_of("null"), "item.PremiereDate", " ") == .Some("null")
     assert typed_json(value_of("null"), "item.Name", "a \"b\"") == .Some("\"a \\\"b\\\"\"")
@@ -62,7 +65,231 @@ test "typed text becomes what the value was" {
 test "a wrong number stays in its field and changes nothing" {
     let p = page_with("networking", "network", "{\"Port\":8096}")
     p.edit("network.Port", .Text, "80x")
-    assert p.number("network.Port") == 8096.0 && p.shown("network.Port") == "80x" && !p.is_changed("network")
+    assert p.number("network.Port") == 8096.0 && p.shown("network.Port") == "80x" && p.wrong == ["network.Port"]
+    p.edit("network.Port", .Text, "8097")
+    assert p.wrong.is_empty() && p.number("network.Port") == 8097.0
+}
+
+/// Page `name` open and its documents answered with `answers`, by a part of their address.
+fn open_page(name: str, id: str, answers: Vec<(str, str)>) -> State {
+    let s = signed_in()
+    s.me.policy.is_administrator = true
+    // It would be the oldest request about users.
+    assert answer(mut s, "/Users/Me", -1005, "")
+    act(mut s, .Show { name: name.clone(), id: id.clone() })
+    for (part, json) in answers { assert answer(mut s, part, 200, json) }
+    s
+}
+
+fn types(mut s: State, path: str, text: str) { act(mut s, .Edit { path: path.clone(), how: .Text, text: text.clone() }) }
+
+const NETWORK: str = "{\"InternalHttpPort\":8096,\"InternalHttpsPort\":8920,\"BaseUrl\":\"\"}"
+
+test "nothing is saved while a field holds no number" {
+    let s = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    for bad in ["80a", ""] {
+        types(mut s, "network.InternalHttpPort", bad)
+        act(mut s, .Save)
+        assert s.toasts[s.toasts.len() - 1].text == "“HTTP port” needs a number." && !s.page().panel.saving
+        assert sent(s, "/System/Configuration/network").starts_with("GET")
+    }
+    types(mut s, "network.InternalHttpPort", "8097")
+    act(mut s, .Save)
+    assert sent(s, "/System/Configuration/network") == "POST http://srv/System/Configuration/network {\"InternalHttpPort\":8097,\"InternalHttpsPort\":8920,\"BaseUrl\":\"\"}"
+}
+
+test "what was thrown away is never saved later" {
+    let s = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    types(mut s, "network.BaseUrl", "/one")
+    act(mut s, .Discard)
+    // At once, and not only when the server has answered.
+    assert s.page().panel.str("network.BaseUrl") == "" && s.page().panel.shown("network.BaseUrl") == "" && !s.page().panel.asks_to_save()
+    types(mut s, "network.InternalHttpPort", "1")
+    act(mut s, .Save)
+    // This goes out once it is known what the server has.
+    assert answer(mut s, "/System/Configuration/network", 200, NETWORK)
+    assert sent(s, "/System/Configuration/network").contains("\"InternalHttpPort\":1,") && sent(s, "/System/Configuration/network").contains("\"BaseUrl\":\"\"")
+
+    let left = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    types(mut left, "network.BaseUrl", "/one")
+    act(mut left, .Show { name: "user", id: "u2" })
+    act(mut left, .Answer)
+    act(mut left, .Back)
+    assert left.page().panel.name == "networking" && left.page().panel.str("network.BaseUrl") == "" && !left.page().panel.is_changed("network")
+}
+
+const LIBRARIES: str = "[{\"Name\":\"Other\",\"ItemId\":\"o\",\"Locations\":[]},{\"Name\":\"Films\",\"ItemId\":\"f\",\"Locations\":[\"/a\",\"/b\"],\"LibraryOptions\":{\"Enabled\":true,\"PathInfos\":[{\"Path\":\"/a\"},{\"Path\":\"/b\"}],\"TypeOptions\":[{\"Type\":\"Movie\",\"MetadataFetchers\":[\"x\",\"y\"]}]}}]"
+
+test "what changed on the server meanwhile stays, and so does what the user changed" {
+    let s = open_page("library", "Films", [("/Library/VirtualFolders", LIBRARIES)])
+    let at = s.page().panel.library() ?? ""
+    assert at == "folders.1"
+    act(mut s, .Edit { path: "$at.LibraryOptions.Enabled", how: .Json, text: "false" })
+    act(mut s, .Edit { path: "$at.LibraryOptions.TypeOptions.0.MetadataFetchers.1", how: .Up, text: "" })
+    // A folder is taken out, and the library before it is gone. It stays so however often that is heard.
+    for _ in 0..2 {
+        act(mut s, .Reload)
+        assert answer(mut s, "/Library/VirtualFolders", 200, "[{\"Name\":\"Films\",\"ItemId\":\"f\",\"Locations\":[\"/a\"],\"LibraryOptions\":{\"Enabled\":true,\"PathInfos\":[{\"Path\":\"/a\"}],\"TypeOptions\":[{\"Type\":\"Movie\",\"MetadataFetchers\":[\"x\",\"y\"]}]}}]")
+    }
+    act(mut s, .Save)
+    assert sent(s, "/LibraryOptions") == "POST http://srv/Library/VirtualFolders/LibraryOptions {\"Id\":\"f\",\"LibraryOptions\":{\"Enabled\":false,\"PathInfos\":[{\"Path\":\"/a\"}],\"TypeOptions\":[{\"Type\":\"Movie\",\"MetadataFetchers\":[\"y\",\"x\"]}]}}"
+
+    // The same for a title that is identified anew.
+    let t = open_page("edit", "m", [("/Items/m?", "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"Old\",\"Tags\":[\"a\"],\"People\":[{\"Name\":\"A\"},{\"Name\":\"B\"}]}")])
+    types(mut t, "item.Tags", "a, b")
+    act(mut t, .Edit { path: "item.People.0", how: .Remove, text: "" })
+    act(mut t, .Reload)
+    assert answer(mut t, "/Items/m?", 200, "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"New\",\"Tags\":[\"c\"],\"People\":[{\"Name\":\"C\"}]}")
+    assert t.page().panel.str("item.Name") == "New" && t.page().panel.words("item.Tags") == ["a", "b"] && text_of(t.page().panel, "item.People") == "[{\"Name\":\"B\"}]"
+    act(mut t, .Discard)
+    assert t.page().panel.words("item.Tags") == ["c"] && text_of(t.page().panel, "item.People") == "[{\"Name\":\"C\"}]"
+}
+
+const USER: str = "{\"Id\":\"u2\",\"Name\":\"Bo\",\"Policy\":{\"IsHidden\":false,\"IsDisabled\":false},\"Configuration\":{\"SubtitleMode\":\"Default\"}}"
+
+test "one part is saved after the other, and nothing is lost when one is refused" {
+    let s = open_page("user", "u2", [("/Users/u2", USER)])
+    act(mut s, .Edit { path: "user.Policy.IsHidden", how: .Json, text: "true" })
+    types(mut s, "user.Name", "Ann")
+    act(mut s, .Save)
+    assert waiting(s, "/Users/u2/Policy") == 1 && waiting(s, "/Users?userId=u2") == 0
+    // Twice does nothing more.
+    act(mut s, .Save)
+    assert waiting(s, "/Users/u2/Policy") == 1
+    assert answer(mut s, "/Users/u2/Policy", 204, "") && s.toasts.is_empty()
+    assert answer(mut s, "/Users?userId=u2", 400, "A user with that name exists.")
+    let p = s.page().panel.clone()
+    assert !p.saving && p.is_changed("user.Name") && p.is_changed("user.Policy.IsHidden") && p.shown("user.Name") == "Ann"
+    assert [t.text.clone() for t in s.toasts] == ["A user with that name exists."]
+}
+
+test "what is typed during a save isn't lost, nor told as saved" {
+    let s = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    types(mut s, "network.BaseUrl", "/one")
+    act(mut s, .Save)
+    types(mut s, "network.InternalHttpPort", "1")
+    assert answer(mut s, "/System/Configuration/network", 204, "")
+    let p = s.page().panel.clone()
+    assert p.changed == ["network.InternalHttpPort"] && p.shown("network.InternalHttpPort") == "1" && p.typed.lookup("network.BaseUrl").is_none()
+    assert answer(mut s, "/System/Configuration/network", 200, "{\"InternalHttpPort\":8096,\"InternalHttpsPort\":8920,\"BaseUrl\":\"/one\"}")
+    act(mut s, .Save)
+    assert sent(s, "/System/Configuration/network").contains("{\"InternalHttpPort\":1,\"InternalHttpsPort\":8920,\"BaseUrl\":\"/one\"}")
+    // Whoever left hears that it failed.
+    act(mut s, .Back)
+    s.toasts = []
+    assert answer(mut s, "/System/Configuration/network", 500, "") && s.toasts.len() == 1
+}
+
+test "a user who was made without their libraries is there all the same" {
+    let s = open_page("new-user", "", [("/Library/MediaFolders", "{\"Items\":[]}"), ("/Users", "[]")])
+    types(mut s, "draft.Name", "Bo")
+    act(mut s, .Save)
+    assert answer(mut s, "/Users/New", 200, "{\"Id\":\"u9\",\"Name\":\"Bo\",\"Policy\":{\"EnableAllFolders\":false}}")
+    assert answer(mut s, "/Users/u9/Policy", 500, "")
+    assert s.page().panel.name != "new-user" && s.toasts[0].text.starts_with("Bo can sign in now, but doesn’t see any library yet.")
+}
+
+const TRACKS: str = "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"Film\",\"MediaStreams\":[{\"Type\":\"Video\",\"Index\":0},{\"Type\":\"Subtitle\",\"Index\":1,\"IsExternal\":true,\"Path\":\"/a.srt\"},{\"Type\":\"Subtitle\",\"Index\":2,\"IsExternal\":true,\"Path\":\"/b.srt\"}]}"
+
+/// The request behind the delete button of the `n`th line.
+fn delete_of(s: State, n: u64) -> Msg {
+    let k: u64 = 0
+    for r in s.rows_of(s.page().panel) {
+        if r is .Line(l) && !l.buttons.is_empty() {
+            if k == n && l.buttons[0].msg is .Ask(q) { return q.then[0].clone() }
+            k += 1
+        }
+    }
+    .Dismiss
+}
+
+test "a subtitle goes only while its number still means it" {
+    let s = open_page("edit", "m", [])
+    act(mut s, .Side("subtitles"))
+    assert answer(mut s, "/Items/m?", 200, TRACKS) && answer(mut s, "/Localization/Cultures", 200, "[]")
+    let (a, b) = (delete_of(s, 0), delete_of(s, 1))
+    // Something is typed on another side, and that must not keep the old numbers.
+    act(mut s, .Side(""))
+    types(mut s, "item.Name", "New")
+    act(mut s, .Side("subtitles"))
+    act(mut s, move a)
+    assert waiting(s, "/Videos/m/Subtitles/1") == 1
+    act(mut s, b.clone())
+    assert waiting(s, "/Videos/m/Subtitles/2") == 0 && s.toasts[s.toasts.len() - 1].text.starts_with("The list is just changing.")
+    assert answer(mut s, "/Videos/m/Subtitles/1", 204, "")
+    act(mut s, b.clone())
+    assert waiting(s, "/Videos/m/Subtitles/2") == 0
+    assert answer(mut s, "/Items/m?", 200, "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"Film\",\"MediaStreams\":[{\"Type\":\"Video\",\"Index\":0},{\"Type\":\"Subtitle\",\"Index\":1,\"IsExternal\":true,\"Path\":\"/b.srt\"}]}")
+    act(mut s, move b)
+    assert waiting(s, "/Videos/m/Subtitles/2") == 0
+    act(mut s, delete_of(s, 0))
+    assert waiting(s, "/Videos/m/Subtitles/1") == 1 && s.page().panel.str("item.Name") == "New"
+}
+
+test "the server is asked once for what takes it long" {
+    let s = open_page("overview", "", [])
+    for _ in 0..2 { act(mut s, call("POST", "/Library/Refresh", "The scan has started.")) }
+    assert waiting(s, "/Library/Refresh") == 1 && s.toasts.len() == 1
+    let patient = false
+    for j in s.outbox { if j is .Http { url, request, .. } && url.contains("/Library/Refresh") { patient = request.seconds >= 300 } }
+    assert patient
+    // What failed may still have changed something.
+    s.outbox = [j.clone() for j in s.outbox if j is .Http { url, .. } && url.contains("/Library/Refresh")]
+    assert answer(mut s, "/Library/Refresh", -1001, "") && waiting(s, "/System/Info") > 0
+}
+
+test "one setting of the app leaves the others alone" {
+    let s = open_page("playing", "", [])
+    s.prefs.volume = 40.0
+    s.prefs.theme_songs = true
+    s.prefs.sides.insert("lib", "genres")
+    act(mut s, .Edit { path: "app.autoplay", how: .Json, text: "false" })
+    assert !s.prefs.autoplay && s.prefs.theme_songs && s.prefs.sides.lookup("lib") == .Some("genres") && s.prefs.volume == 40.0
+    // Choices with a fraction arrive too.
+    for (path, text) in [("app.back", "15.0"), ("app.forward", "45.0"), ("app.subtitle_scale", "1.25"), ("app.slide_seconds", "8.0")] { types(mut s, path, text) }
+    assert s.prefs.back == 15.0 && s.prefs.forward == 45.0 && s.prefs.subtitle_scale == 1.25 && s.prefs.slide_seconds == 8.0 && !s.page().panel.asks_to_save()
+}
+
+test "a search that fails leaves the page and what was typed on it" {
+    let s = open_page("edit", "m", [("/Items/m?", TRACKS), ("/MetadataEditor", "{}")])
+    types(mut s, "item.Name", "New")
+    act(mut s, .Side("identify"))
+    assert answer(mut s, "/ExternalIdInfos", 200, "[]")
+    types(mut s, "draft.Year", "19a9")
+    let query = identity(s.page().panel)
+    assert query == "{\"ItemId\":\"m\",\"SearchInfo\":{\"Name\":\"New\",\"ProviderIds\":{}}}"
+    act(mut s, .Edit { path: "query", how: .Query, text: query })
+    assert s.has_docs(s.page().panel) && s.page().panel.none_found("Nothing") == "Looking…"
+    assert answer(mut s, "/Items/RemoteSearch/Movie", 400, "")
+    assert s.has_docs(s.page().panel) && s.page().panel.none_found("Nothing").contains("isn't valid") && s.page().panel.str("item.Name") == "New"
+    types(mut s, "draft.Year", " 1999 ")
+    assert identity(s.page().panel).contains(",\"Year\":1999,")
+}
+
+test "an accent in a date is only a wrong date" {
+    let s = open_page("edit", "m", [("/Items/m?", "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"Film\",\"PremiereDate\":\"2026-12-23T00:00:00.0000000Z\"}"), ("/MetadataEditor", "{}")])
+    for typed in ["", "2026-12-2é", "2026-12-é3 and more"] {
+        if !typed.is_empty() { types(mut s, "item.PremiereDate", typed) }
+        let now = ""
+        for r in s.rows_of(s.page().panel) { if r is .Edit(e) && e.path == "item.PremiereDate" && e.input is .Text { now: x, .. } { now = x.clone() } }
+        assert now == (if typed.is_empty() { "2026-12-23" } else { typed })
+    }
+}
+
+test "the home screen's order is kept as a whole" {
+    let s = open_page("home-screen", "", [("/DisplayPreferences/", "{\"CustomPrefs\":{}}")])
+    let shown = s.home_parts()
+    types(mut s, "prefs.CustomPrefs.homesection1", "none")
+    let p = s.page().panel.clone()
+    for i in 0..7u64 { assert p.str("prefs.CustomPrefs.homesection$i") == (if i == 1 { "none" } else if i < shown.len() { shown[i] } else { "none" }) }
+}
+
+test "hours that never come are refused" {
+    let s = open_page("user", "u2", [("/Users/u2", USER)])
+    act(mut s, .Edit { path: "user.Policy.AccessSchedules", how: .Add, text: "{\"DayOfWeek\":\"Everyday\",\"StartHour\":20,\"EndHour\":2}" })
+    assert !s.page().panel.is_changed("user") && s.toasts.len() == 1
+    act(mut s, .Edit { path: "user.Policy.AccessSchedules", how: .Add, text: "{\"DayOfWeek\":\"Everyday\",\"StartHour\":20,\"EndHour\":24}" })
+    assert s.page().panel.count("user.Policy.AccessSchedules") == 1
 }
 
 test "numbers in units" {
@@ -78,6 +305,9 @@ test "a line of words can be read back, commas and all" {
     let lists: Vec<Vec<str>> = [["Drama", "Action"], ["Tide & Co, Ltd"], ["Tide & Co, Ltd", "Halcyon"], ["one"]]
     for words in lists { assert cut_up(in_line(words)) == words }
     assert cut_up(" a ,, b\nc ") == ["a", "b", "c"]
+    // A semicolon that belongs to a name separates nothing.
+    assert cut_up("Tide; Low, Halcyon, x", ["Tide; Low", "Halcyon"]) == ["Tide; Low", "Halcyon", "x"] && cut_up("a; b", ["a"]) == ["a", "b"]
+    assert line_note(["Tide, Ltd"], "Separated by commas.") == "Separated by semicolons." && line_note(["Tide"], "Separated by commas.") == "Separated by commas."
     assert cut_up("") == []
 }
 
@@ -161,6 +391,8 @@ test "the folder above" {
     assert folder_above("/media/films") == "/media"
     assert folder_above("/media") == "/"
     assert folder_above("/") == ""
+    assert folder_above("C:\\Media\\Films") == "C:\\Media" && folder_above("C:\\Media") == "C:\\" && folder_above("C:\\") == ""
+    assert folder_above("\\\\nas\\films\\a") == "\\\\nas\\films" && folder_above("\\\\nas\\films") == ""
 }
 
 test "leaving a page with changes asks first" {
@@ -179,4 +411,451 @@ test "leaving a page with changes asks first" {
     act(mut s, .GoHome)
     act(mut s, .Answer)
     assert s.page().kind == .Home && s.question.is_none()
+}
+
+/// What the button called `label` does.
+fn button_of(s: State, label: str) -> Msg {
+    for r in s.rows_of(s.page().panel) { if r is .Buttons(all) { for k in all { if k.label == label { return k.msg.clone() } } } }
+    .Dismiss
+}
+
+fn asked(s: State) -> str { if s.question is .Some(q) { q.title.clone() } else { "" } }
+
+test "a question about something else keeps what was changed" {
+    let s = open_page("library", "Films", [("/Library/VirtualFolders", LIBRARIES)])
+    act(mut s, .Edit { path: "folders.1.LibraryOptions.Enabled", how: .Json, text: "false" })
+    let rename = button_of(s, "Rename")
+    act(mut s, rename.clone())
+    act(mut s, .Blank { n: 0, text: "Movies" })
+    act(mut s, .Answer)
+    assert asked(s) == "Leave without saving?" && waiting(s, "/VirtualFolders/Name") == 0
+    act(mut s, .Dismiss)
+    assert s.page().panel.is_changed("folders.1.LibraryOptions.Enabled") && !s.page().panel.is_on("folders.1.LibraryOptions.Enabled")
+    act(mut s, move rename)
+    act(mut s, .Blank { n: 0, text: "Movies" })
+    act(mut s, .Answer)
+    act(mut s, .Answer)
+    assert sent(s, "/VirtualFolders/Name").contains("name=Films&newName=Movies") && s.question.is_none() && !s.page().panel.is_unsaved()
+}
+
+test "what is just being saved isn't given up without asking" {
+    let s = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    types(mut s, "network.BaseUrl", "/one")
+    act(mut s, .Save)
+    act(mut s, .Back)
+    assert asked(s) == "Leave before it is saved?"
+    act(mut s, .Dismiss)
+    act(mut s, .Quit)
+    assert asked(s) == "Quit now?"
+    act(mut s, .Dismiss)
+    // Refused, it is as unsaved as before. Taken, there is nothing to ask about.
+    assert answer(mut s, "/System/Configuration/network", 400, "") && s.page().panel.changed == ["network.BaseUrl"]
+    act(mut s, .Save)
+    assert answer(mut s, "/System/Configuration/network", 204, "")
+    act(mut s, .Back)
+    assert s.question.is_none() && s.page().kind == .Home
+    // What was thrown away meanwhile doesn't come back.
+    let t = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    types(mut t, "network.BaseUrl", "/one")
+    act(mut t, .Save)
+    act(mut t, .Discard)
+    assert answer(mut t, "/System/Configuration/network", 400, "") && !t.page().panel.is_unsaved() && !t.page().panel.asks_to_save()
+}
+
+test "a new user gets their libraries even when their page was left" {
+    let s = open_page("new-user", "", [("/Library/MediaFolders", "{\"Items\":[]}"), ("/Users", "[]")])
+    types(mut s, "draft.Name", "Bo")
+    act(mut s, .Edit { path: "draft.All", how: .Json, text: "false" })
+    act(mut s, .Edit { path: "draft.Folders", how: .Put, text: "lib" })
+    act(mut s, .Save)
+    act(mut s, .Back)
+    act(mut s, .Answer)
+    assert s.page().panel.name != "new-user"
+    assert answer(mut s, "/Users/New", 200, "{\"Id\":\"u9\",\"Name\":\"Bo\",\"Policy\":{\"EnableAllFolders\":true}}")
+    assert sent(s, "/Users/u9/Policy").contains("\"EnableAllFolders\":false,\"EnabledFolders\":[\"lib\"]")
+}
+
+test "a user made without their libraries is in the list all the same" {
+    let s = open_page("users", "", [("http://srv/Users", "[]")])
+    act(mut s, .Show { name: "new-user", id: "" })
+    assert answer(mut s, "/Library/MediaFolders", 200, "{\"Items\":[]}") && answer(mut s, "http://srv/Users", 200, "[]")
+    types(mut s, "draft.Name", "Bo")
+    act(mut s, .Save)
+    act(mut s, .Back)
+    act(mut s, .Answer)
+    assert s.page().panel.name == "users" && answer(mut s, "/Users/New", 200, "{\"Id\":\"u9\",\"Name\":\"Bo\",\"Policy\":{}}")
+    s.outbox = [j.clone() for j in s.outbox if j is .Http { url, .. } && url.contains("/Users/u9/Policy")]
+    assert answer(mut s, "/Users/u9/Policy", 500, "") && s.toasts.len() > 0 && whose(s, "/Users").contains("tok http://srv/Users")
+}
+
+test "a page that closes by itself takes its question along" {
+    let s = open_page("tuners", "", [("/System/Configuration/livetv", tuners_json(["a"])), ("/ScheduledTasks", "[]")])
+    act(mut s, .Show { name: "new-tuner", id: "" })
+    types(mut s, "draft.Url", "10.0.0.2")
+    act(mut s, .Save)
+    act(mut s, .Back)
+    assert asked(s) == "Leave before it is saved?"
+    assert answer(mut s, "/LiveTv/TunerHosts", 200, "{}") && s.page().panel.name == "tuners" && s.question.is_none()
+}
+
+test "a list shows what was made after its page was left" {
+    let s = open_page("backups", "", [("/Backup", "[]")])
+    act(mut s, .Show { name: "new-backup", id: "" })
+    act(mut s, .Edit { path: "draft.Metadata", how: .Json, text: "true" })
+    act(mut s, .Save)
+    // That takes minutes, so nothing is asked.
+    act(mut s, .Back)
+    assert s.question.is_none() && s.page().panel.name == "backups" && waiting(s, "http://srv/Backup") == 1
+    assert answer(mut s, "/Backup/Create", 200, "{}") && waiting(s, "http://srv/Backup") == 1
+}
+
+test "what fails is asked for again when it is needed, and not without end" {
+    // A document the page has, and one that never came.
+    for has in [true, false] {
+        let s = open_page("overview", "", [("/System/Info", "{}"), ("/ScheduledTasks", "[]"), ("/Sessions", "[]")])
+        if has { assert answer(mut s, "/Items/Counts", 200, "{}"); act(mut s, .Reload) }
+        let (asks, notices): (u64, u64) = (0, 0)
+        for _ in 0..5 {
+            while answer(mut s, "/Items/Counts", 500, "") { asks += 1 }
+            notices += s.toasts.len()
+            s.toasts = []
+            for part in ["/System/Info", "/ScheduledTasks", "/Sessions?"] { while answer(mut s, part, 200, if part == "/System/Info" { "{}" } else { "[]" }) {} }
+            // Without it there is nothing to show but the reason, whatever else comes.
+            assert s.has_docs(s.page().panel) == has && (has || !s.page().panel.failed.is_empty())
+            s.now += LIVE_EVERY
+            s.tick()
+        }
+        assert asks == 1 && notices == (if has { 1 } else { 0 })
+        act(mut s, .Reload)
+        assert waiting(s, "/Items/Counts") == 1 && s.page().panel.failed.is_empty()
+    }
+}
+
+test "what failed is asked for again when the user goes on" {
+    let s = open_page("activity", "", [("/System/ActivityLog", "{\"Items\":[{\"Id\":1}],\"TotalRecordCount\":1}")])
+    for _ in 0..2 {
+        act(mut s, .Side("users"))
+        assert answer(mut s, "hasUserId=true", 500, "")
+    }
+    act(mut s, .Side("users"))
+    assert answer(mut s, "hasUserId=true", 200, "{\"Items\":[],\"TotalRecordCount\":0}")
+    // What is there isn't asked for again.
+    act(mut s, .Side("users"))
+    assert waiting(s, "hasUserId=true") == 0
+}
+
+fn title_json(name: str, tmdb: str) -> str { "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"$name\",\"ProviderIds\":{\"Tmdb\":\"$tmdb\"}}" }
+
+/// What is saved of that title, or "" while nothing is on its way.
+fn saved_title(s: State) -> str {
+    for j in s.outbox { if j is .Http { url, request, .. } && request.method == "POST" && url.ends_with("/Items/m") { return request.body.clone() } }
+    ""
+}
+
+test "a save goes by what the server has now" {
+    // The title was identified anew, and with that the server has changed all of it.
+    let s = open_page("edit", "m", [("/Items/m?", title_json("Wrong film", "1")), ("/MetadataEditor", "{}")])
+    act(mut s, call("POST", "/Items/RemoteSearch/Apply/m", "Done."))
+    assert answer(mut s, "/Items/RemoteSearch/Apply/m", 204, "")
+    let quick = s.clone()
+    // That can't be had at first, and is asked for again as soon as the user goes on.
+    assert answer(mut s, "/Items/m?", 500, "") && s.toasts.len() == 2 && waiting(s, "/Items/m?") == 0
+    types(mut s, "item.ForcedSortName", "Film 1")
+    // Or the user is quicker than the server.
+    types(mut quick, "item.ForcedSortName", "Film 1")
+    for old in [s, quick] {
+        let t = old.clone()
+        act(mut t, .Save)
+        act(mut t, .Save)
+        assert waiting(t, "/Items/m?") == 1 && saved_title(t).is_empty() && t.page().panel.saves_next && !t.page().panel.saving
+        let (fails, gives_up) = (t.clone(), t.clone())
+        assert answer(mut t, "/Items/m?", 200, title_json("Right film", "2"))
+        assert saved_title(t).contains("\"Name\":\"Right film\"") && saved_title(t).contains("\"ForcedSortName\":\"Film 1\"") && saved_title(t).contains("\"Tmdb\":\"2\"")
+        assert t.page().panel.saving && !t.page().panel.saves_next
+        // What the server doesn't tell isn't saved, and the user hears why.
+        fails.toasts = []
+        assert answer(mut fails, "/Items/m?", 503, "") && fails.toasts.len() == 1 && !fails.page().panel.saves_next
+        act(mut fails, .Save)
+        assert answer(mut fails, "/Items/m?", 200, title_json("Right film", "2")) && saved_title(fails).contains("Right film")
+        // Nor is what was thrown away meanwhile, or what was typed after that.
+        act(mut gives_up, .Discard)
+        types(mut gives_up, "item.ForcedSortName", "Film 2")
+        while answer(mut gives_up, "/Items/m?", 200, title_json("Right film", "2")) {}
+        assert saved_title(gives_up).is_empty() && gives_up.page().panel.changed == ["item.ForcedSortName"]
+    }
+}
+
+test "a save says why it waits in vain, whatever it waits for" {
+    // The list of libraries is asked for every few seconds, and nobody is told when that fails.
+    let s = open_page("library", "Films", [("/Library/VirtualFolders", LIBRARIES)])
+    act(mut s, .Edit { path: "${s.page().panel.library() ?? ""}.LibraryOptions.Enabled", how: .Json, text: "false" })
+    s.now += LIVE_EVERY
+    s.tick()
+    let quick = s.clone()
+    assert answer(mut s, "/Library/VirtualFolders", 503, "") && s.toasts.is_empty()
+    act(mut s, .Save)
+    assert waiting(s, "/LibraryOptions") == 0 && answer(mut s, "/Library/VirtualFolders", 503, "") && s.toasts.len() == 1
+    act(mut s, .Save)
+    assert answer(mut s, "/Library/VirtualFolders", 200, LIBRARIES) && waiting(s, "/LibraryOptions") == 1
+    // What is on its way already is waited for.
+    act(mut quick, .Save)
+    assert waiting(quick, "/LibraryOptions") == 0 && answer(mut quick, "/Library/VirtualFolders", 200, LIBRARIES) && waiting(quick, "/LibraryOptions") == 1
+}
+
+const NETWORK_AT: str = "/System/Configuration/network"
+
+/// A page of settings that was changed and is to be saved, once the server has said what it has now.
+fn saves_late() -> State {
+    let s = open_page("networking", "", [(NETWORK_AT, NETWORK)])
+    types(mut s, "network.BaseUrl", "/films")
+    act(mut s, .Reload)
+    act(mut s, .Save)
+    assert waiting(s, NETWORK_AT) == 1 && !is_saved(s) && s.page().panel.saves_next
+    s
+}
+
+fn is_saved(s: State) -> bool { sent(s, NETWORK_AT).starts_with("POST") }
+
+test "a save that waits is about what stood there when it was asked for" {
+    let s = saves_late()
+    // 8097 is meant, and so far there is an 8.
+    types(mut s, "network.InternalHttpPort", "8")
+    assert answer(mut s, NETWORK_AT, 200, NETWORK) && !is_saved(s) && s.page().panel.changed.len() == 2
+    types(mut s, "network.InternalHttpPort", "8097")
+    act(mut s, .Save)
+    assert is_saved(s) && sent(s, NETWORK_AT).contains("8097") && sent(s, NETWORK_AT).contains("/films")
+    // Typing on in the same field is no different.
+    let t = saves_late()
+    types(mut t, "network.BaseUrl", "/films/new")
+    assert answer(mut t, NETWORK_AT, 200, NETWORK) && !is_saved(t)
+    // The app's own settings on the page are no part of it.
+    let user = "{\"Id\":\"u\",\"Configuration\":{\"PlayDefaultAudioTrack\":true}}"
+    let u = open_page("playing", "", [("http://srv/Users/u", user.clone()), ("/Localization/Cultures", "[]")])
+    act(mut u, .Edit { path: "user.Configuration.PlayDefaultAudioTrack", how: .Json, text: "false" })
+    act(mut u, .Reload)
+    act(mut u, .Save)
+    act(mut u, .Edit { path: "app.forward", how: .Json, text: "15.0" })
+    assert u.prefs.forward == 15.0 && waiting(u, "/Users/Configuration") == 0 && answer(mut u, "http://srv/Users/u", 200, user)
+    assert sent(u, "/Users/Configuration").contains("\"PlayDefaultAudioTrack\":false")
+}
+
+test "a save goes out beneath another page" {
+    let s = saves_late()
+    act(mut s, .ShowPlaying("queue"))
+    let t = s.clone()
+    assert answer(mut s, NETWORK_AT, 200, NETWORK) && is_saved(s) && sent(s, NETWORK_AT).contains("/films")
+    // By what the server has changed meanwhile, too.
+    t.refresh()
+    assert answer(mut t, NETWORK_AT, 200, NETWORK) && !is_saved(t)
+    assert answer(mut t, NETWORK_AT, 200, "{\"BaseUrl\":\"\",\"InternalHttpPort\":8123}") && is_saved(t) && sent(t, NETWORK_AT).contains("8123")
+    // Once something new was made there, its page is gone.
+    let u = open_page("users", "", [("http://srv/Users", "[]")])
+    act(mut u, .Show { name: "new-user", id: "" })
+    assert answer(mut u, "/Library/MediaFolders", 200, "{\"Items\":[]}") && answer(mut u, "http://srv/Users", 200, "[]")
+    types(mut u, "draft.Name", "Bo")
+    act(mut u, .Save)
+    act(mut u, .ShowPlaying("queue"))
+    assert answer(mut u, "/Users/New", 200, "{\"Id\":\"u9\",\"Name\":\"Bo\",\"Policy\":{}}") && answer(mut u, "/Users/u9/Policy", 204, "") && u.page().kind == .Playing
+    act(mut u, .Back)
+    assert u.page().panel.name == "users"
+}
+
+test "a save waits for what the server is busy with on its page" {
+    // It gives the title new names just now, or fails to.
+    let s = open_page("edit", "m", [("/Items/m?", title_json("Wrong film", "1")), ("/MetadataEditor", "{}")])
+    act(mut s, call("POST", "/Items/RemoteSearch/Apply/m", "Done."))
+    types(mut s, "item.ForcedSortName", "Film 1")
+    act(mut s, .Save)
+    assert saved_title(s).is_empty() && s.page().panel.saves_next
+    for (status, name) in [(204i32, "Right film"), (500, "Wrong film")] {
+        let t = s.clone()
+        assert answer(mut t, "/Items/RemoteSearch/Apply/m", status, "") && saved_title(t).is_empty()
+        assert answer(mut t, "/Items/m?", 200, title_json(name, "2")) && saved_title(t).contains(name) && saved_title(t).contains("Film 1")
+    }
+    // The page was left meanwhile, and opened anew.
+    act(mut s, .Discard)
+    act(mut s, .Back)
+    act(mut s, .Show { name: "edit", id: "m" })
+    while answer(mut s, "/Items/m?", 200, title_json("Wrong film", "1")) {}
+    types(mut s, "item.ForcedSortName", "Film 2")
+    act(mut s, .Save)
+    assert saved_title(s).is_empty() && answer(mut s, "/Items/RemoteSearch/Apply/m", 204, "")
+    assert answer(mut s, "/Items/m?", 200, title_json("Right film", "2")) && saved_title(s).contains("Right film") && saved_title(s).contains("Film 2")
+}
+
+test "whoever leaves before a save has gone out hears that it is lost" {
+    let s = saves_late()
+    act(mut s, .Back)
+    assert asked(s) == "Leave before it is saved?" && s.question is .Some(q) && q.text.contains("what you changed is lost")
+    // For those who stay it goes out by itself.
+    let t = s.clone()
+    act(mut t, .Dismiss)
+    assert answer(mut t, NETWORK_AT, 200, NETWORK) && is_saved(t)
+    act(mut s, .Answer)
+    assert s.page().kind == .Home && answer(mut s, NETWORK_AT, 200, NETWORK) && !is_saved(s)
+}
+
+test "typing doesn't ask again for what failed" {
+    let s = open_page("edit", "m", [("/Items/m?", title_json("Film", "1")), ("/MetadataEditor", "{}")])
+    act(mut s, .Reload)
+    assert answer(mut s, "/Items/m?", 200, title_json("Film", "1")) && answer(mut s, "/MetadataEditor", 500, "")
+    types(mut s, "item.ForcedSortName", "F")
+    assert waiting(s, "/MetadataEditor") == 0
+    let t = open_page("playing", "", [("http://srv/Users/u", "{\"Id\":\"u\",\"Configuration\":{}}"), ("/Localization/Cultures", "[]")])
+    act(mut t, .Reload)
+    assert answer(mut t, "http://srv/Users/u", 200, "{\"Id\":\"u\",\"Configuration\":{}}") && answer(mut t, "/Localization/Cultures", 500, "")
+    act(mut t, .Edit { path: "app.forward", how: .Json, text: "15.0" })
+    assert t.prefs.forward == 15.0 && waiting(t, "/Localization/Cultures") == 0
+}
+
+fn options_json(kind: str) -> str { "{\"MetadataSavers\":[],\"MetadataReaders\":[],\"SubtitleFetchers\":[],\"LyricFetchers\":[],\"TypeOptions\":[{\"Type\":\"$kind\",\"MetadataFetchers\":[{\"Name\":\"From $kind\",\"DefaultEnabled\":true}],\"ImageFetchers\":[],\"DefaultImageOptions\":[]}]}" }
+
+test "a new library is made with the options of its own kind" {
+    let s = open_page("new-library", "", [("/Library/VirtualFolders", "[]"), ("libraryContentType=movies", options_json("Movie"))])
+    types(mut s, "draft.Name", "Shows")
+    act(mut s, .Edit { path: "draft.Paths", how: .Put, text: "/shows" })
+    types(mut s, "draft.Type", "tvshows")
+    assert answer(mut s, "libraryContentType=tvshows", 500, "")
+    act(mut s, .Save)
+    assert waiting(s, "/Library/VirtualFolders?name=") == 0
+    assert answer(mut s, "libraryContentType=tvshows", 200, options_json("Series"))
+    let made = sent(s, "/Library/VirtualFolders?name=")
+    assert waiting(s, "/Library/VirtualFolders?name=") == 1 && made.contains("collectionType=tvshows") && made.contains("From Series") && !made.contains("Movie")
+}
+
+fn mapping_json(ids: Vec<str>) -> str { "{\"ProviderName\":\"G\",\"ProviderChannels\":[],\"TunerChannels\":[${std.text.join(["{\"Id\":\"c$id\",\"Name\":\"C$id\",\"ProviderChannelId\":\"old$id\"}" for id in ids], ",")}]}" }
+
+test "a match stays with its channel when another one vanishes" {
+    for order in [["1", "3"], ["3", "1"]] {
+        let s = open_page("channels", "g", [("/LiveTv/ChannelMappingOptions", mapping_json(["0", "1", "2", "3"]))])
+        for n in order { types(mut s, "mapping.TunerChannels.$n.ProviderChannelId", "new$n") }
+        for _ in 0..2 {
+            act(mut s, .Reload)
+            assert answer(mut s, "/LiveTv/ChannelMappingOptions", 200, mapping_json(["0", "2", "3"]))
+            let all = ["$a=$b" for (a, b) in s.page().panel.new_mappings()]
+            assert all.len() == 2 && all.contains("c1=new1") && all.contains("c3=new3")
+        }
+    }
+}
+
+fn images_json(tags: Vec<str>) -> str { "[${std.text.join(["{\"ImageType\":\"Backdrop\",\"ImageIndex\":$n,\"ImageTag\":\"${tags[n]}\",\"Width\":10,\"Height\":10}" for n in 0..tags.len()], ",")}]" }
+
+/// The request behind the delete button of the `n`th picture.
+fn trash_of(s: State, n: u64) -> Msg {
+    let k: u64 = 0
+    for r in s.rows_of(s.page().panel) {
+        if r is .Gallery(all) { for t in all { for b in t.buttons { if b.label == "Delete" && b.msg is .Ask(q) { if k == n { return q.then[0].clone() }; k += 1 } } } }
+    }
+    .Dismiss
+}
+
+test "a picture goes only while its number is known to mean it" {
+    let s = open_page("edit", "m", [("/Items/m?", "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"Film\"}"), ("/MetadataEditor", "{}")])
+    act(mut s, .Side("pictures"))
+    assert answer(mut s, "/Items/m/Images", 200, images_json(["a", "b", "c"]))
+    let second = trash_of(s, 1)
+    // The title is identified anew on another side of the page.
+    act(mut s, .Side("identify"))
+    act(mut s, call("POST", "/Items/RemoteSearch/Apply/m", "Done."))
+    assert answer(mut s, "/Items/RemoteSearch/Apply/m", 204, "") && waiting(s, "/Items/m/Images") == 0
+    act(mut s, .Side("pictures"))
+    s.outbox = [j.clone() for j in s.outbox if j is .Http { .. }]
+    act(mut s, second.clone())
+    assert waiting(s, "/Items/m/Images/Backdrop") == 0 && waiting(s, "/Items/m/Images") == 1
+    assert answer(mut s, "/Items/m/Images", 200, images_json(["x", "y", "z"]))
+    act(mut s, move second)
+    assert waiting(s, "/Items/m/Images/Backdrop") == 0
+    let (first, next) = (trash_of(s, 0), trash_of(s, 1))
+    act(mut s, move first)
+    assert waiting(s, "/Items/m/Images/Backdrop/0") == 1 && answer(mut s, "/Items/m/Images/Backdrop/0", 204, "")
+    // It is gone, but what is left now can't be found out.
+    s.toasts = []
+    assert answer(mut s, "/Items/m/Images", 500, "") && s.toasts.len() == 1
+    act(mut s, next.clone())
+    assert waiting(s, "/Items/m/Images/Backdrop") == 0 && waiting(s, "/Items/m/Images") == 1
+    assert answer(mut s, "/Items/m/Images", 200, images_json(["y", "z"]))
+    act(mut s, move next)
+    assert waiting(s, "/Items/m/Images/Backdrop") == 0
+    act(mut s, trash_of(s, 1))
+    assert waiting(s, "/Items/m/Images/Backdrop/1") == 1
+}
+
+fn tuners_json(ids: Vec<str>) -> str { "{\"TunerHosts\":[${std.text.join(["{\"Id\":\"$id\",\"Type\":\"m3u\",\"Url\":\"/$id\",\"FriendlyName\":\"Tuner $id\"}" for id in ids], ",")}],\"ListingProviders\":[]}" }
+
+test "a tuner's page stays with its tuner when another one goes" {
+    let s = open_page("tuner", "b", [("/System/Configuration/livetv", tuners_json(["a", "b", "c"]))])
+    types(mut s, "livetv.TunerHosts.1.FriendlyName", "Attic")
+    for _ in 0..2 { act(mut s, .Reload); assert answer(mut s, "/System/Configuration/livetv", 200, tuners_json(["b", "c"])) }
+    let shown = ""
+    for r in s.rows_of(s.page().panel) { if r is .Edit(e) && e.label == "Name" && e.input is .Text { now, .. } { shown = "${e.path} $now" } }
+    assert shown == "livetv.TunerHosts.0.FriendlyName Attic"
+    act(mut s, .Save)
+    assert sent(s, "/LiveTv/TunerHosts") == "POST http://srv/LiveTv/TunerHosts {\"Id\":\"b\",\"Type\":\"m3u\",\"Url\":\"/b\",\"FriendlyName\":\"Attic\"}"
+    // One that is gone itself is not saved as nothing.
+    let t = open_page("tuner", "b", [("/System/Configuration/livetv", tuners_json(["a", "c"]))])
+    act(mut t, .Save)
+    assert t.toasts[0].text == "This tuner is gone." && waiting(t, "/LiveTv/TunerHosts") == 0
+}
+
+test "a save that is refused is unsaved where the list has it by then" {
+    let s = open_page("tuner", "b", [("/System/Configuration/livetv", tuners_json(["a", "b", "c"]))])
+    types(mut s, "livetv.TunerHosts.1.FriendlyName", "Attic")
+    act(mut s, .Save)
+    act(mut s, .Edit { path: "livetv.TunerHosts.1.FallbackMaxStreamingBitrate", how: .Units(1000000.0), text: "fast" })
+    act(mut s, .Reload)
+    assert answer(mut s, "/System/Configuration/livetv", 200, tuners_json(["b", "c"]))
+    assert answer(mut s, "/LiveTv/TunerHosts", 500, "") && s.page().panel.str("livetv.TunerHosts.0.FriendlyName") == "Attic"
+    assert s.page().panel.changed == ["livetv.TunerHosts.0.FallbackMaxStreamingBitrate", "livetv.TunerHosts.0.FriendlyName"]
+    s.toasts = []
+    act(mut s, .Save)
+    assert s.toasts[0].text == "“Bitrate to assume, in Mbps” needs a number." && s.page().panel.typed.lookup("livetv.TunerHosts.0.FallbackMaxStreamingBitrate") == .Some("fast")
+}
+
+test "a tuner in the list opens its own page, and what changes by itself fails without a word" {
+    let s = open_page("tuners", "", [("/System/Configuration/livetv", tuners_json(["a", "b"])), ("/ScheduledTasks", "[]")])
+    act(mut s, .Reload)
+    assert answer(mut s, "/ScheduledTasks", 500, "") && s.toasts.is_empty()
+    assert answer(mut s, "/System/Configuration/livetv", 500, "") && s.toasts.len() == 1
+    let open = Msg.Dismiss
+    for r in s.rows_of(s.page().panel) { if r is .Line(l) && l.title == "Tuner b" { open = l.open[0].clone() } }
+    act(mut s, move open)
+    assert answer(mut s, "/System/Configuration/livetv", 200, tuners_json(["a", "b"])) && s.page().panel.str("${s.page().panel.place_of(TUNERS, s.page().panel.id) ?? ""}.FriendlyName") == "Tuner b"
+}
+
+test "what a save may have changed is fetched anew on the page that is open by then" {
+    let s = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "m", name: "Film", kind: "Movie" }] }]
+    types(mut s, "network.BaseUrl", "/one")
+    act(mut s, .Save)
+    act(mut s, .Open("m"))
+    act(mut s, .Answer)
+    assert answer(mut s, "/Items/m?", 200, movie_json("m", "")) && waiting(s, "/Items/m?") == 0
+    assert answer(mut s, "/System/Configuration/network", 204, "") && waiting(s, "/Items/m?") == 1
+}
+
+test "a wrong number in a field that is gone holds nothing up" {
+    let s = open_page("new-tuner", "", [])
+    act(mut s, .Edit { path: "draft.FallbackMaxStreamingBitrate", how: .Units(1000000.0), text: "fast" })
+    types(mut s, "draft.Url", "10.0.0.2")
+    act(mut s, .Save)
+    assert s.toasts[0].text.ends_with("needs a number.") && waiting(s, "/LiveTv/TunerHosts") == 0
+    types(mut s, "draft.Type", "hdhomerun")
+    assert s.page().panel.wrong.is_empty() && s.page().panel.typed.lookup("draft.FallbackMaxStreamingBitrate").is_none()
+    act(mut s, .Save)
+    assert sent(s, "/LiveTv/TunerHosts").contains("\"FallbackMaxStreamingBitrate\":30000000")
+}
+
+test "an older answer that failed says nothing about a newer one" {
+    let s = open_page("networking", "", [("/System/Configuration/network", NETWORK)])
+    act(mut s, .Reload)
+    act(mut s, .Reload)
+    assert answer(mut s, "/System/Configuration/network", -1001, "") && s.toasts.is_empty()
+    assert answer(mut s, "/System/Configuration/network", -1001, "") && s.toasts.len() == 1 && s.has_docs(s.page().panel)
+}
+
+test "backups come newest first" {
+    let s = open_page("backups", "", [("/Backup", "[{\"Path\":\"/b/1.zip\",\"DateCreated\":\"2026-12-20T05:00:00+00:00\"},{\"Path\":\"/b/3.zip\",\"DateCreated\":\"2026-12-22T05:00:00+00:00\"},{\"Path\":\"/b/2.zip\",\"DateCreated\":\"2026-12-21T05:00:00+00:00\"}]")])
+    let paths: Vec<str> = []
+    for r in s.rows_of(s.page().panel) { if r is .Line(l) { paths.push(last_piece(l.detail, " · ")) } }
+    assert paths == ["/b/3.zip", "/b/2.zip", "/b/1.zip"]
 }

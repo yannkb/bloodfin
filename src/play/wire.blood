@@ -20,6 +20,12 @@ pub struct Wire {
     /// When to fetch again what shows, and whether titles came or went.
     renew_at: Option<u64> = .None
     lists_too: bool = false
+    /// The server was gone since, or is still starting.
+    was_away: bool = false
+    /// The newest question whether it has started, how many there were, and when to ask again.
+    asked: u64 = 0
+    asks: u64 = 0
+    ask_at: Option<u64> = .None
 }
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
@@ -90,6 +96,7 @@ fn State.tick_wire(mut s: State) {
         s.wire.alive_at = .Some(s.now + s.wire.alive_every)
         s.outbox.push(.SendWire("{\"MessageType\":\"KeepAlive\"}"))
     }
+    if s.wire.ask_at is .Some(at) && at <= s.now { s.ask_awake() }
     // Behind a film nobody looks. It is done once that ends.
     if s.wire.renew_at is .Some(at) && at <= s.now && !s.player.fills() {
         s.wire.renew_at = .None
@@ -103,6 +110,7 @@ fn State.tick_wire(mut s: State) {
 fn Wire.next_tick(l: Wire, film: bool) -> Option<u64> {
     let at = l.open_at
     if l.alive_at is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
+    if l.ask_at is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
     if l.renew_at is .Some(x) && !film { at = .Some(std.num.min<u64>(at ?? x, x)) }
     at
 }
@@ -113,6 +121,7 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
     if status == WIRE_CLOSED {
         s.wire.up = false
         s.wire.alive_at = .None
+        s.wire.ask_at = .None
         s.wire.tries = std.num.min<u64>(s.wire.tries + 1, 6)
         s.wire.open_at = .Some(s.now + std.num.min<u64>(SECOND << s.wire.tries, LONGEST_WAIT))
         return false
@@ -120,16 +129,14 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
     let .Some(m) = decoded<Said>(body) else { return false }
     if !s.wire.up {
         s.wire.up = true
-        // What changed while it was down.
-        if s.wire.tries > 0 { s.renew_soon(true) }
+        s.wire.was_away = s.wire.tries > 0
         s.wire.tries = 0
-        s.send(.Ignored, Request.abilities(s.prefs.controllable))
-        // The server lets go of whoever was away for long.
-        if s.party.is_on() { let id = s.party.id.clone(); s.ask_party("Join", "{\"GroupId\":${std.json.encode(id)}}") }
+        s.wire.asks = 0
+        s.ask_awake()
     }
     match m.message_type {
         "ForceKeepAlive" => if decoded<SaidWhole>(body) is .Some(x) && x.data > 0 {
-            s.wire.alive_every = x.data.to_u64() * SECOND / 2
+            s.wire.alive_every = std.num.min<i64>(x.data, 3600).to_u64() * SECOND / 2
             s.wire.alive_at = .Some(s.now)
         }
         "LibraryChanged" => s.renew_soon(true)
@@ -147,6 +154,34 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
     m.message_type != "ForceKeepAlive"
 }
 
+/// A server that starts opens the connection some time before it answers anything else.
+fn State.ask_awake(mut s: State) {
+    s.wire.ask_at = .None
+    s.wire.asks += 1
+    s.send(.Awake, Request { path: "/System/Info/Public" })
+    s.wire.asked = s.last_id
+}
+
+/// The answer to that. Once it has started, it hears what it has to.
+fn State.on_awake(mut s: State, id: u64, status: i32) {
+    if !s.wire.up || s.wire.asked != id { return }
+    if status == 503 {
+        s.wire.was_away = true
+        s.wire.ask_at = .Some(s.now + std.num.min<u64>(s.wire.asks, 15) * 2 * SECOND)
+        return
+    }
+    // What changed meanwhile, and what the app may not have learnt when it began.
+    if s.wire.was_away {
+        s.renew_soon(true)
+        s.send(.Me, Request.me())
+        s.send(.Wishes, Request.wishes(s.uid()))
+    }
+    s.send(.Ignored, Request.abilities(s.prefs.controllable))
+    s.say_last_words()
+    // The server lets go of whoever was away for long.
+    if s.party.is_on() { let id = s.party.id.clone(); s.ask_party("Join", "{\"GroupId\":${std.json.encode(id)}}") }
+}
+
 fn State.renew_soon(mut s: State, lists: bool) {
     s.wire.renew_at = .Some(s.now + SETTLE)
     if lists { s.wire.lists_too = true }
@@ -159,7 +194,7 @@ fn State.on_seen(mut s: State, all: Vec<Seen>) {
         if s.find(x.item_id) is .Some(i) && i.user_data.played == x.played && i.user_data.is_favorite == x.is_favorite && i.user_data.playback_position_ticks == x.playback_position_ticks { continue }
         news = true
         // What this app plays it knows better itself.
-        if s.player.is_open() && s.player.item.id == x.item_id { continue }
+        if s.player.is_open() && s.player.kept_as == x.item_id { continue }
         s.each_copy(x.item_id) { mut d => d = UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count } }
     }
     // Shelves such as Continue Watching have other titles now.
@@ -176,8 +211,13 @@ fn State.on_play_order(mut s: State, o: PlayOrder) {
     let far = o.item_ids.len() > SENT_MOST && first < o.item_ids.len()
     let ids = if far { o.item_ids.slice(first, o.item_ids.len()) } else { o.item_ids.clone() }
     let next = PlayOrder { item_ids: ids.clone(), start_index: if far { .None } else { o.start_index }, ..o.clone() }
+    let now = next.starts()
     s.send(.Ordered(move next), Request.titles(s.uid(), ids))
+    if now { s.starts = s.last_id }
 }
+
+/// Whether it takes the place of what plays, and isn't about the queue.
+fn PlayOrder.starts(o: PlayOrder) -> bool { o.play_command != "PlayNext" && o.play_command != "PlayLast" }
 
 fn State.on_ordered(mut s: State, o: PlayOrder, body: [u8]) {
     let all = titles_in(body) ?? []
@@ -215,6 +255,13 @@ fn State.on_state_order(mut s: State, o: StateOrder) {
 /// What belongs to an order, as text, or as a number that is -1 without one.
 fn Order.word(o: Order, name: str) -> str { (o.arguments.lookup(name) ?? "").clone() }
 
+/// The title an order is about, or "". Another user may send it, and it becomes part of an address this app calls.
+fn Order.item(o: Order) -> str {
+    let id = o.word("ItemId")
+    for b in std.bytes.of_str(id) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-') { return "" } }
+    id
+}
+
 fn Order.whole(o: Order, name: str) -> i64 { (try std.num.parse_i64(o.word(name))).ok() ?? -1 }
 
 fn State.on_order(mut s: State, o: Order) {
@@ -225,10 +272,10 @@ fn State.on_order(mut s: State, o: Order) {
             s.notify(if head.is_empty() || text.is_empty() { "$head$text" } else { "$head: $text" }, false, std.num.clamp<u64>(long, 2000, 60000) * 1000000)
         }
         "DisplayContent" => {
-            let id = o.word("ItemId")
+            let id = o.item()
             if !s.player.fills() && !id.is_empty() && !s.pages.is_empty() { s.open_item(s.find(id) ?? Item { id: id.clone(), name: o.word("ItemName"), kind: o.word("ItemType") }) }
         }
-        "PlayTrailers" => { let id = o.word("ItemId"); if !id.is_empty() { s.send(.Gathered(.All), Request.get("/Items/$id/LocalTrailers", [("userId", s.uid())])) } }
+        "PlayTrailers" => { let id = o.item(); if !id.is_empty() { s.gather(.All, Request.get("/Items/$id/LocalTrailers", [("userId", s.uid())])) } }
         "GoHome" => if !s.player.fills() && !s.pages.is_empty() { s.go_home() }
         "GoToSettings" => if !s.player.fills() && !s.pages.is_empty() { s.show("profile", "") }
         "GoToSearch" => if !s.player.fills() && !s.pages.is_empty() { s.go_search() }

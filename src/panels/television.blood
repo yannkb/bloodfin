@@ -1,14 +1,16 @@
 /// Where live TV comes from: tuners, programme guides and what happens to recordings.
 namespace bloodfin
 
+const TUNERS: str = "livetv.TunerHosts"
+const GUIDES: str = "livetv.ListingProviders"
+
 fn tuners_rows(p: Panel) -> Vec<Row> {
     let out: Vec<Row> = [Row.Head("Tuners")]
-    let tuners = p.each("livetv.TunerHosts")
-    for i in 0..tuners.len() {
-        let t = tuners[i]
+    let tuners = p.each(TUNERS)
+    for t in tuners {
         let name = word(t, "FriendlyName")
         if name.is_empty() { name = if word(t, "Type") == "hdhomerun" { "HDHomeRun" } else { "M3U Tuner" } }
-        out.push(.Line(Line { title: name.clone(), detail: word(t, "Url"), symbol: "antenna.radiowaves.left.and.right", open: [show("tuner", "$i")], buttons: [
+        out.push(.Line(Line { title: name.clone(), detail: word(t, "Url"), symbol: "antenna.radiowaves.left.and.right", open: [show("tuner", word(t, "Id"))], buttons: [
             knob("Remove", "trash", warn("Remove $name?", "Its channels go with it.", "Remove", call("DELETE", "/LiveTv/TunerHosts?id=${word(t, "Id")}", "Removed.")))
         ] }))
     }
@@ -16,12 +18,11 @@ fn tuners_rows(p: Panel) -> Vec<Row> {
     out.push(.Buttons([knob("Add a Tuner", "plus", show("new-tuner"))]))
 
     out.push(.Head("Programme Guide"))
-    let guides = p.each("livetv.ListingProviders")
-    for i in 0..guides.len() {
-        let g = guides[i]
+    let guides = p.each(GUIDES)
+    for g in guides {
         let id = word(g, "Id")
         let sd = word(g, "Type") == "SchedulesDirect"
-        out.push(.Line(Line { title: if sd { "Schedules Direct" } else { "XMLTV" }, detail: if sd { word(g, "ListingsId") } else { word(g, "Path") }, symbol: "calendar", open: [show("guide", "$i")], buttons: [
+        out.push(.Line(Line { title: if sd { "Schedules Direct" } else { "XMLTV" }, detail: if sd { word(g, "ListingsId") } else { word(g, "Path") }, symbol: "calendar", open: [show("guide", id)], buttons: [
             knob("Match channels", "arrow.left.arrow.right", show("channels", id))
             knob("Remove", "trash", warn("Remove this guide?", "The channels stay, without programmes.", "Remove", call("DELETE", "/LiveTv/ListingProviders?id=$id", "Removed.")))
         ] }))
@@ -86,7 +87,7 @@ fn guide_rows(p: Panel, at: str) -> Vec<Row> {
     }
     out.push(.Head("For Which Tuners"))
     out.push(p.switch("$at.EnableAllTuners", "All of them"))
-    if !p.is_on("$at.EnableAllTuners") { for t in p.each("livetv.TunerHosts") { out.push(p.member("$at.EnabledTuners", word(t, "Id"), if word(t, "FriendlyName").is_empty() { word(t, "Url") } else { word(t, "FriendlyName") })) } }
+    if !p.is_on("$at.EnableAllTuners") { for t in p.each(TUNERS) { out.push(p.member("$at.EnabledTuners", word(t, "Id"), if word(t, "FriendlyName").is_empty() { word(t, "Url") } else { word(t, "FriendlyName") })) } }
     out
 }
 
@@ -114,16 +115,16 @@ fn State.series_timer_rows(s: State, p: Panel) -> Vec<Row> {
     ]
     if !p.is_on("timer.RecordAnyTime") { out.push(.Head("Days")); for d in days { out.push(d.clone()) } }
     for r in [Row.Head("Safety Margin"), p.units("timer.PrePaddingSeconds", 60.0, "Start … minutes early", "", "0"), p.units("timer.PostPaddingSeconds", 60.0, "Stop … minutes late", "", "0")] { out.push(r.clone()) }
-    out.push(.Buttons([knob("Stop Recording", "xmark.circle", warn("Stop recording this series?", p.str("timer.Name"), "Stop Recording", call_and_leave("DELETE", "/LiveTv/SeriesTimers/${p.id}", "It won't be recorded any more.")))]))
+    out.push(.Buttons([knob("Stop Recording", "xmark.circle", end_series(p.str("timer.Name"), call_and_leave("DELETE", "/LiveTv/SeriesTimers/${p.id}", "It won't be recorded any more.")))]))
     out
 }
 
 /// Which programmes belong to which channel of the tuners.
 fn channels_rows(p: Panel) -> Vec<Row> {
-    let of = choices(p.each("mapping.ProviderChannels"), "Id", "Name", "None")
     let out: Vec<Row> = [Row.Note("Choose for each channel where its programmes are in ${p.str("mapping.ProviderName")}.")]
     let all = p.each("mapping.TunerChannels")
-    for i in 0..all.len() { out.push(p.pick("mapping.TunerChannels.$i.ProviderChannelId", word(all[i], "Name"), of)) }
+    // The server takes no channel out of the guide again, only another one in its place.
+    for i in 0..all.len() { out.push(p.pick("mapping.TunerChannels.$i.ProviderChannelId", word(all[i], "Name"), choices(p.each("mapping.ProviderChannels"), "Id", "Name", if word(all[i], "ProviderChannelId").is_empty() { "None" } else { "" }))) }
     out
 }
 
@@ -131,7 +132,7 @@ fn channels_rows(p: Panel) -> Vec<Row> {
 fn Panel.new_mappings(p: Panel) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let all = p.each("mapping.TunerChannels")
-    for i in 0..all.len() { if p.is_changed("mapping.TunerChannels.$i") { out.push((word(all[i], "Id"), word(all[i], "ProviderChannelId"))) } }
+    for i in 0..all.len() { if p.is_changed("mapping.TunerChannels.$i") && !word(all[i], "ProviderChannelId").is_empty() { out.push((word(all[i], "Id"), word(all[i], "ProviderChannelId"))) } }
     out
 }
 

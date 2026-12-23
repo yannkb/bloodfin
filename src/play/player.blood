@@ -14,8 +14,12 @@ const OFFER_NEXT: f64 = 30.0
 /// for the server.
 const WATCHED: f64 = 0.9
 const BEGUN: f64 = 0.05
+/// An audiobook counts by time: so many seconds at its start and at its end.
+const BOOK_ENDS: f64 = 300.0
 /// A stream that ends in its last seconds has come to its end.
 const LAST_SECONDS: f64 = 5.0
+/// So many songs in a row that can't be played end the list.
+const BROKEN_MOST: u64 = 4
 /// How long a stream that could open waits for the server to say where it was left.
 const PLACE_WAIT: u64 = 5 * SECOND
 
@@ -106,13 +110,35 @@ struct Track {
 @derive(std.Json)
 pub struct Device { name: str = "", description: str = "" }
 
-/// `left` and `watched` are what the server will say about `item` if nothing follows this report.
-struct QueuedReport { item: str, left: f64, watched: bool, kind: ReportKind, request: Request, queue: Option<Vec<Entry>> = .None }
+/// A place as the server keeps it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Spot { ticks: i64 = 0, played: bool = false }
 
-/// Where this app left an item, in seconds, and what the server last said or accepted about it. While the
-/// server still says that, nobody has watched it elsewhere, and a later place that got lost on the way counts.
-@derive(Copy)
-struct Mark { left: f64, server: UserData }
+/// `own` is what the server makes of it: the place by the usual limits, or as it is when an admin has set others.
+struct QueuedReport { item: str, own: Vec<Spot>, kind: ReportKind, request: Request, queue: Option<Vec<Entry>> = .None }
+
+/// Where this app left an item, in seconds, and whether the server has heard that. If not, `spots` is all it may say
+/// while nobody has gone on with the item elsewhere, and then this later place counts.
+struct Mark { left: f64, heard: bool = false, spots: Vec<Spot> = [] }
+
+/// Where a title was left, for a server that hasn't heard it yet. Kept on disk until it has.
+@derive(std.Json, Eq)
+pub struct LastWord {
+    server: str = ""
+    user: str = ""
+    /// What the server keeps the place under, what it may say of that until it hears this, and what it makes of this.
+    id: str = ""
+    spots: Vec<Spot> = []
+    own: Vec<Spot> = []
+    /// The film, season and show it belongs to.
+    of: Vec<str> = []
+    /// The report that didn't arrive.
+    body: str = ""
+}
+
+/// So many of them are kept, and so many places of one title.
+const LAST_WORDS_MOST: u64 = 50
+const SPOTS_MOST: u64 = 40
 
 /// What is known about where to start.
 @derive(Copy, Eq, Show)
@@ -122,7 +148,6 @@ enum Place { Unknown, Asked, Known }
 @derive(Eq, Show)
 pub struct Load {
     url: str
-    token: str
     start: f64
     /// mpv's own track choices: a number, `auto` or `no`.
     audio: str
@@ -144,6 +169,12 @@ pub struct Player {
     key: u64 = 0
     item: Item = Item {}
     how: Choices = Choices {}
+    /// Where it is to start, whatever the server knows.
+    from: Option<f64> = .None
+    /// The server's id for what plays, under which it keeps the place: that of the version.
+    kept_as: str = ""
+    /// The name of the version that played before, of the same series. This one is to be like it.
+    like: str = ""
     /// The stream to open, once the server has answered. `ready` says it has; until then the choices in it
     /// may be empty.
     way: Way = Way {}
@@ -242,11 +273,19 @@ pub fn Player.shows_controls(p: Player, now: u64) -> bool {
 /// The known length: the file's own once it is open.
 pub fn Player.total(p: Player) -> f64 { if p.is_live() { 0.0 } else if p.duration > 0.0 { p.duration } else { p.item.seconds() } }
 
+/// Up to where it counts as not begun, and from where on as watched.
+fn Player.limits(p: Player) -> (f64, f64) {
+    if p.item.is("AudioBook") { (BOOK_ENDS, std.num.max<f64>(p.total() - BOOK_ENDS, BOOK_ENDS)) } else { (p.total() * BEGUN, p.total() * WATCHED) }
+}
+
 /// Whether it counts as watched when it stops here.
-fn Player.is_watched(p: Player) -> bool { p.total() > 0.0 && p.position >= p.total() * WATCHED }
+fn Player.is_watched(p: Player) -> bool { p.total() > 0.0 && p.position >= p.limits().1 }
 
 /// Where the server says it was left when it stops here: at the start when it had hardly begun or was watched.
-fn Player.left_at(p: Player) -> f64 { if p.position < p.total() * BEGUN || p.is_watched() { 0.0 } else { p.position } }
+fn Player.left_at(p: Player) -> f64 { if p.position < p.limits().0 || p.is_watched() { 0.0 } else { p.position } }
+
+/// The version that plays or was asked for, or "".
+fn Player.version(p: Player) -> str { if p.ready { p.way.source.id.clone() } else { p.how.version.clone() } }
 
 /// The point the timeline shows: the one being dragged to, else the one playing.
 pub fn Player.shown_at(p: Player) -> f64 { if p.scrub is .Some(r) { r.to_f64() * p.total() } else { p.position } }
@@ -306,16 +345,21 @@ pub fn State.offers_next(s: State) -> bool {
 /// Plays an item the app knows, by id, with the choices made on its page. Lists play what is in them.
 fn State.play(mut s: State, id: str, resume: bool) {
     let .Some(item) = s.find(id) else { return }
+    s.starts = 0
     if !item.is_playable() {
         if item.is_list() { s.play_all(item, false) }
         return
     }
     let how = s.chosen(id)
-    if s.in_party() { let from = if resume { s.last_known(item) } else { 0.0 }; s.play_for_all([move item], 0, from, how); return }
-    if !s.remote.is_on() && s.wants_trailers(item, if resume { s.last_known(item) } else { 0.0 }) { s.ask_trailers([move item], [], how); return }
-    s.queue = Queue { repeat: s.queue.repeat }
-    s.begin(move item, move how, if resume { .None } else { .Some(0.0) })
+    let (at, from): (f64, Option<f64>) = if resume { (s.last_known(item, how), .None) } else { (0.0, .Some(0.0)) }
+    if s.in_party() { s.play_for_all([move item], 0, at, how); return }
+    if !s.remote.is_on() && s.wants_trailers(item, at) { s.ask_trailers([move item], [], how, from); return }
+    s.queue = Queue { repeat: s.repeat_for(item) }
+    s.begin(move item, move how, from)
 }
+
+/// How a list repeats is for music. A film started after it doesn't.
+fn State.repeat_for(s: State, i: Item) -> Repeat { if i.is_music() { s.queue.repeat } else { .Off } }
 
 /// The version and the tracks chosen for a title on its page.
 fn State.chosen(s: State, id: str) -> Choices {
@@ -332,23 +376,26 @@ fn State.chosen(s: State, id: str) -> Choices {
 /// Asks the server how to play `item` from `at` seconds, or from where it was left. The player shows at once
 /// and waits.
 fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>) {
-    if s.remote.is_on() { let from = at ?? s.last_known(item); s.play_there([move item], 0, from, "PlayNow", how); return }
+    if s.remote.is_on() { let from = at ?? s.last_known(item, how); s.play_there([move item], 0, from, "PlayNow", how); return }
     s.end_report()
     s.let_go()
     let same = s.player.is_open() && s.player.item.id == item.id
     let early: Option<Ahead> = if at.is_none() { s.take_ahead(item.id) } else { .None }
     let queued = early is .Some(a) && a.queued
-    let from = at ?? s.last_known(item)
+    let from = at ?? s.last_known(item, how)
+    // The server may turn out to know this version only as a source of the title.
+    let kept = if early is .Some(a) { a.kept_as.clone() } else if same && how.version == s.player.version() { s.player.kept_as.clone() } else { place_id(item, how) }
     // Or it would play on, unseen, until the new stream opens.
     if s.player.is_open() && !queued { s.outbox.push(.Command(["stop"])) }
     // Answers still on their way for it find it by its own key.
     let key = if early is .Some(a) { a.key } else { s.new_id() }
     let known = at.is_some() || !item.keeps_place()
-    let old = std.mem.replace(mut s.player, Player { key, item: item.clone(), how: how.clone(), position: if known { at ?? 0.0 } else { from }, place: if known { .Known } else { .Unknown }, controls_until: s.now + CONTROLS_FOR })
+    let old = std.mem.replace(mut s.player, Player { key, item: item.clone(), how: how.clone(), from: at, kept_as: move kept, position: if known { at ?? 0.0 } else { from }, place: if known { .Known } else { .Unknown }, controls_until: s.now + CONTROLS_FOR })
     // Until the server says which, these are what the user wants.
     s.player.way.audio = how.audio
     s.player.way.subtitle = how.subtitle
     s.player.layered = old.layered
+    if item.series_id.is_some() && item.series_id == old.item.series_id { s.player.like = if old.ready { (old.way.source.name ?? "").clone() } else { old.like.clone() } }
     if old.is_open() {
         s.player.told = old.told
         s.player.speed = old.speed
@@ -406,53 +453,132 @@ fn Item.keeps_place(i: Item) -> bool { !i.is("Audio") && !i.is("TvChannel") }
 /// Asks for what else is worth knowing about a title that starts to play.
 fn State.about(mut s: State, item: Item) {
     if item.is("TvChannel") { return }
-    if s.queue.is_list() { s.neighbours() } else if !s.in_party() && item.series_id is .Some(series) { s.send(.Around(item.id.clone()), Request.around(s.uid(), series, item.id)) }
+    if s.queue.is_list() { s.neighbours() } else if !s.in_party() { s.ask_around(item, item.id) }
     if item.is_music() {
         if item.has_lyrics == .Some(true) { s.send(.Lyrics(item.id.clone()), Request.lyrics(item.id)) }
         return
     }
-    s.send(.Segments(item.id.clone()), Request.segments(item.id))
-    // Lists leave out chapters and previews.
-    if item.chapters.is_empty() && item.trickplay.is_empty() { s.send(.Playing(item.id.clone()), Request.item(s.uid(), item.id)) }
+    s.ask_file()
+}
+
+/// Asks for the marked parts of the file, and for its chapters and previews, which lists leave out.
+fn State.ask_file(mut s: State) {
+    let id = s.player.kept_as.clone()
+    let i = s.player.item
+    let knows = id == i.id && (!i.chapters.is_empty() || !i.trickplay.is_empty())
+    s.send(.Segments(id.clone()), Request.segments(id))
+    if !knows { s.send(.Playing(id.clone()), Request.item(s.uid(), id)) }
+}
+
+/// Asks for the episodes beside this one, which its season lists as `listed`.
+fn State.ask_around(mut s: State, item: Item, listed: str) {
+    if item.series_id is .Some(series) { s.send(.Around { item: item.id.clone(), listed: listed.clone() }, Request.around(s.uid(), series, listed)) }
 }
 
 /// Asks where the item was left, unless that is known. Not before the server has heard this app's own last
 /// word about it.
 fn State.ask_place(mut s: State) {
     if !s.player.is_open() || s.player.place != .Unknown { return }
-    for r in s.reports { if r.item == s.player.item.id { return } }
+    let id = s.player.kept_as.clone()
+    for r in s.reports { if r.item == id { return } }
     s.player.place = .Asked
-    s.send(.Place(s.player.key), Request.user_data(s.uid(), s.player.item.id))
+    s.send(.Place { key: s.player.key, id: id.clone() }, Request.user_data(s.uid(), id))
 }
 
 /// Where an item was left as far as this app knows, `item` being a copy from some page.
-fn State.last_known(s: State, item: Item) -> f64 {
-    let .Some(m) = s.marks.lookup(item.id) else { return item.resume_at() }
+fn State.last_known(s: State, item: Item, how: Choices) -> f64 {
+    if !item.keeps_place() { return 0.0 }
+    let id = place_id(item, how)
+    let page = if id == item.id { item.resume_at() } else if s.find(id) is .Some(v) { v.resume_at() } else { 0.0 }
+    let .Some(m) = s.marks.lookup(id) else { return page }
     // No page can know what the server hasn't heard. Otherwise either may be newer, and the later place loses nothing.
-    if (m.left - m.server.resume_at()).abs() < 1.0 { std.num.max<f64>(m.left, item.resume_at()) } else { m.left }
+    if m.heard { std.num.max<f64>(m.left, page) } else { m.left }
 }
 
 /// Where to start, now that the server has said where it was left.
 fn State.place_from(mut s: State, id: str, d: UserData) -> f64 {
-    let at = d.resume_at()
-    if s.marks.lookup(id) is .Some(m) && m.server.played == d.played && (m.server.resume_at() - at).abs() < 1.0 { at = m.left }
-    s.marks.insert(id.clone(), Mark { left: at, server: d })
+    let mine = Option<f64>.None
+    if s.marks.lookup(id) is .Some(m) && !m.heard && d.is_among(m.spots) { mine = .Some(m.left) }
+    let at = mine ?? d.resume_at()
+    // The answer to the report may have got lost, and not the report.
+    s.marks.insert(id.clone(), Mark { left: at, heard: (at - d.resume_at()).abs() < 1.0, spots: [d.spot()] })
     at
 }
 
+fn UserData.spot(d: UserData) -> Spot { Spot { ticks: d.playback_position_ticks, played: d.played } }
+
+/// Whether the server's word is one of these. A place in the middle tells enough; at the start it also matters whether
+/// the title was seen.
+fn UserData.is_among(d: UserData, all: Vec<Spot>) -> bool {
+    let second = TICKS.to_i64()
+    for x in all { if (x.ticks - d.playback_position_ticks).abs() < second && (d.playback_position_ticks >= second || x.played == d.played) { return true } }
+    false
+}
+
+/// What the server may say of a title of which it may have said `before`, now that it took this report, or perhaps did.
+fn QueuedReport.tells(r: QueuedReport, before: Vec<Spot>, heard: bool) -> Vec<Spot> {
+    let out: Vec<Spot> = if heard { [] } else { before.clone() }
+    for x in r.own { if !out.contains(x) { out.push(x) } }
+    // The first or the last of many got through, if any did.
+    while out.len() > SPOTS_MOST { let _ = try out.remove(SPOTS_MOST / 2) }
+    out
+}
+
+/// Forgets where titles were left, but for what the server hasn't heard yet.
+fn State.forget_marks(mut s: State) {
+    let (base, uid) = (s.base(), s.uid())
+    s.marks = Map.new()
+    for w in s.prefs.last_words.clone() { if w.server == base && w.user == uid && !w.own.is_empty() { s.marks.insert(w.id.clone(), Mark { left: w.own[0].seconds(), spots: w.spots.clone() }) } }
+}
+
+fn Spot.seconds(x: Spot) -> f64 { x.ticks.to_f64() / TICKS }
+
 /// Without an answer, what the app knew has to do.
-fn State.on_place(mut s: State, key: u64, data: Option<UserData>) {
+fn State.on_place(mut s: State, key: u64, id: str, data: Option<UserData>) {
     if s.player.ahead is .Some(a) && a.key == key {
-        s.ahead_place(data)
+        s.ahead_place(id, data)
         return
     }
-    if s.player.key != key || s.player.place == .Known { return }
-    if data is .Some(d) {
-        let id = s.player.item.id.clone()
-        s.player.position = s.place_from(id, d)
-    }
+    // Or it is about another version than the one that plays now.
+    if s.player.key != key || s.player.place == .Known || s.player.kept_as != id { return }
+    if data is .Some(d) { s.player.position = s.place_from(id, d) }
     s.player.place = .Known
     s.open_stream()
+}
+
+/// Where it was left couldn't be had, or the server knows no title `id`: then that is no version, but only another
+/// source of the same title.
+fn State.on_no_place(mut s: State, key: u64, id: str, status: i32) {
+    if status == 400 || status == 404 {
+        if s.player.ahead is .Some(a) && a.key == key && a.kept_as == id && a.item.id != id {
+            let title = a.item.id.clone()
+            s.player.ahead = .Some(Ahead { kept_as: title.clone(), ..a.clone() })
+            s.send(.Place { key, id: title.clone() }, Request.user_data(s.uid(), title))
+            return
+        }
+        if s.player.key == key && s.player.kept_as == id && s.player.item.id != id {
+            s.player.kept_as = s.player.item.id.clone()
+            s.player.place = .Unknown
+            s.ask_file()
+            s.ask_place()
+            return
+        }
+    }
+    s.on_place(key, id, .None)
+}
+
+/// It is another version than the one that was asked about, as the one before had its name. That has its own place.
+fn State.turn_to_version(mut s: State, id: str) {
+    let p = s.player.clone()
+    if !p.how.version.is_empty() || p.like.is_empty() || id.is_empty() || id == p.kept_as { return }
+    s.player.how.version = id.clone()
+    s.player.kept_as = id.clone()
+    s.player.segments = []
+    s.ask_file()
+    if p.from.is_some() || !p.item.keeps_place() { return }
+    s.player.position = s.last_known(p.item, s.player.how)
+    s.player.place = .Unknown
+    s.ask_place()
 }
 
 fn State.on_playback(mut s: State, key: u64, body: [u8]) {
@@ -461,10 +587,11 @@ fn State.on_playback(mut s: State, key: u64, body: [u8]) {
         return
     }
     if s.player.key != key { return }
-    match read_way(body, s.base(), s.player.item, s.player.how) {
+    match read_way(body, s.base(), s.token(), s.player.item, s.player.how, s.player.like) {
         .Err(why) => s.fail_playback(key, why)
         .Ok(found) => {
             let way = found.clone()
+            s.turn_to_version(way.source.id)
             let again = s.player.follows && way.follow(s.player.was)
             s.player.follows = false
             if again {
@@ -484,7 +611,7 @@ fn State.on_playback(mut s: State, key: u64, body: [u8]) {
 fn State.open_stream(mut s: State) {
     if !s.player.ready || s.player.place != .Known { return }
     s.player.opened = true
-    let waits = s.in_party() && s.party.awaits
+    let waits = s.player.paused || (s.in_party() && s.party.awaits)
     // mpv only tells of a change.
     if waits { s.player.paused = true }
     s.outbox.push(.Load(Load { paused: waits, ..s.load(s.player.item, s.player.way, s.player.position) }))
@@ -496,7 +623,7 @@ fn State.load(s: State, item: Item, way: Way, start: f64) -> Load {
     let audio = "auto"
     if !way.transcoding && way.audio is .Some(ix) && way.source.track_id(ix) is .Some(n) { audio = "$n" }
     Load {
-        url: way.url.clone(), token: s.token(), start, audio: move audio, subtitle: way.own_subtitle(way.subtitle ?? -1), video: !item.is_music()
+        url: way.url.clone(), start, audio: move audio, subtitle: way.own_subtitle(way.subtitle ?? -1), video: !item.is_music()
         size: way.source.size ?? 0, gain: if item.is_music() && s.prefs.same_loudness { item.normalization_gain ?? 0.0 } else { 0.0 }
     }
 }
@@ -505,38 +632,60 @@ fn State.load(s: State, item: Item, way: Way, start: f64) -> Load {
 fn Way.own_subtitle(w: Way, index: i64) -> str { if !w.transcoding && w.source.track_id(index) is .Some(n) { "$n" } else { "no" } }
 
 /// The episodes beside this one.
-fn State.on_around(mut s: State, id: str, body: [u8]) {
+fn State.on_around(mut s: State, id: str, listed: str, body: [u8]) {
     if s.player.item.id != id || s.queue.is_list() { return }
     let .Some(r) = decoded<Items>(body) else { return }
+    // A season lists only one version of each episode, so first it has to be known which.
+    if r.items.is_empty() && listed == id && s.player.item.series_id is .Some(series) { s.send(.Listed(id.clone()), Request.listed(s.uid(), series, id)); return }
     for i in 0..r.items.len() {
-        if r.items[i].id != s.player.item.id { continue }
+        if r.items[i].id != listed { continue }
         s.player.previous = if i > 0 { .Some(r.items[i - 1].clone()) } else { .None }
         s.player.next = if i + 1 < r.items.len() { .Some(r.items[i + 1].clone()) } else { .None }
     }
 }
 
+fn State.on_listed(mut s: State, id: str, body: [u8]) {
+    let all = titles_in(body) ?? []
+    if s.player.item.id == id && !all.is_empty() && all[0].id != id { let i = s.player.item.clone(); s.ask_around(i, all[0].id) }
+}
+
 fn State.on_segments(mut s: State, id: str, body: [u8]) {
-    if s.player.item.id != id { return }
+    if s.player.kept_as != id { return }
     if decoded<Segments>(body) is .Some(r) { s.player.segments = r.items.clone() }
 }
 
 /// Everything about the title that plays, where a list told only the basics.
 fn State.on_playing(mut s: State, id: str, body: [u8]) {
-    if s.player.item.id != id { return }
-    if decoded<Item>(body) is .Some(full) { s.player.item = Item { playlist_item_id: s.player.item.playlist_item_id.clone(), ..full.clone() } }
+    if s.player.kept_as != id { return }
+    let was = s.player.item.clone()
+    if decoded<Item>(body) is .Some(full) { s.player.item = Item { id: was.id, playlist_item_id: was.playlist_item_id, ..full.clone() } }
 }
 
-fn State.fail_playback(mut s: State, key: u64, why: str) {
+/// `lost` says that the server couldn't be reached.
+fn State.fail_playback(mut s: State, key: u64, why: str, lost: bool = false) {
     if s.player.ahead is .Some(a) && a.key == key { s.player.ahead = .Some(Ahead { key: 0, ..a.clone() }) }
     if s.player.key != key { return }
+    if !lost && s.gives_way(why) { return }
     s.end_report()
     s.player.error = why.clone()
+    // The bar then offers to play it.
+    if s.player.item.is_music() { s.player.paused = true }
     s.player.menu = .None
     s.player.started = false
     s.player.ahead = .None
     s.outbox.push(.Command(["stop"]))
     // Nobody should wait for what won't come.
     if s.in_party() { s.party.follows = false; s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":true}") }
+}
+
+/// A song that can't be played makes way for the next one. After a few in a row it isn't the songs.
+fn State.gives_way(mut s: State, why: str) -> bool {
+    s.queue.broken += 1
+    if !s.player.item.is("Audio") || s.in_party() || !s.queue.is_list() || s.queue.repeat == .One || s.player.next.is_none() || s.queue.broken >= BROKEN_MOST { return false }
+    s.toast("“${s.player.item.name}” was skipped. $why")
+    s.drop_ahead()
+    s.go_to(true)
+    true
 }
 
 // ---------------------------------------------------------------- mpv's news
@@ -561,6 +710,7 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             if !s.player.loaded { return }
             if !s.player.started {
                 s.player.started = true
+                s.queue.broken = 0
                 s.player.controls_until = s.now + CONTROLS_FOR
                 s.report(.Start)
             }
@@ -637,14 +787,19 @@ fn State.skip_by_itself(mut s: State) {
     if s.prefs.skips(x.kind) != .Skip { return }
     for at in s.player.skipped { if at == x.start_ticks { return } }
     s.player.skipped.push(x.start_ticks)
-    s.skip_segment(x)
+    s.skip_segment(x, true)
     s.say(match x.kind { "Intro" => "Skipped the intro", "Recap" => "Skipped the recap", "Outro" => "Skipped the credits", "Preview" => "Skipped the preview", _ => "Skipped an ad" })
 }
 
 /// To the end of a marked part. After one that lasts to the end of the file comes the next title.
-fn State.skip_segment(mut s: State, x: Segment) {
+fn State.skip_segment(mut s: State, x: Segment, by_itself: bool = false) {
     if x.ends() < s.player.total() - LAST_SECONDS { s.seek(x.ends()); return }
     if !s.goes_on() || s.queue.repeat == .One { s.seek(x.ends()); return }
+    if by_itself {
+        // At the end it asks.
+        if s.asks_first() { s.seek(s.player.total()); return }
+        s.unattended += 1
+    }
     // Whoever skips the credits has seen it all, however early they start.
     if !s.in_party() { s.player.position = s.player.total() }
     s.go_to(true)
@@ -703,9 +858,21 @@ fn State.report(mut s: State, kind: ReportKind) {
         if r.now_playing_queue.is_none() { r.now_playing_queue = s.reports[n - 1].queue.clone() }
         s.reports.truncate(n - 1)
     }
-    s.reports.push(QueuedReport { item: p.item.id.clone(), left: p.left_at(), watched: p.is_watched(), kind, request: Request.report(kind, r), queue: r.now_playing_queue.clone() })
-    let server = if s.marks.lookup(p.item.id) is .Some(m) { m.server } else { p.item.user_data }
-    s.marks.insert(p.item.id.clone(), Mark { left: p.left_at(), server })
+    let request = Request.report(kind, r)
+    let spots: Vec<Spot> = if s.marks.lookup(p.kept_as) is .Some(m) { m.spots.clone() } else if p.kept_as == p.item.id { [p.item.user_data.spot()] } else { [Spot {}] }
+    // What is still under way may be heard while this one isn't.
+    for x in s.reports { if x.item == p.kept_as { spots = x.tells(spots, false) } }
+    // Whoever has seen it once stays someone who has.
+    let played = p.is_watched() || (!spots.is_empty() && spots[0].played)
+    let own: Vec<Spot> = [Spot { ticks: (p.left_at() * TICKS).to_i64(), played }, Spot { ticks: r.position_ticks, played }]
+    // A start says nothing about the place, as yet: see `note_spots`.
+    if kind != .Start { s.marks.insert(p.kept_as.clone(), Mark { left: p.left_at(), spots: spots.clone() }) }
+    else if s.marks.lookup(p.kept_as).is_none() { s.marks.insert(p.kept_as.clone(), Mark { left: if p.kept_as == p.item.id { p.item.resume_at() } else { 0.0 }, heard: true, spots: spots.clone() }) }
+    if kind == .Stop && p.item.keeps_place() {
+        let of: Vec<str> = [p.item.id.clone(), s.main_of(p.item).id, (p.item.season_id ?? "").clone(), (p.item.series_id ?? "").clone()]
+        s.keep_word(LastWord { server: s.base(), user: s.uid(), id: p.kept_as.clone(), spots: move spots, own: own.clone(), of: move of, body: request.body.clone() })
+    }
+    s.reports.push(QueuedReport { item: p.kept_as.clone(), own: move own, kind, request: move request, queue: r.now_playing_queue.clone() })
     if n == 0 { s.send_report() }
     s.player.report_at = s.now + REPORT_EVERY
     s.outbox.push(.NowPlaying)
@@ -717,43 +884,194 @@ fn State.send_report(mut s: State) {
     s.send(.Report, move first.request)
 }
 
-/// The oldest report was heard by the server, or failed.
-fn State.on_report(mut s: State, heard: bool) {
-    let r = s.reports[0].clone()
-    s.reports = s.reports.slice(1, s.reports.len())
-    // A start says nothing about the place. And there is no mark when the user marked the item since.
-    if heard && r.kind != .Start && s.marks.lookup(r.item) is .Some(m) {
-        let server = m.server
-        server.playback_position_ticks = (r.left * TICKS).to_i64()
-        if r.watched { server.played = true }
-        s.marks.insert(r.item.clone(), Mark { left: m.left, server })
+/// Keeps a last position on disk until the server has heard it, in place of an older one of the same title.
+fn State.keep_word(mut s: State, w: LastWord) {
+    let all = [x.clone() for x in s.prefs.last_words if !(x.id == w.id && x.user == w.user && x.server == w.server)]
+    all.push(w.clone())
+    if all.len() > LAST_WORDS_MOST { all = all.slice(1, all.len()) }
+    s.prefs.last_words = move all
+    s.outbox.push(.KeepPrefs)
+}
+
+/// The server has heard the report with this body, or never will take it.
+fn State.drop_word(mut s: State, body: str) {
+    let n = s.prefs.last_words.len()
+    s.prefs.last_words = [x.clone() for x in s.prefs.last_words if x.body != body]
+    if s.prefs.last_words.len() != n { s.outbox.push(.KeepPrefs) }
+}
+
+/// What the server hasn't heard yet of a title, of its episodes or of another version, by the bodies of the reports.
+fn State.unheard_of(s: State, id: str) -> Vec<str> {
+    let main = if s.find(id) is .Some(i) { s.main_of(i).id } else { id.clone() }
+    let (base, uid) = (s.base(), s.uid())
+    [w.body.clone() for w in s.prefs.last_words if w.server == base && w.user == uid && (w.id == id || w.id == main || w.of.contains(id) || w.of.contains(main))]
+}
+
+/// Whether the user marked what a last word is about, and the server hasn't answered yet.
+fn State.is_marking(s: State, body: str) -> bool {
+    let out = false
+    s.tags.for_each { _, t => match t { .Marked { before, .. } | .Each { before, .. } => if before.contains(body) { out = true }, _ => {} } }
+    out
+}
+
+/// The server took it that titles were watched, or weren't, and put them back to their start. The last words that are
+/// older, those with the bodies `before`, say the same from now on. Without any, the server would think that the titles
+/// still play here, and in the end put them to where it heard of them last.
+fn State.back_to_start(mut s: State, before: Vec<str>, seen: bool) {
+    let next = s.prefs.last_words.clone()
+    let any = false
+    for w in mut next {
+        if !before.contains(w.body) { continue }
+        let .Some(r) = decoded<Report>(std.bytes.of_str(w.body)) else { continue }
+        // What waits to be said of it is older as well. The first report is on its way already.
+        let last: u64 = 0
+        for n in 1..s.reports.len() { if s.reports[n].request.body == w.body { last = n } }
+        s.reports = [s.reports[n].clone() for n in 0..s.reports.len() if n == 0 || n > last || s.reports[n].item != w.id]
+        // That one may be carried out after the mark all the same. From near the end it would make it watched again.
+        if !seen && !s.reports.is_empty() && s.reports[0].item == w.id && s.reports[0].own.any(|x| x.played) {
+            let left = s.reports.slice(1, s.reports.len())
+            s.reports.truncate(1)
+            s.reports.push(QueuedReport { item: w.id.clone(), own: [Spot {}], kind: .Stop, request: Request.set_played(s.uid(), w.id, false) })
+            for r in left { s.reports.push(r.clone()) }
+        }
+        // What is at its start already takes no harm, however often it was marked since.
+        w.own.push(Spot { ticks: 0, played: !seen })
+        w.own.push(Spot { ticks: 0, played: seen })
+        for x in w.own { if !w.spots.contains(x) { w.spots.push(x) } }
+        w.own = [Spot { ticks: 0, played: seen }]
+        w.body = Request.report(.Stop, Report { position_ticks: 0, ..r.clone() }).body
+        any = true
+        // What plays again by now has a newer place.
+        if !(s.player.started && s.player.kept_as == w.id) { s.marks.insert(w.id.clone(), Mark { left: 0.0, spots: w.spots.clone() }) }
     }
+    if !any { return }
+    s.prefs.last_words = move next
+    s.outbox.push(.KeepPrefs)
+    s.say_last_words()
+}
+
+/// The line to the server is up again. Before it hears where something was left, it is asked whether the user has
+/// gone on with that elsewhere since.
+fn State.say_last_words(mut s: State) {
+    let (base, uid) = (s.base(), s.uid())
+    for w in s.prefs.last_words {
+        if w.server != base || w.user != uid { continue }
+        let waits = false
+        for r in s.reports { if r.request.body == w.body { waits = true } }
+        if !waits { s.send(.Word(w.clone()), Request.user_data(uid, w.id)) }
+    }
+}
+
+fn State.on_word(mut s: State, w: LastWord, data: UserData) {
+    // What plays now has a newer place. That it was seen to its end before is news all the same.
+    let (plays, news): (bool, bool) = (s.player.started && s.player.kept_as == w.id, false)
+    for x in w.own { if x.played && !data.played { news = true } }
+    if plays && !news { s.drop_word(w.body); return }
+    // What was watched elsewhere has a newer one too, for this app as well.
+    if !data.is_among(w.spots) {
+        if !plays { let _ = s.place_from(w.id, data) }
+        s.drop_word(w.body)
+        return
+    }
+    s.say_word(w)
+}
+
+/// Tells the server a last word, unless it has gone or is among the reports already.
+fn State.say_word(mut s: State, w: LastWord) {
+    let waits = false
+    for x in s.prefs.last_words { if x.body == w.body { waits = true } }
+    for r in s.reports { if r.request.body == w.body { waits = false } }
+    if !waits { return }
+    s.reports.push(QueuedReport { item: w.id.clone(), own: w.own.clone(), kind: .Stop, request: Request { method: "POST", path: "/Sessions/Playing/Stopped", body: w.body.clone() } })
+    if s.reports.len() == 1 { s.send_report() }
+}
+
+/// The oldest report was heard by the server, or failed.
+fn State.on_report(mut s: State, status: i32) {
+    let r = s.reports[0].clone()
+    let heard = status >= 200 && status < 300
+    // One it refuses it would refuse again. With a mark on its way, nobody knows which of the two it takes last.
+    if r.kind == .Stop && (heard || (status >= 400 && status < 500)) && !s.is_marking(r.request.body) { s.drop_word(r.request.body) }
+    s.reports = s.reports.slice(1, s.reports.len())
+    // One without an answer may have arrived all the same.
+    if heard || status < 0 || status >= 500 { s.note_spots(r, heard) }
     s.send_report()
     s.ask_place()
     // The server knows a new position now, or that something was watched to the end.
     if r.kind == .Stop && heard { s.refresh() }
+    if r.kind == .Start && heard { s.say_last_words() }
+    // A stop makes the server think that nothing plays here, even when it was about another title.
+    if r.kind == .Stop && heard && s.reports.is_empty() { s.report_soon() }
 }
 
-/// Whether the server still has to hear something.
-pub fn State.owes_reports(s: State) -> bool { !s.reports.is_empty() }
+/// The server took a report about a title, or perhaps did, and may say so from now on.
+fn State.note_spots(mut s: State, r: QueuedReport, heard: bool) {
+    let newer = false
+    for x in s.reports { if x.item == r.item && x.kind != .Start { newer = true } }
+    // A start leaves the place as it was. But when nothing follows for some minutes, the server puts it to where that was.
+    let (starts, sure) = (r.kind == .Start, heard && r.kind != .Start)
+    // There is no mark when the user marked the title since.
+    if s.marks.lookup(r.item) is .Some(m) { s.marks.insert(r.item.clone(), Mark { left: m.left, heard: if starts { m.heard } else { heard && !newer }, spots: r.tells(m.spots, sure) }) }
+    let (base, uid) = (s.base(), s.uid())
+    for w in mut s.prefs.last_words { if w.id == r.item && w.user == uid && w.server == base && (sure || w.body != r.request.body) { w.spots = r.tells(w.spots, sure) } }
+}
+
+/// Whether a server still has to hear something.
+pub fn State.owes_reports(s: State) -> bool {
+    let farewells = false
+    s.tags.for_each { _, t => if t is .Farewell(_) || t is .Tuning { .. } { farewells = true } }
+    farewells || !s.reports.is_empty()
+}
 
 /// Saves the final position, once.
 fn State.end_report(mut s: State) {
     if !s.player.started { return }
+    // That it was seen to its end the time before is something that this stop doesn't tell.
+    let (base, uid, id) = (s.base(), s.uid(), s.player.kept_as.clone())
+    for w in s.prefs.last_words.clone() { if w.id == id && w.user == uid && w.server == base && w.own.any(|x| x.played) { s.say_word(w) } }
     s.report(.Stop)
     s.player.started = false
+    // That gave back a channel's tuner too. Said twice, it would take it from someone else who watches the channel.
+    s.player.way.source.live_stream_id = .None
     if !s.player.item.keeps_place() { return }
-    let (id, left, watched) = (s.player.item.id.clone(), s.player.left_at(), s.player.is_watched())
+    let (id, title, left, watched) = (s.player.kept_as.clone(), s.player.item.id.clone(), s.player.left_at(), s.player.is_watched())
     s.each_copy(id) { mut d =>
         if watched { d.played = true }
         d.playback_position_ticks = (left * TICKS).to_i64()
     }
+    // Whoever has seen one version has seen the film.
+    if watched && id != title { s.each_copy(title) { mut d => d.played = true } }
 }
 
-/// Gives back the tuner a channel used.
+/// Gives back the tuner of a channel that never started. The server takes it when it is asked how to play one, so an
+/// answer that is still to come is waited for.
 fn State.let_go(mut s: State) {
-    if s.player.way.source.live_stream_id is .Some(id) { s.send(.Ignored, Request.close_live(id)) }
-    s.player.way.source.live_stream_id = .None
+    let given = s.tuner_back()
+    if s.tuning() is .Some(id) { s.tags.insert(id, .Tuning { url: s.base(), token: s.token(), left: move given }) } else { s.go_on_farewell(given) }
+}
+
+/// What gives back the tuner that is there.
+fn State.tuner_back(mut s: State) -> Vec<Job> {
+    let live = std.mem.replace(mut s.player.way.source.live_stream_id, .None)
+    if move live is .Some(id) { [.Http { id: s.new_id(), url: "${s.base()}${Request.close_live(id).path}", request: Request.close_live(id), token: s.token() }] } else { [] }
+}
+
+/// The request that has the server tune in to the channel which is to play, while that is unanswered.
+fn State.tuning(s: State) -> Option<u64> {
+    let (key, found): (u64, Option<u64>) = (s.player.key, .None)
+    if !s.player.is_live() || s.player.ready { return .None }
+    s.tags.for_each { id, t => if t is .Playback(k) && k == key { found = .Some(id) } }
+    found
+}
+
+/// A channel was tuned in to that nobody waits for any more. After its tuner the server hears what is `left`.
+fn State.on_tuned(mut s: State, url: str, token: str, left: Vec<Job>, body: [u8]) {
+    let all: Vec<Job> = []
+    if decoded<Playback>(body) is .Some(r) {
+        for m in r.media_sources { if m.live_stream_id is .Some(id) { all.push(.Http { id: s.new_id(), url: "$url${Request.close_live(id).path}", request: Request.close_live(id), token: token.clone() }) } }
+    }
+    for j in left { all.push(j.clone()) }
+    s.go_on_farewell(all)
 }
 
 /// Ends the playback and goes back to the page behind it.
@@ -767,8 +1085,8 @@ fn State.end_playback(mut s: State) {
     if !s.player.is_open() { return }
     s.end_report()
     s.let_go()
+    s.queue = Queue { repeat: s.repeat_for(s.player.item) }
     s.player = Player {}
-    s.queue = Queue { repeat: s.queue.repeat }
     s.outbox.push(.ClosePlayer)
     s.outbox.push(.KeepPrefs)
 }
@@ -777,7 +1095,7 @@ fn State.end_playback(mut s: State) {
 fn State.restart(mut s: State) {
     let item = s.player.item.clone()
     let way = s.player.way.clone()
-    let how = Choices { version: if s.player.ready { way.source.id.clone() } else { s.player.how.version.clone() }, audio: way.audio, subtitle: way.subtitle }
+    let how = Choices { version: s.player.version(), audio: way.audio, subtitle: way.subtitle }
     let at: Option<f64> = if s.player.place == .Known { .Some(s.player.position) } else { .None }
     s.player.ahead = .None
     // The others wait until it is back.
@@ -785,7 +1103,9 @@ fn State.restart(mut s: State) {
         if s.player.started { s.tell_party("Buffering", false) }
         s.party.awaits = true
     }
+    let paused = s.player.paused
     s.begin(move item, move how, at)
+    s.player.paused = paused
 }
 
 // ---------------------------------------------------------------- user actions
@@ -794,9 +1114,12 @@ fn State.set(mut s: State, name: str, value: str) { s.outbox.push(.Set { name: n
 
 fn State.seek(mut s: State, to: f64) {
     if !s.player.loaded || s.player.is_live() { return }
-    let at = std.num.clamp<f64>(to, 0.0, std.num.max<f64>(s.player.total() - 1.0, 0.0))
+    let at = within(to, s.player.total())
     if s.in_party() { s.ask_party("Seek", "{\"PositionTicks\":${(at * TICKS).to_i64()}}") } else { s.seek_here(at) }
 }
+
+/// The point `to` of something `total` long, which is 0 when nobody knows.
+fn within(to: f64, total: f64) -> f64 { if total <= 0.0 { std.num.max<f64>(to, 0.0) } else { std.num.clamp<f64>(to, 0.0, std.num.max<f64>(total - 1.0, 0.0)) } }
 
 fn State.seek_here(mut s: State, at: f64) {
     s.player.position = at
@@ -830,11 +1153,6 @@ fn Player.added(p: Player, url: str) -> Option<i64> {
 /// Shows a subtitle that isn't in the video's own file, as `slot`: `sid`, or `secondary-sid` for the second.
 fn State.show_subtitle(mut s: State, index: i64, slot: str) {
     let .Some(url) = s.beside_url(index) else { return }
-    // mpv sends the token along with every request, and nobody else may have it.
-    if !url.starts_with("${s.base()}/") {
-        s.toast("This subtitle lies on another site, so it can't be shown.")
-        return
-    }
     if s.player.added(url) is .Some(n) {
         s.set(slot, "$n")
         return
@@ -869,6 +1187,12 @@ fn State.pick_subtitle(mut s: State, index: i64) {
     let own = s.player.way.own_subtitle(index)
     s.set("sid", own)
     if own == "no" { s.show_subtitle(index, "sid") }
+    s.tracks_changed()
+}
+
+/// The server hears of it, and a next episode that was opened already has to be looked at again.
+fn State.tracks_changed(mut s: State) {
+    if s.player.ahead is .Some(a) && s.is_followed_by(a.item) { s.drop_ahead() }
     if s.player.started { s.report(.Progress) }
 }
 
@@ -895,7 +1219,7 @@ fn State.pick_audio(mut s: State, index: i64) {
         return
     }
     if s.player.way.source.track_id(index) is .Some(n) { s.set("aid", "$n") }
-    if s.player.started { s.report(.Progress) }
+    s.tracks_changed()
 }
 
 /// Tells the server soon, but only once for several changes: whoever controls this app sees them there.
@@ -964,11 +1288,20 @@ fn State.let_play(mut s: State, on: bool) {
     if !on || !s.in_party() { s.set("pause", yes(!on)) }
 }
 
+/// To the next title. Whoever does that during the credits has seen this one, however early they start.
+fn State.go_on(mut s: State) {
+    let seen = s.offers_next()
+    for x in s.player.segments { if x.kind == "Outro" && s.player.position >= x.starts() { seen = true } }
+    if seen && s.player.started && !s.in_party() { s.player.position = s.player.total() }
+    s.go_to(true)
+}
+
 pub fn State.control(mut s: State, c: Control) {
     if !(c is .Point(_)) { s.unattended = 0 }
     if s.remote.is_on() { s.steer(c); return }
     if !s.player.is_open() { return }
     if s.player.asks && (c is .Toggle | .Play | .Skip) { s.go_to(true); return }
+    if !s.player.error.is_empty() && (c is .Toggle | .Play) { s.control(.Retry); return }
     // Whatever was pressed, show its effect.
     if !(c is .Point(_) | .Stop) { s.player.controls_until = s.now + CONTROLS_FOR }
     match c {
@@ -981,7 +1314,7 @@ pub fn State.control(mut s: State, c: Control) {
         .Forward => s.seek(s.player.position + s.prefs.forward)
         .Chapter(by) => s.go_chapter(by)
         .Frame(on) => if !s.in_party() { s.outbox.push(.Command([if on { "frame-step" } else { "frame-back-step" }])) }
-        .Scrub(r) => if s.player.loaded && !s.player.is_live() { s.player.scrub = .Some(std.num.clamp<f32>(r, 0.0, 1.0)) }
+        .Scrub(r) => if s.player.loaded && s.player.total() > 0.0 { s.player.scrub = .Some(std.num.clamp<f32>(r, 0.0, 1.0)) }
         .Drop => if s.player.scrub is .Some(r) {
             s.player.scrub = .None
             s.seek(r.to_f64() * s.player.total())
@@ -1057,13 +1390,14 @@ pub fn State.control(mut s: State, c: Control) {
             s.player.declined = true
             s.drop_ahead()
         }
-        .Skip => if s.offers_next() || s.queue.is_before() { s.go_to(true) } else if s.player.segment() is .Some(x) { s.skip_segment(x) }
-        .Next => s.go_to(true)
+        .Skip => if s.offers_next() || s.queue.is_before() { s.go_on() } else if s.player.segment() is .Some(x) { s.skip_segment(x) }
+        .Next => s.go_on()
         // Like a CD player: first back to the start, then to the one before.
         .Previous => if s.player.position > 5.0 || s.player.previous.is_none() { s.seek(0.0) } else { s.go_to(false) }
         .Jump(n) => s.jump(n)
         .Moved => {}
-        .Retry => if s.party.is_on() && !s.party.follows { s.on_party_act(.Follow) } else { s.restart() }
+        // Whoever isn't watching along may have another title on.
+        .Retry => if s.party.is_on() && !s.party.follows && s.player.item.playlist_item_id == .Some(s.party.entry()) { s.on_party_act(.Follow) } else { s.player.paused = false; s.restart() }
         .Stop => s.stop()
     }
 }
@@ -1098,7 +1432,7 @@ pub fn Player.lyric_at(p: Player) -> Option<u64> {
 fn State.tick_player(mut s: State) {
     if !s.player.is_open() { return }
     if s.player.started && s.player.report_at <= s.now { s.report(.Progress) }
-    if s.player.ready && s.player.place != .Known && s.player.place_by <= s.now { s.on_place(s.player.key, .None) }
+    if s.player.ready && s.player.place != .Known && s.player.place_by <= s.now { s.on_place(s.player.key, s.player.kept_as.clone(), .None) }
     if !s.player.shows_controls(s.now) { s.player.point = .None }
     if s.player.is_busy() {
         if s.player.busy_since.is_none() { s.player.busy_since = .Some(s.now) }

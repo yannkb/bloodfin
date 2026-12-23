@@ -40,7 +40,7 @@ fn deck_title(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         v.col("words", ui.Box { gap: 0.0 }) { mut v =>
             fill_line(mut v, "title", if p.is_open() { p.item.card_title() } else { "Nothing is playing" }, 13.0, ui.FACE_SEMIBOLD, TEXT)
             let by = p.item.card_detail()
-            if p.is_open() && !by.is_empty() { fill_line(mut v, "detail", by, 12.0, ui.FACE_REGULAR, MUTED) }
+            if !p.error.is_empty() { fill_line(mut v, "error", p.error, 12.0, ui.FACE_REGULAR, BAD) } else if p.is_open() && !by.is_empty() { fill_line(mut v, "detail", by, 12.0, ui.FACE_REGULAR, MUTED) }
             if s.remote.is_on() { fill_line(mut v, "where", "on ${s.remote.name}", 11.0, ui.FACE_MEDIUM, ACCENT_HOVER) }
         }
     }

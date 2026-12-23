@@ -42,7 +42,9 @@ pub const STATS: [str; 12] = [
 ]
 priv const STATS_ID: u64 = 1
 
-priv const DEFAULTS: [str; 14] = [
+priv const DEFAULTS: [str; 15] = [
+    // The addresses it opens hold the key of the account.
+    "tls-verify=yes",
     "vo=libmpv", "hwdec=auto-safe", "idle=yes", "terminal=no", "osc=no", "osd-level=0",
     "input-default-bindings=no", "load-scripts=no", "ytdl=no", "sub-auto=no", "audio-client-name=Bloodfin",
     // The next file is opened as soon as this one is fully read, so music has no gaps.

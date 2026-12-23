@@ -4,6 +4,7 @@
 // Everything arrives in one queue, oldest first, which the UI thread empties. Pictures are decoded before
 // they get there, so that a page full of posters never holds up a frame.
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 
@@ -14,6 +15,7 @@
 @property int32_t status;
 @property uint32_t w, h;
 @property NSData *body;
+@property NSString *from; // the address that answered, when that isn't the one asked
 @end
 @implementation JfReply
 @end
@@ -23,18 +25,27 @@ static NSMutableArray<JfReply *> *replies;                        // finished, o
 static NSMutableDictionary<NSNumber *, NSURLSessionTask *> *live; // by request id
 static JfReply *current;                                          // between `next` and `take`
 
-static void finish(uint64_t ident, int32_t status, NSData *body, uint32_t w, uint32_t h) {
-    JfReply *r = [JfReply new];
-    r.ident = ident;
-    r.status = status;
-    r.w = w;
-    r.h = h;
-    r.body = body ?: NSData.data;
+static void put(JfReply *r) {
     @synchronized(replies) {
-        [live removeObjectForKey:@(ident)];
+        [live removeObjectForKey:@(r.ident)];
         [replies addObject:r];
     }
     jf_wake();
+}
+
+static JfReply *reply(uint64_t ident, int32_t status, NSData *body) {
+    JfReply *r = [JfReply new];
+    r.ident = ident;
+    r.status = status;
+    r.body = body ?: NSData.data;
+    return r;
+}
+
+static void finish(uint64_t ident, int32_t status, NSData *body, uint32_t w, uint32_t h) {
+    JfReply *r = reply(ident, status, body);
+    r.w = w;
+    r.h = h;
+    put(r);
 }
 
 static void finish_error(uint64_t ident, NSError *err) { finish(ident, (int32_t)(err.code < 0 ? err.code : NSURLErrorUnknown), nil, 0, 0); }
@@ -44,24 +55,54 @@ static void finish_error(uint64_t ident, NSError *err) { finish(ident, (int32_t)
 @interface JfDownload : NSObject <NSURLSessionDownloadDelegate>
 @property NSMutableDictionary<NSNumber *, NSString *> *to;        // by request id
 @property NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *far;
+@property NSMutableDictionary<NSNumber *, NSData *> *rest;        // how to go on with one that broke off
 @end
+
+/// Moves a file into the folder of `to`, to that name or else the next one that is free. Its path then, or nil.
+static NSString *settle(NSURL *at, NSString *to) {
+    NSError *err;
+    // Whatever opens it should know that it came from outside.
+    [at setResourceValue:@{ (__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeOtherDownload, (__bridge NSString *)kLSQuarantineAgentNameKey: @"Bloodfin" }
+                  forKey:NSURLQuarantinePropertiesKey error:nil];
+    NSString *end = to.pathExtension.length ? [@"." stringByAppendingString:to.pathExtension] : @"", *head = [to substringToIndex:to.length - end.length];
+    for (int n = 1; n < 1000; n++) {
+        NSString *path = n == 1 ? to : [NSString stringWithFormat:@"%@ %d%@", head, n, end];
+        if ([NSFileManager.defaultManager moveItemAtURL:at toURL:[NSURL fileURLWithPath:path] error:&err]) return path;
+        if (err.code != NSFileWriteFileExistsError) return nil;
+    }
+    return nil;
+}
+
 @implementation JfDownload
 - (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didWriteData:(int64_t)n totalBytesWritten:(int64_t)done totalBytesExpectedToWrite:(int64_t)all {
-    @synchronized(replies) { self.far[@(t.taskDescription.longLongValue)] = @[ @(done), @(all) ]; }
+    uint64_t ident = (uint64_t)t.taskDescription.longLongValue;
+    NSString *to;
+    BOOL first;
+    @synchronized(replies) {
+        first = !self.far[@(ident)];
+        self.far[@(ident)] = @[ @(done), @(all) ];
+        to = self.to[@(ident)];
+    }
+    if (!first || all <= 0) return;
+    // Now that its size is known: a full disk harms more than this app.
+    NSData *dir = [to.stringByDeletingLastPathComponent dataUsingEncoding:NSUTF8StringEncoding];
+    double room = jf_free_space(dir.bytes, dir.length);
+    if (room == 0 || (double)(all - done) + JF_SPARE_ROOM < room) return;
+    [t cancelByProducingResumeData:^(NSData *rest) { @synchronized(replies) { self.rest[@(ident)] = rest; } }];
+    finish(ident, JF_NO_ROOM, nil, 0, 0);
 }
 - (void)URLSession:(NSURLSession *)s downloadTask:(NSURLSessionDownloadTask *)t didFinishDownloadingToURL:(NSURL *)at {
     uint64_t ident = (uint64_t)t.taskDescription.longLongValue;
     int32_t status = (int32_t)((NSHTTPURLResponse *)t.response).statusCode;
+    if (status < 200 || status >= 300) { finish(ident, status, nil, 0, 0); return; }
     NSString *to;
     @synchronized(replies) { to = self.to[@(ident)]; }
-    NSString *size = [NSString stringWithFormat:@"%lld", t.countOfBytesReceived];
+    NSNumber *size;
+    [at getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
     // The file is gone when this returns, so it is moved here.
-    if (status >= 200 && status < 300) {
-        NSError *err;
-        [NSFileManager.defaultManager removeItemAtPath:to error:nil];
-        if (![NSFileManager.defaultManager moveItemAtURL:at toURL:[NSURL fileURLWithPath:to] error:&err]) status = JF_DISK_ERROR;
-    }
-    finish(ident, status, [size dataUsingEncoding:NSUTF8StringEncoding], 0, 0);
+    NSString *path = settle(at, to);
+    if (!path) { finish(ident, JF_DISK_ERROR, nil, 0, 0); return; }
+    finish(ident, status, [[NSString stringWithFormat:@"%@\n%@", size, path] dataUsingEncoding:NSUTF8StringEncoding], 0, 0);
 }
 - (void)URLSession:(NSURLSession *)s task:(NSURLSessionTask *)t didCompleteWithError:(NSError *)err {
     uint64_t ident = (uint64_t)t.taskDescription.longLongValue;
@@ -69,6 +110,7 @@ static void finish_error(uint64_t ident, NSError *err) { finish(ident, (int32_t)
         [self.to removeObjectForKey:@(ident)];
         [self.far removeObjectForKey:@(ident)];
         [live removeObjectForKey:@(ident)];
+        if (err.code != NSURLErrorCancelled) self.rest[@(ident)] = err.userInfo[NSURLSessionDownloadTaskResumeData];
     }
     if (err && err.code != NSURLErrorCancelled) finish_error(ident, err);
 }
@@ -99,7 +141,10 @@ static void setup(void) {
         files = [JfDownload new];
         files.to = [NSMutableDictionary dictionary];
         files.far = [NSMutableDictionary dictionary];
+        files.rest = [NSMutableDictionary dictionary];
         c = config();
+        // The server's disk may be busy with something else.
+        c.timeoutIntervalForRequest = 120;
         c.timeoutIntervalForResource = 24 * 3600;
         downloads = [NSURLSession sessionWithConfiguration:c delegate:files delegateQueue:nil];
     });
@@ -127,29 +172,37 @@ static void start(uint64_t ident, NSURLSessionTask *t) {
 }
 
 void jf_http_start(uint64_t ident, const uint8_t *method, size_t method_len, const uint8_t *url, size_t url_len,
-    const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len) {
+    const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len, uint32_t seconds) {
     @autoreleasepool {
         setup();
         NSMutableURLRequest *r = request(url, url_len, headers, headers_len, @[ @"https", @"http" ]);
         if (!r) { finish(ident, (int32_t)NSURLErrorBadURL, nil, 0, 0); return; }
         r.HTTPMethod = text(method, method_len);
+        r.timeoutInterval = seconds;
         if (body_len) r.HTTPBody = [NSData dataWithBytes:body length:body_len];
         start(ident, [api dataTaskWithRequest:r completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
             if (err.code == NSURLErrorCancelled) {
                 @synchronized(replies) { [live removeObjectForKey:@(ident)]; }
                 return;
             }
-            if (err) finish_error(ident, err);
-            else finish(ident, (int32_t)((NSHTTPURLResponse *)resp).statusCode, data, 0, 0);
+            if (err) { finish_error(ident, err); return; }
+            JfReply *one = reply(ident, (int32_t)((NSHTTPURLResponse *)resp).statusCode, data);
+            if (![resp.URL isEqual:r.URL]) one.from = resp.URL.absoluteString;
+            put(one);
         }]);
     }
 }
 
 // --- Pictures
 
+// Unpacked a picture takes four bytes for each point. No poster or photo has more points than this.
+static const double MOST_POINTS = 100e6;
+
 static CGImageRef open_image(NSData *data) {
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!src) return NULL;
+    NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+    if ([about[(__bridge id)kCGImagePropertyPixelWidth] doubleValue] * [about[(__bridge id)kCGImagePropertyPixelHeight] doubleValue] > MOST_POINTS) { CFRelease(src); return NULL; }
     CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, (__bridge CFDictionaryRef)@{ (__bridge id)kCGImageSourceShouldCache: @NO });
     CFRelease(src);
     return img;
@@ -206,7 +259,7 @@ static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
         }
         int32_t status = (int32_t)((NSHTTPURLResponse *)resp).statusCode;
         if (err) finish_error(ident, err);
-        else if (status != 200) finish(ident, status, nil, 0, 0);
+        else if (status < 200 || status >= 300) finish(ident, status, nil, 0, 0);
         else @autoreleasepool { done(data); }
     }]);
 }
@@ -275,16 +328,50 @@ void jf_sheets_drop(void) {
 
 // --- Downloads
 
+static void go_on(uint64_t ident, NSURLSessionDownloadTask *t) {
+    t.taskDescription = [NSString stringWithFormat:@"%llu", ident];
+    start(ident, t);
+}
+
 void jf_download_start(uint64_t ident, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, const uint8_t *path, size_t path_len) {
     @autoreleasepool {
         setup();
-        NSURLRequest *r = request(url, url_len, headers, headers_len, @[ @"https", @"http" ]);
+        NSMutableURLRequest *r = request(url, url_len, headers, headers_len, @[ @"https", @"http" ]);
         if (!r) { finish(ident, (int32_t)NSURLErrorBadURL, nil, 0, 0); return; }
-        NSURLSessionDownloadTask *t = [downloads downloadTaskWithRequest:r];
-        t.taskDescription = [NSString stringWithFormat:@"%llu", ident];
-        @synchronized(replies) { files.to[@(ident)] = text(path, path_len); }
-        start(ident, t);
+        NSString *to = text(path, path_len);
+        // Better said now than when all of it is there.
+        if (![NSFileManager.defaultManager createDirectoryAtPath:to.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]) { finish(ident, JF_DISK_ERROR, nil, 0, 0); return; }
+        BOOL some;
+        @synchronized(replies) {
+            files.to[@(ident)] = to;
+            some = files.rest[@(ident)] != nil;
+        }
+        if (!some) { go_on(ident, [downloads downloadTaskWithRequest:r]); return; }
+        // An answer such as "busy" would cost what is there of it, so one byte is asked for first.
+        [r setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
+        r.timeoutInterval = downloads.configuration.timeoutIntervalForRequest;
+        fetch(ident, r, ^(NSData *data) {
+            NSData *rest;
+            @synchronized(replies) {
+                rest = files.rest[@(ident)];
+                [files.rest removeObjectForKey:@(ident)];
+            }
+            // Or it was forgotten meanwhile.
+            if (rest) go_on(ident, [downloads downloadTaskWithResumeData:rest]);
+        });
     }
+}
+
+void jf_download_forget(uint64_t ident) {
+    setup();
+    jf_http_cancel(ident);
+    NSData *rest;
+    @synchronized(replies) {
+        rest = files.rest[@(ident)];
+        [files.rest removeObjectForKey:@(ident)];
+    }
+    // What is there of it lies in a file of the system's, which goes with its task.
+    if (rest) [[downloads downloadTaskWithResumeData:rest] cancel];
 }
 
 int32_t jf_download_far(uint64_t ident, double *done, double *all) {
@@ -367,6 +454,13 @@ uint64_t jf_http_next(int32_t *status, uint64_t *len, uint32_t *w, uint32_t *h) 
     *w = current.w;
     *h = current.h;
     return current.ident;
+}
+
+size_t jf_http_from(uint8_t *dst, size_t cap) {
+    NSData *from = [current.from dataUsingEncoding:NSUTF8StringEncoding];
+    if (from.length > cap) return 0;
+    [from getBytes:dst length:cap];
+    return from.length;
 }
 
 void jf_http_take(uint8_t *dst, size_t cap) {

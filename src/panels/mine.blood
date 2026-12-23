@@ -25,11 +25,7 @@ fn State.profile_rows(s: State, p: Panel) -> Vec<Row> {
         Row.Line(Line { title: p.str("user.Name"), detail: if s.me.policy.is_administrator { "Administrator of ${s.server_name()}" } else { "On ${s.server_name()}" }, symbol: "person.fill", picture: portrait(id, p.str("user.PrimaryImageTag"), 160) })
         Row.Buttons(picture_buttons(id, !p.str("user.PrimaryImageTag").is_empty()))
         Row.Head("Password")
-        Row.Buttons([knob(if has { "Change the Password" } else { "Set a Password" }, "key", Msg.Ask(Question {
-            title: if has { "Change your password" } else { "Set a password" }, label: "Change"
-            blanks: if has { [Blank { label: "Current password", kind: .Secret }, Blank { label: "New password", kind: .Secret }] } else { [Blank { label: "New password", kind: .Secret }] }
-            then: [call("POST", "/Users/Password?userId=$id", "Your password was changed.", if has { "{\"CurrentPw\":\"{0}\",\"NewPw\":\"{1}\"}" } else { "{\"CurrentPw\":\"\",\"NewPw\":\"{0}\"}" })]
-        }))])
+        Row.Buttons([own_password(id, has)])
         Row.Head("Quick Connect"), Row.Note("Another device shows a code when it wants to sign in as you. Type that code here.")
         Row.Buttons([knob("Approve a Device", "checkmark.shield", ask_text("Approve a device", "Only approve a code you see on a device of yours.", "Approve", "Code", "", Msg.Call(Call { requests: [Request { method: "POST", path: "/QuickConnect/Authorize?userId=$id&code={0}" }], said: "The device is signed in.", missing: "No device shows this code." })))])
         Row.Head("Accounts"),
@@ -44,7 +40,19 @@ fn State.profile_rows(s: State, p: Panel) -> Vec<Row> {
     out
 }
 
+/// Changing the user's own password: the server wants to see the old one.
+fn own_password(id: str, has: bool) -> Knob {
+    knob(if has { "Change the Password" } else { "Set a Password" }, "key", Msg.Ask(Question {
+        title: if has { "Change your password" } else { "Set a password" }, label: "Change"
+        blanks: if has { [Blank { label: "Current password", kind: .Secret }, Blank { label: "New password", kind: .Secret }] } else { [Blank { label: "New password", kind: .Secret }] }
+        then: [call("POST", "/Users/Password?userId=$id", "Your password was changed.", if has { "{\"CurrentPw\":\"{0}\",\"NewPw\":\"{1}\"}" } else { "{\"CurrentPw\":\"\",\"NewPw\":\"{0}\"}" })]
+    }))
+}
+
 // ---------------------------------------------------------------- home screen
+
+/// Where the server keeps the parts of the home screen, but for their numbers.
+const HOME_PART: str = "prefs.CustomPrefs.homesection"
 
 const HOME_PARTS: [(str, str); 9] = [
     ("none", "Nothing"), ("resume", "Continue Watching"), ("resumeaudio", "Continue Listening"), ("nextup", "Next Up"), ("latestmedia", "Latest in each library"), ("smalllibrarytiles", "Libraries"), ("livetv", "Live TV")
@@ -74,7 +82,7 @@ fn State.home_screen_rows(s: State, p: Panel) -> Vec<Row> {
     let out: Vec<Row> = [Row.Head("Order"), Row.Note("Other Jellyfin apps follow this order too.")]
     let now = s.home_parts()
     for i in 0..7u64 {
-        let path = "prefs.CustomPrefs.homesection$i"
+        let path = "$HOME_PART$i"
         let v = p.str(path)
         out.push(field_row(path, "Part ${i + 1}", "", .Pick { now: if v.is_empty() { if i < now.len() { now[i].clone() } else { "none" } } else { v }, of: [(a.clone(), b.clone()) for (a, b) in HOME_PARTS], how: .Text }))
     }

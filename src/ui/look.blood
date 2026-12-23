@@ -77,6 +77,8 @@ struct IconLook {
     up: bool = false
     /// ... and grows to the left, for controls at the right edge.
     left: bool = false
+    /// Its menu is open, which the tooltip would stick out of.
+    open: bool = false
 }
 
 /// A round button showing an SF Symbol. `help` names it for VoiceOver and in its tooltip.
@@ -91,7 +93,7 @@ fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, help: str, o: IconLoo
         // Without a symbol the caller draws something over it.
         v.col("art", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => if !symbol.is_empty() { icon(mut v, "icon", symbol, o.size, if o.on { ACCENT } else { TEXT }) } }
         v.decorative()
-        if v.is_hovered(id) { tooltip(mut v, help, o) }
+        if v.is_hovered(id) && !o.open { tooltip(mut v, help, o) }
     }
 }
 

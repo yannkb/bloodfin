@@ -64,6 +64,9 @@ pub struct Look { sort: SortBy = .Name, backwards: bool = false, layout: Layout 
 
 // ---------------------------------------------------------------- lists
 
+/// How many a list in a random order has at most: it comes in one piece.
+const RANDOM_MOST: u64 = 1000
+
 /// What a list shows.
 @derive(Eq, Show)
 pub struct Filter {
@@ -97,6 +100,29 @@ fn Filter.conditions(f: Filter) -> Vec<(str, str)> {
         if !known { out.push((name.clone(), value.clone())) }
     }
     out
+}
+
+fn Filter.is_random(f: Filter) -> bool { f.order.is_empty() && f.look.sort == .Random }
+
+/// Whether it is about all there is where it looks.
+fn Filter.is_whole(f: Filter) -> bool { f.only.is_empty() && f.letter.is_empty() && f.fixed.is_empty() }
+
+/// Whether what it lists plays as it is, and not what is in it.
+fn Filter.is_single(f: Filter) -> bool { among(["Movie", "Audio", "Episode", "Video", "MusicVideo"], f.types) }
+
+/// How many of these it wouldn't list any more, since the user marked them. The server counts without them.
+fn Filter.gone(f: Filter, items: Vec<Item>) -> u64 {
+    let all = [v.clone() for (_, v) in f.only]
+    for (name, v) in f.fixed { if name == "isFavorite" && v == "true" { all.push("IsFavorite") } }
+    for (name, v) in f.only { if name == "isFavorite" && v == "true" { all.push("IsFavorite") } }
+    let n: u64 = 0
+    for i in items {
+        let d = i.user_data
+        let out = false
+        for v in all { if match v { "IsUnplayed" => d.played, "IsPlayed" => !d.played, "IsFavorite" => !d.is_favorite, "IsResumable" => d.playback_position_ticks == 0, _ => false } { out = true } }
+        if out { n += 1 }
+    }
+    n
 }
 
 pub fn Filter.has(f: Filter, name: str, value: str) -> bool {
@@ -275,9 +301,9 @@ fn State.open_library(mut s: State, v: Item, side: str) {
 fn State.load_page(mut s: State, ix: u64) {
     let side = s.pages[ix].side.clone()
     if is_list(side) { s.load_grid(ix, 0); return }
+    if side == "guide" { s.load_guide(ix); return }
     s.pages[ix].error = ""
     s.pages[ix].loading = true
-    if side == "guide" { s.load_guide(ix); return }
     let key = s.pages[ix].key
     s.pages[ix].waiting = s.ask_shelves(key, s.shelves_of(s.pages[ix]), false, true)
     let (uid, parent) = (s.uid(), s.pages[ix].library.id.clone())
@@ -505,6 +531,30 @@ fn State.on_shelf(mut s: State, page: u64, key: str, body: [u8]) -> bool {
     }
     true
 }
+
+/// A shelf couldn't be had. It loses its place unless there is something in it, so that it is asked for again.
+fn State.fail_shelf(mut s: State, page: u64, key: str, status: i32, why: str) {
+    // Nobody misses what the server keeps from this account or doesn't know.
+    let missed = status != 401 && status != 403 && status != 404
+    if page == 0 {
+        drop_empty(mut s.home.shelves, key)
+        s.home.loaded = true
+        if missed { s.fail_page(.Home, 0, why); s.toast(why) }
+        return
+    }
+    let .Some(ix) = s.page_index(page) else { return }
+    drop_empty(mut s.pages[ix].shelves, key)
+    s.pages[ix].waiting -= std.num.min<u64>(s.pages[ix].waiting, 1)
+    if s.pages[ix].kind != .Grid {
+        // A page about a title works without them, but not as usual when the line is down.
+        if status < 0 { s.toast(why) }
+        return
+    }
+    if missed || s.pages[ix].waiting == 0 { s.fail_page(.Grid, page, why) }
+    if missed { s.toast(why) }
+}
+
+fn drop_empty(mut all: Vec<Shelf>, key: str) { if shelf_in(all, key) is .Some(n) && all[n].items.is_empty() { let _ = try all.remove(n) } }
 
 /// Suggestions in groups, each with its reason.
 fn State.on_advice(mut s: State, page: u64, body: [u8]) {

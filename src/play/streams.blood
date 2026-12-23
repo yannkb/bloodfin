@@ -81,6 +81,11 @@ pub fn Request.close_live(id: str) -> Request { Request { method: "POST", path: 
 /// Where the user left an item, and whether they saw it to the end.
 pub fn Request.user_data(uid: str, id: str) -> Request { Request.get("/UserItems/$id/UserData", [("userId", uid.clone())]) }
 
+/// The first of the episodes from this one on. For a version its season doesn't list, that is the one it does.
+pub fn Request.listed(uid: str, series: str, episode: str) -> Request {
+    Request.get("/Shows/$series/Episodes", [("userId", uid.clone()), ("startItemId", episode.clone()), ("limit", "1")])
+}
+
 pub fn Request.segments(id: str) -> Request { Request { path: "/MediaSegments/$id" } }
 
 /// Where playback stands, for the server's "now playing" and resume point.
@@ -112,12 +117,13 @@ pub fn Request.report(kind: ReportKind, r: Report) -> Request {
     Request.post(match kind { .Start => "/Sessions/Playing", .Progress => "/Sessions/Playing/Progress", .Stop => "/Sessions/Playing/Stopped" }, r)
 }
 
-/// The file itself, byte for byte.
-pub fn direct_url(server: str, item: Item, source: Source, play_session: str) -> str {
+/// The file itself, byte for byte. The key is part of the address: mpv would send a header to every other site a
+/// file or a list of channels names, too.
+pub fn direct_url(server: str, token: str, item: Item, source: Source, play_session: str) -> str {
     let kind = if item.is_music() { "Audio" } else { "Videos" }
     let path = with_query("/$kind/${item.id}/stream", [
         ("static", "true"), ("mediaSourceId", source.id.clone()), ("playSessionId", play_session.clone()), ("tag", (source.etag ?? "").clone())
-        ("liveStreamId", (source.live_stream_id ?? "").clone())
+        ("liveStreamId", (source.live_stream_id ?? "").clone()), ("ApiKey", token.clone())
     ])
     "$server$path"
 }
@@ -134,6 +140,9 @@ pub struct Choices {
     subtitle: Option<i64> = .None
 }
 
+/// What the server keeps the place under: each version of a film is a title of its own there.
+fn place_id(item: Item, how: Choices) -> str { if how.version.is_empty() { item.id.clone() } else { how.version.clone() } }
+
 /// The server's answer: which file, and from where.
 @derive(Eq)
 pub struct Way {
@@ -146,8 +155,9 @@ pub struct Way {
     subtitle: Option<i64> = .None
 }
 
-/// Reads the server's answer, or says why it can't be played.
-pub fn read_way(body: [u8], server: str, item: Item, how: Choices) -> Result<Way, str> {
+/// Reads the server's answer, or says why it can't be played. Where no version was chosen it is one with the name
+/// `like`, else the title's own.
+pub fn read_way(body: [u8], server: str, token: str, item: Item, how: Choices, like: str = "") -> Result<Way, str> {
     let .Some(r) = decoded<Playback>(body) else { return .Err(problem(UNREADABLE)) }
     if r.media_sources.is_empty() || r.error_code.is_some() {
         return .Err(match r.error_code ?? "" {
@@ -157,6 +167,8 @@ pub fn read_way(body: [u8], server: str, item: Item, how: Choices) -> Result<Way
         })
     }
     let source = r.media_sources[0].clone()
+    for m in r.media_sources { if m.id == item.id { source = m.clone() } }
+    if !like.is_empty() && how.version.is_empty() { for m in r.media_sources { if m.name == .Some(like.clone()) { source = m.clone() } } }
     for m in r.media_sources { if m.id == how.version { source = m.clone() } }
     let session = (r.play_session_id ?? "").clone()
     let w = Way { session: session.clone(), audio: how.audio, subtitle: .Some(how.subtitle ?? source.default_subtitle_stream_index ?? -1) }
@@ -166,7 +178,7 @@ pub fn read_way(body: [u8], server: str, item: Item, how: Choices) -> Result<Way
         // The server repeats this device's name and the like in it as they are.
         w.url = "$server${path.replace(" ", "%20")}"
     } else {
-        w.url = direct_url(server, item, source, session)
+        w.url = direct_url(server, token, item, source, session)
     }
     w.source = move source
     .Ok(move w)
@@ -228,8 +240,10 @@ pub fn Item.preview(i: Item, source: str, at: f64) -> Option<Preview> {
     let pick: Option<Previews> = .None
     sizes.for_each { _, p => if pick is .Some(q) { if p.width < q.width { pick = .Some(p) } } else { pick = .Some(p) } }
     let .Some(p) = pick else { return .None }
+    // Larger than any real one, a sheet would be more than this app can count or hold.
+    for n in [p.width, p.height, p.tile_width, p.tile_height] { if n == 0 || n > 4096 { return .None } }
     let sheet = p.tile_width * p.tile_height
-    if p.interval == 0 || sheet == 0 || p.thumbnail_count == 0 { return .None }
+    if p.interval == 0 || p.thumbnail_count == 0 { return .None }
     let n = std.num.min<u32>((std.num.max<f64>(at, 0.0) * 1000.0).to_u64().to_u32() / p.interval, p.thumbnail_count - 1)
     let cell = n % sheet
     .Some(Preview {

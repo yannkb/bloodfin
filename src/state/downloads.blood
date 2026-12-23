@@ -32,12 +32,14 @@ fn State.download(mut s: State, id: str) {
 }
 
 fn State.fetch_file(mut s: State, i: Item, open: bool) {
-    for d in mut s.downloads {
-        if d.item.id != i.id || d.how == .Failed { continue }
-        // It is there or on its way already.
-        if open && d.how == .Done { s.outbox.push(.OpenFile { path: d.path.clone(), in_finder: false }) }
-        if open { d.open = true }
-        return
+    for n in 0..s.downloads.len() {
+        if s.downloads[n].item.id != i.id { continue }
+        let d = s.downloads[n].clone()
+        if d.how == .Waiting || d.how == .Running { if open { s.downloads[n].open = true }; return }
+        if d.how == .Done && open { s.open_file(d.path); return }
+        // It failed, or is wanted once more.
+        s.drop_download(d.id)
+        break
     }
     if open { s.say("Opening “${i.name}”") }
     let id = s.new_id()
@@ -45,9 +47,15 @@ fn State.fetch_file(mut s: State, i: Item, open: bool) {
     s.next_download()
 }
 
+/// Whether the file of this title has come.
+fn State.has_file(s: State, id: str) -> bool {
+    for d in s.downloads { if d.item.id == id && d.how == .Done { return true } }
+    false
+}
+
 /// What to call the file: as on the server where that is known.
 pub fn file_name(i: Item) -> str {
-    let on_server = if i.path is .Some(p) { last_piece(p.replace("\\", "/"), "/") } else if !i.media_sources.is_empty() { "" } else { "" }
+    let on_server = if i.path is .Some(p) { last_piece(p.replace("\\", "/"), "/") } else { "" }
     if !on_server.is_empty() { return safe_name(on_server) }
     let end = i.container ?? (if i.media_sources.is_empty() { "" } else { (i.media_sources[0].container ?? "").clone() })
     let name = if i.is("Episode") { together([(i.series_name ?? "").clone(), i.episode_code(), i.name.clone()]).replace(" · ", " - ") } else if i.is("Audio") { together([i.artists(), i.name.clone()]).replace(" · ", " - ") } else { i.name.clone() }
@@ -60,6 +68,30 @@ pub fn file_name(i: Item) -> str {
 fn safe_name(s: str) -> str {
     let t = s.replace("/", "-").replace(":", "-").replace("\u{0}", "")
     if t.starts_with(".") { "_$t" } else if t.is_empty() { "Download" } else { t }
+}
+
+/// Files that only have something to show, by the ends of their names. Anything else may be a program: macOS
+/// runs a file called `Book.terminal`.
+const HARMLESS: [str; 52] = [
+    "epub", "pdf", "mobi", "azw", "azw3", "cbz", "cbr", "cb7", "cbt", "fb2", "txt", "mkv", "mk3d", "mp4", "m4v", "mov", "avi", "webm", "ts", "m2ts", "mts", "mpg", "mpeg", "wmv", "flv", "ogv", "vob", "3gp"
+    "mp3", "flac", "m4a", "m4b", "aac", "ac3", "ogg", "oga", "opus", "wav", "wma", "aif", "aiff", "ape", "jpg", "jpeg", "png", "gif", "webp", "heic", "avif", "tif", "tiff", "bmp",
+]
+
+/// Opens a file in the app the Mac has for it, or shows where it lies when it isn't one just to look at.
+fn State.open_file(mut s: State, path: str) {
+    let end: str = last_piece(last_piece(path, "/"), ".")
+    s.outbox.push(.OpenFile { path: path.clone(), in_finder: !among(HARMLESS, end.lower()) })
+}
+
+/// A file that was fetched isn't where it was any more.
+fn State.lost_file(mut s: State, path: str) {
+    for d in s.downloads {
+        if d.path != path || d.how != .Done { continue }
+        let gone = d.clone()
+        s.drop_download(gone.id)
+        if gone.open { s.fetch_file(gone.item, true) } else { s.toast("“${gone.name}” is no longer in the Downloads folder.") }
+        return
+    }
 }
 
 /// Starts the next one when none is under way.
@@ -76,30 +108,59 @@ fn State.next_download(mut s: State) {
     }
 }
 
-/// A download ended with a file of `size` bytes, or else there is a reason.
-fn State.on_fetched(mut s: State, id: u64, why: str, size: f64) {
+/// A download ended. `said` is the size of the file and where it lies, unless there is a reason `why` there is none.
+fn State.on_fetched(mut s: State, id: u64, why: str, said: str) {
     for n in 0..s.downloads.len() {
         if s.downloads[n].id != id { continue }
         s.downloads[n].how = if why.is_empty() { .Done } else { .Failed }
         s.downloads[n].why = why.clone()
-        if why.is_empty() { s.downloads[n].all = size; s.downloads[n].done = size }
+        if (try said.split_once("\n")) is .Ok(x) {
+            let size = (try std.num.parse_f64(x.before)).ok() ?? 0.0
+            s.downloads[n].all = size
+            s.downloads[n].done = size
+            s.downloads[n].path = x.after.clone()
+        }
         let d = s.downloads[n].clone()
-        if why.is_empty() {
-            if d.open { s.outbox.push(.OpenFile { path: d.path.clone(), in_finder: false }) } else { s.fetched += 1 }
-            // One word at the end does for many.
-            if s.fetched > 0 && s.fetched_part().is_none() {
-                s.say(if s.fetched == 1 { "Downloaded “${d.item.name}”" } else { "Downloaded ${s.fetched} files" })
-                s.fetched = 0
-            }
-        } else { s.toast("“${d.item.name}” couldn't be downloaded. $why") }
+        if !why.is_empty() { s.toast("“${d.item.name}” couldn't be downloaded. $why") }
+        else if d.open { s.open_file(d.path) }
+        else { s.fetched.push(d.item.name.clone()) }
     }
+    s.tell_fetched()
     s.next_download()
+}
+
+/// Says what is there, once for all of them.
+fn State.tell_fetched(mut s: State) {
+    if s.fetched.is_empty() || s.fetched_part().is_some() { return }
+    s.say(if s.fetched.len() == 1 { "Downloaded “${s.fetched[0]}”" } else { "Downloaded ${s.fetched.len()} files" })
+    s.fetched = []
 }
 
 /// Takes one off the list, stopping it when it is under way. A file that is there stays.
 fn State.drop_download(mut s: State, id: u64) {
-    for d in s.downloads { if d.id == id && d.how == .Running { let _ = s.tags.remove(id); s.outbox.push(.Cancel(id)) } }
+    for d in s.downloads { if d.id == id && d.how != .Done { let _ = s.tags.remove(id); s.outbox.push(.Forget(id)) } }
     s.downloads = [d.clone() for d in s.downloads if d.id != id]
+    s.tell_fetched()
+    s.next_download()
+}
+
+/// Tries one again that failed. It goes on where it broke off.
+fn State.again_download(mut s: State, id: u64) {
+    let (base, token) = (s.base(), s.token())
+    for n in 0..s.downloads.len() {
+        let d = s.downloads[n].clone()
+        if d.id != id || d.how != .Failed { continue }
+        d.how = .Waiting
+        d.why = ""
+        // Whoever signed in anew has another token, and with that it can only start over.
+        if d.url.starts_with("$base/") && d.token != token {
+            s.outbox.push(.Forget(id))
+            d.id = s.new_id()
+            d.token = token.clone()
+            d.done = 0.0
+        }
+        s.downloads[n] = move d
+    }
     s.next_download()
 }
 
@@ -132,6 +193,18 @@ fn State.on_far(mut s: State, id: u64, done: f64, all: f64) -> bool {
         return was != now
     }
     false
+}
+
+/// How many of them the list under their button shows at most.
+pub const DOWNLOADS_SHOWN: u64 = 100
+
+/// Their places in the order the list shows them: the one under way, those that failed, those to come, and then what
+/// is there, the newest first.
+pub fn State.downloads_in_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for how in [Loading.Running, .Failed, .Waiting] { for n in 0..s.downloads.len() { if s.downloads[n].how == how { out.push(n) } } }
+    for n in 0..s.downloads.len() { let k = s.downloads.len() - 1 - n; if s.downloads[k].how == .Done { out.push(k) } }
+    out
 }
 
 fn Download.percent(d: Download) -> u64 { part_of(d.done, d.all) }

@@ -40,7 +40,7 @@ fn panel_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
 }
 
 /// Whether the bar with Save shows: something was changed, or the page makes something new.
-fn Panel.asks_to_save(p: Panel) -> bool { !p.changed.is_empty() || p.name.starts_with("new-") }
+fn Panel.asks_to_save(p: Panel) -> bool { !p.changed.is_empty() || p.saving || p.name.starts_with("new-") }
 
 // ---------------------------------------------------------------- the list at the side
 
@@ -434,8 +434,8 @@ fn save_bar(mut v: ui.View<Msg>, s: State, side: f32) {
     v.col("save", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: side, bottom: s.foot() } }) { mut v =>
         let st = v.style(ui.Style { overlay: true, bg: .Some(veil(RAISED, 0.85)), frost: 1.0, fade_enter: true, pad: ui.Insets.xy(PAD, 0.0) })
         v.row("bar", ui.Box { style: st, w: .Fill, h: .Fixed { pt: SAVE_H }, gap: 8.0, align: .Center }) { mut v =>
-            fill_line(mut v, "text", if new { "" } else { "Changes aren't saved yet." }, 13.0, ui.FACE_REGULAR, MUTED)
-            if p.saving > 0 { spinner(mut v, "spin", 15.0) }
+            fill_line(mut v, "text", if new { "" } else if p.changed.is_empty() { "Saving…" } else { "Changes aren't saved yet." }, 13.0, ui.FACE_REGULAR, MUTED)
+            if p.saving || p.saves_next { spinner(mut v, "spin", 15.0) }
             button(mut v, "discard", .Plain, "", if new { "Cancel" } else { "Discard" }, if new { .Back } else { .Discard })
             button(mut v, "save", .Primary, "", p.save_label(), .Save)
         }

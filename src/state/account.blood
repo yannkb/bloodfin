@@ -3,10 +3,13 @@ namespace bloodfin
 
 /// Shows the app for `session`.
 pub fn State.enter(mut s: State, move session: Session) {
+    // An answer meant for the form, or for another server, must not end up here.
+    s.forget_requests()
     s.session = .Some(move session)
     s.form = Form {}
     s.me = User {}
     s.home_choice = []
+    s.forget_marks()
     let uid = s.uid()
     s.wire = Wire { open_at: .Some(s.now) }
     s.send(.Me, Request.me())
@@ -64,6 +67,18 @@ fn State.keep_session(mut s: State, x: Session) {
     s.outbox.push(.KeepAccounts)
 }
 
+/// Takes in accounts the app hadn't heard of yet. The one in use stays the last.
+pub fn State.know_also(mut s: State, all: Vec<Session>) {
+    let more: Vec<Session> = []
+    for a in all {
+        let known = false
+        for b in s.accounts { if b.is_same(a) { known = true } }
+        if !known { more.push(a.clone()) }
+    }
+    for b in s.accounts { more.push(b.clone()) }
+    s.accounts = move more
+}
+
 /// Forgets the one that is in use.
 fn State.forget_session(mut s: State) {
     if s.session is .Some(x) { s.accounts = [a.clone() for a in s.accounts if !a.is_same(x)] }
@@ -73,7 +88,7 @@ fn State.forget_session(mut s: State) {
 fn State.switch_to(mut s: State, n: u64) {
     if n >= s.accounts.len() { return }
     let next = s.accounts[n].clone()
-    if s.session.is_some() { s.leave("") }
+    if s.session.is_some() { s.say_farewell([]); s.leave("") }
     // The one used last comes first at the next start.
     s.accounts = [a.clone() for a in s.accounts if !a.is_same(next)]
     s.accounts.push(next.clone())
@@ -86,15 +101,54 @@ fn State.switch_to(mut s: State, n: u64) {
 fn State.sign_out_of(mut s: State, n: u64) {
     if n >= s.accounts.len() { return }
     let a = s.accounts[n].clone()
-    let here = s.session is .Some(x) && x.is_same(a)
+    if s.session is .Some(x) && x.is_same(a) { s.sign_out(); return }
     // Its own server has to hear it, with its own token.
-    let id = s.new_id()
-    s.tags.insert(id, .Elsewhere)
-    s.outbox.push(.Http { id, url: "${a.server}/Sessions/Logout", request: Request.logout(), token: a.token.clone() })
+    s.go_on_farewell([.Http { id: s.new_id(), url: "${a.server}/Sessions/Logout", request: Request.logout(), token: a.token.clone() }])
     s.accounts = [b.clone() for b in s.accounts if !b.is_same(a)]
     s.outbox.push(.KeepAccounts)
-    if here { s.session = .Some(a.clone()); s.leave("") }
 }
+
+fn State.sign_out(mut s: State) {
+    s.say_farewell([Request.logout()])
+    s.forget_session()
+    s.leave("")
+}
+
+/// Tells the server where playback stopped and whatever else it has yet to hear, one after the other, and
+/// then `last`. All of it takes the token along, as the account may be gone before it is its turn.
+fn State.say_farewell(mut s: State, last: Vec<Request>) {
+    s.leave_party()
+    s.end_report()
+    let (url, token) = (s.base(), s.token())
+    let left = s.tuner_back()
+    // The first report is on its way.
+    for n in 1..s.reports.len() { let r = s.reports[n].request.clone(); left.push(.Http { id: s.new_id(), url: "$url${r.path}", request: r, token: token.clone() }) }
+    for r in last { left.push(.Http { id: s.new_id(), url: "$url${r.path}", request: r.clone(), token: token.clone() }) }
+    if s.tuning() is .Some(id) { s.tags.insert(id, .Tuning { url, token, left: std.mem.take(mut left) }) }
+    if s.reports.is_empty() { s.go_on_farewell(left); return }
+    s.reports = []
+    let first: u64 = 0
+    s.tags.for_each { id, t => if t is .Report { first = id } }
+    s.tags.insert(first, .Farewell(move left))
+}
+
+/// Sends the first of these, and the others once that is answered.
+fn State.go_on_farewell(mut s: State, left: Vec<Job>) {
+    if left.is_empty() { return }
+    let first = left[0].clone()
+    if first is .Http { id, .. } { s.tags.insert(id, .Farewell(left.slice(1, left.len()))) }
+    s.outbox.push(move first)
+}
+
+/// Answers to what was asked so far don't count any more, but for those that have a token of their own.
+fn State.forget_requests(mut s: State) {
+    let old: Vec<u64> = []
+    s.tags.for_each { id, t => if !t.is_elsewhere() { old.push(id) } }
+    for id in old { let _ = s.tags.remove(id) }
+}
+
+/// Whether it isn't about the account in use.
+fn Tag.is_elsewhere(t: Tag) -> bool { t is .Fetched || t is .Farewell(_) || t is .Tuning { .. } }
 
 pub fn State.server_name(s: State) -> str { if s.session is .Some(x) { x.server_name.clone() } else { "" } }
 
@@ -116,9 +170,7 @@ fn State.leave(mut s: State, why: str) {
     s.picks = []
     s.batch = Batch {}
     s.party = Party {}
-    s.tags = Map.new()
-    // Downloads go on: they have their own tokens.
-    for d in s.downloads { if d.how == .Running { s.tags.insert(d.id, .Fetched) } }
+    s.forget_requests()
     s.reports = []
     s.marks = Map.new()
     s.pages = []

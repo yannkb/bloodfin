@@ -18,7 +18,7 @@ Package {
             c_flags: ["-O2", "-I/opt/homebrew/include", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-multichar", "-DGL_SILENCE_DEPRECATION"]
             libs: ["mpv"]
             ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
-            frameworks: ["AppKit", "Foundation", "CoreFoundation", "CoreGraphics", "ImageIO", "IOKit", "IOSurface", "MediaPlayer", "OpenGL", "QuartzCore", "Security"]
+            frameworks: ["AppKit", "Foundation", "CoreFoundation", "CoreGraphics", "CoreServices", "ImageIO", "IOKit", "IOSurface", "MediaPlayer", "OpenGL", "QuartzCore", "Security"]
         }
     }
 }

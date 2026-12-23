@@ -26,6 +26,11 @@ fn State.close_menus(mut s: State) {
     if !s.pages.is_empty() { let ix = s.top(); s.pages[ix].menu = .None }
 }
 
+/// Whether anything that offers a choice is open: on the page, over a title, or in a player.
+pub fn State.has_menu(s: State) -> bool {
+    s.title_menu.is_some() || s.deck().menu != .None || (!s.pages.is_empty() && (s.page().menu != .None || !s.page().panel.open.is_empty()))
+}
+
 fn State.go_home(mut s: State) {
     if s.pages.is_empty() || s.page().kind != .Home { let _ = s.push_page(Page { kind: .Home }) }
     s.load_home()
@@ -55,13 +60,32 @@ fn State.open_grid(mut s: State, title: str, move filter: Filter) {
 /// Asks for the page's list from title `start` on, or for all that is there of it `again`.
 fn State.load_grid(mut s: State, ix: u64, start: u64, again: bool = false) {
     let have = if again { s.pages[ix].items.len() } else { 0 }
-    let request = Request.items(s.uid(), s.pages[ix].filter, start, std.num.max<u64>(have, PAGE_SIZE))
-    s.send(.Grid { page: s.pages[ix].key }, move request)
-    s.pages[ix].loading = true
-    s.pages[ix].error = ""
-    s.pages[ix].asked = s.last_id
-    s.pages[ix].restart = start == 0
+    let f = s.pages[ix].filter.clone()
+    let most = if f.is_random() { RANDOM_MOST } else { PAGE_SIZE }
+    s.send(.Grid { page: s.pages[ix].key }, Request.items(s.uid(), f, start, std.num.max<u64>(have, most)))
+    s.expect_list(ix, start == 0)
 }
+
+/// The request just sent is for the page's list, or for all of it anew.
+fn State.expect_list(mut s: State, ix: u64, restart: bool) {
+    s.pages[ix].asked = s.last_id
+    s.pages[ix].restart = restart
+    s.pages[ix].listing = true
+    s.pages[ix].list_error = ""
+}
+
+/// A page's list couldn't be had, or a part of it.
+fn State.fail_list(mut s: State, id: u64, page: u64, why: str) {
+    let .Some(ix) = s.page_index(page) else { return }
+    if s.pages[ix].asked != id { return }
+    s.pages[ix].listing = false
+    s.pages[ix].list_error = why.clone()
+    // That the rest is missing stands at its end.
+    if ix == s.top() && s.pages[ix].restart && (!s.pages[ix].items.is_empty() || !s.pages[ix].guide.channels.is_empty()) { s.toast(why) }
+}
+
+/// Whether the page shows only some of its titles, as many as are picked at random at once.
+fn Page.is_a_draw(p: Page) -> bool { p.filter.is_random() && !p.listing && p.total > RANDOM_MOST && p.items.len() < p.total }
 
 /// Whether the page has a list that grows as the user goes down.
 pub fn Page.has_list(p: Page) -> bool { (p.kind == .Grid && is_list(p.side)) || (p.kind == .Detail && list_of(p.item).is_some()) }
@@ -72,14 +96,38 @@ pub fn State.load_more(mut s: State) {
     let p = s.page()
     if p.side == "guide" {
         let have = p.guide.channels.len()
-        if !p.guide.growing && have > 0 && have < p.guide.total && s.rows(have, GUIDE_ROW).1 + 4 >= have { s.load_channels(s.top(), have) }
+        if !p.listing && p.list_error.is_empty() && have > 0 && have < p.guide.total && s.rows(have, GUIDE_ROW).1 + 4 >= have { s.load_channels(s.top(), have) }
         return
     }
     if !p.has_list() { return }
     let have = p.items.len()
-    if p.loading || !p.error.is_empty() || have >= p.total { return }
+    // Asked for in parts, a random order would bring some twice and others never.
+    if p.listing || !p.list_error.is_empty() || have >= p.total || p.filter.is_random() { return }
     let g = p.cells(s.w)
-    if s.rows(g.rows(have), g.row_h).1 + 4 >= g.rows(have) { s.load_grid(s.top(), have) }
+    if s.rows(g.rows(have), g.row_h).1 + 4 >= g.rows(have) { s.load_grid(s.top(), have - p.filter.gone(p.items)) }
+}
+
+/// Tries again to fetch what the page's list lacks.
+fn State.load_rest(mut s: State) {
+    let ix = s.top()
+    let p = s.page()
+    if p.side == "guide" { s.load_channels(ix, if p.restart { 0 } else { p.guide.channels.len() }) }
+    else if p.has_list() { s.load_grid(ix, if p.restart { 0 } else { p.items.len() - p.filter.gone(p.items) }, p.restart) }
+}
+
+/// The next part of the page's list, or all of it anew.
+fn State.on_grid(mut s: State, ix: u64, r: Items) {
+    if s.pages[ix].restart { s.pages[ix].items = [] }
+    let before = s.pages[ix].items.len()
+    let gone = s.pages[ix].filter.gone(s.pages[ix].items)
+    let known: Map<str, bool> = Map.new()
+    for i in s.pages[ix].items { known.insert(i.id.clone(), true) }
+    // Where titles came in at the front meanwhile, the end of the last part comes again. A playlist may have one twice.
+    for i in r.items { if i.playlist_item_id.is_some() || !known.contains(i.id) { s.pages[ix].items.push(i.clone()) } }
+    s.pages[ix].listing = false
+    s.pages[ix].restart = false
+    // A part with nothing new is the end, whatever the total says: titles may have been removed meanwhile.
+    s.pages[ix].total = if s.pages[ix].items.len() == before { before } else { r.total_record_count + gone }
 }
 
 /// Starts the page's list over, for example after its order changed.
@@ -151,7 +199,7 @@ fn State.open_item(mut s: State, move i: Item) {
         // A season is a part of its show's page.
         "Season" => if i.series_id is .Some(show) {
             let known = s.find(show) ?? Item { id: show.clone(), name: (i.series_name ?? "").clone(), kind: "Series" }
-            let _ = s.push_page(Page { kind: .Detail, item: move known, season: i.id.clone() })
+            let _ = s.push_page(Page { kind: .Detail, item: move known, season: i.id.clone(), season_chosen: true })
             s.load_detail(s.top())
         }
         "Audio" => s.play(i.id, true)
@@ -189,6 +237,8 @@ fn State.load_detail(mut s: State, ix: u64) {
     s.pages[ix].error = ""
     s.pages[ix].loading = !s.pages[ix].full
     s.send(.Item(key), if item.is_program() { Request.get("/LiveTv/Programs/${item.id}", [("userId", uid.clone())]) } else { Request.item(uid, item.id) })
+    let main = s.pages[ix].main.id.clone()
+    if !main.is_empty() { s.send(.Version { page: key, id: main.clone() }, Request.item(uid, main)) }
     let _ = s.ask_shelves(key, s.title_shelves(item), false, false)
     if item.is("Series") {
         s.send(.SeriesNext(key), Request.next_in(uid, item.id))
@@ -199,6 +249,48 @@ fn State.load_detail(mut s: State, ix: u64) {
         s.pages[ix].season = season.clone()
         s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(uid, series, season))
     }
+}
+
+/// Each version of a title is one of its own for the server, with its own place. The page becomes that of the one
+/// that is chosen.
+fn State.show_version(mut s: State, ix: u64) {
+    let (key, id) = (s.pages[ix].key, s.pages[ix].version())
+    if id.is_empty() || id == s.pages[ix].item.id { return }
+    s.send(.Version { page: key, id: id.clone() }, Request.item(s.uid(), id))
+}
+
+/// The id of the version that is chosen, or "".
+fn Page.version(p: Page) -> str { if p.source < p.item.media_sources.len() { p.item.media_sources[p.source].id.clone() } else { "" } }
+
+/// Everything about its title arrived. The server lists the version played last first, but the one chosen stays.
+fn Page.take_item(mut p: Page, item: Item) {
+    let chosen = if p.full { p.version() } else { "" }
+    if item.id == p.main.id { p.main = Item {} } else if p.full && item.id != p.item.id && p.main.id.is_empty() && p.item.parent_id.is_some() { p.main = p.item.clone() }
+    // Or the versions were split.
+    let still = false
+    for m in item.media_sources { if m.id == p.main.id { still = true } }
+    if !still { p.main = Item {} }
+    p.item = item.clone()
+    p.full = true
+    p.source = 0
+    for n in 0..item.media_sources.len() { if item.media_sources[n].id == chosen { p.source = n } }
+}
+
+/// The title itself when this is the version of it that a page shows. Only that is in the library's lists, so its heart
+/// is the one that counts, and it goes into collections.
+fn State.main_of(s: State, i: Item) -> Item {
+    for p in s.pages { if p.item.id == i.id && !p.main.id.is_empty() { return p.main.clone() } }
+    i.clone()
+}
+
+/// A title and its other versions, as far as a page, the open menu or the player knows them.
+fn State.versions_of(s: State, id: str) -> Vec<str> {
+    let out: Vec<str> = [id.clone()]
+    let from = [p.item.clone() for p in s.pages if p.item.id == id || p.main.id == id]
+    if s.title_menu is .Some(m) && m.item.id == id { from.push(m.item.clone()) }
+    if s.player.item.id == id { from.push(s.player.item.clone()) }
+    for i in from { if !i.is_channel() { for m in i.media_sources { if !m.id.is_empty() && !out.contains(m.id) { out.push(m.id.clone()) } } } }
+    out
 }
 
 fn State.show_season(mut s: State, ix: u64, season: str) {
@@ -258,6 +350,8 @@ fn State.refresh_lists(mut s: State) {
 
 /// Long lists aren't fetched again for what `each_copy` puts right in them.
 fn State.catch_up(mut s: State) {
+    // A save goes on waiting beneath another page.
+    for n in 0..s.pages.len() { if s.pages[n].stale && s.pages[n].panel.saves_next { s.pages[n].stale = false; s.fetch_docs(n, true) } }
     let ix = s.top()
     match s.pages[ix].kind {
         .Home => if s.home.stale { s.load_home() }
@@ -273,7 +367,11 @@ fn State.catch_up(mut s: State) {
             // The channels stay, and so does the time it shows.
             if s.pages[ix].side == "guide" { s.load_listings(ix) } else { s.load_page(ix) }
         }
-        .Search | .Playing => {}
+        .Search => if s.pages[ix].outdated {
+            s.pages[ix].outdated = false
+            s.ask_search()
+        }
+        .Playing => {}
     }
 }
 
@@ -332,6 +430,7 @@ pub fn Search.found(x: Search, kind: str) -> Vec<Item> {
 fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
     for p in mut s.pages {
         if p.item.id == id { change(mut p.item.user_data) }
+        if p.main.id == id { change(mut p.main.user_data) }
         for i in mut p.items { if i.id == id { change(mut i.user_data) } }
         for i in mut p.episodes { if i.id == id { change(mut i.user_data) } }
         for x in mut p.shelves { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
@@ -393,7 +492,7 @@ fn State.fail_page(mut s: State, kind: PageKind, key: u64, why: str) {
     // A page that still has something to show has no room for the reason.
     let p = s.page()
     if p.error.is_empty() || p.kind != kind { return }
-    let filled = match kind { .Home => s.has_shelves(s.home.shelves), .Grid => !p.items.is_empty() || s.has_shelves(p.shelves), .Detail => p.full, .Search => !s.search.answered.is_empty(), .Panel | .Playing => true }
+    let filled = match kind { .Home => s.has_shelves(s.home.shelves) || !s.views.is_empty(), .Grid => !p.items.is_empty() || s.has_shelves(p.shelves), .Detail => p.full, .Search => !s.search.answered.is_empty(), .Panel | .Playing => true }
     if filled { s.toast(why) }
 }
 

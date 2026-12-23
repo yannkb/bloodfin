@@ -39,6 +39,24 @@ test "choosing several titles" {
     assert s.picks.is_empty() && s.queue.items.len() == 4 && s.player.item.id == "a"
 }
 
+test "who may delete several, and what else marking them does" {
+    let s = listing([film("a"), film("b")])
+    act(mut s, .Pick("a"))
+    s.me.policy = Policy { is_administrator: true }
+    assert !offers_trash(s)
+    s.me.policy = Policy { enable_content_deletion_from_folders: ["lib"] }
+    assert offers_trash(s)
+    // Where they were left before no longer matters.
+    s.marks.insert("a", Mark { left: 60.0 })
+    act(mut s, .Each { method: "POST", paths: ["/UserPlayedItems/a?userId=u"], said: "Marked as watched." })
+    assert s.marks.lookup("a").is_none()
+}
+
+fn offers_trash(s: State) -> bool {
+    for c in s.pick_choices() { if c.symbol == "trash" { return true } }
+    false
+}
+
 test "one word for many requests" {
     let s = listing([clip("a"), clip("b"), clip("c")])
     act(mut s, .Each { method: "POST", paths: ["/x/1", "/x/2", "/x/3"], said: "Done." })
@@ -60,6 +78,19 @@ test "photos follow one another" {
     assert s.photos.at == 2
     act(mut s, .Escape)
     assert !s.photos.is_open() && s.page().kind == .Grid
+}
+
+test "a menu over a photo lets the app sleep" {
+    let s = listing([photo("a"), photo("b")])
+    act(mut s, .Open("a"))
+    act(mut s, .TitleMenu { id: "a", x: 10.0, y: 10.0 })
+    s.now += 10 * SECOND
+    s.tick()
+    // The buttons stay as long as the menu does.
+    assert s.photos.buttons && s.photos.next_tick(s.now).is_none()
+    act(mut s, .NoTitleMenu)
+    s.tick()
+    assert !s.photos.buttons
 }
 
 test "a slideshow waits for the next picture, but not forever" {

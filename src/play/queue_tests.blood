@@ -189,3 +189,163 @@ test "without any trailers the film starts at once" {
     act(mut s, .Play { id: "m", resume: true })
     assert waiting(s, "/Intros") == 0 && s.player.item.id == "m"
 }
+
+test "the same title twice in a row plays twice" {
+    let s = signed_in()
+    s.play_list([clip("a"), clip("a"), clip("b")], 0, false, .None)
+    opens(mut s)
+    finishes(mut s)
+    assert s.player.item.id == "a" && s.queue.at == 1 && s.player.next is .Some(n) && n.id == "b"
+    // Where it was left is asked once the server has heard of the first time.
+    hear_reports(mut s)
+    opens(mut s)
+    finishes(mut s)
+    assert s.player.item.id == "b"
+}
+
+test "a list goes on from the place it was started at" {
+    let s = signed_in()
+    s.play_list([clip("a"), Item { id: "f", kind: "Folder" }, clip("b"), clip("a"), clip("c"), clip("a")], 3, false, .None)
+    assert s.queue.at == 2 && s.player.next is .Some(n) && n.id == "c" && s.player.previous is .Some(p) && p.id == "b"
+    // Two that are the same but for their places in a playlist.
+    let t = signed_in()
+    let twice = [Item { playlist_item_id: .Some("$n"), ..clip("x") } for n in 0u64..6]
+    t.play_list(move twice, 4, false, .None)
+    press(mut t, .Shuffle(true))
+    press(mut t, .Shuffle(false))
+    assert t.queue.at == 4
+}
+
+test "what was taken out of a mixed list doesn't come back" {
+    let s = four()
+    press(mut s, .Shuffle(true))
+    let gone = s.queue.items[2].id.clone()
+    s.dequeue(2)
+    press(mut s, .Shuffle(false))
+    assert s.queue.items.len() == 3 && !order(s).contains(gone)
+}
+
+/// Two trailers before the films `m`, `x` and `y`, the first of which was left at ten minutes elsewhere.
+fn trailers_first(resume: bool) -> State {
+    let s = signed_in()
+    s.prefs.trailers = true
+    s.play_list([Item { id: "m", name: "M", kind: "Movie" }, clip("x"), clip("y")], 0, false, if resume { .None } else { .Some(0.0) })
+    assert answer(mut s, "/Items/m/Intros", 200, list_json([trailer("t1"), trailer("t2")], 2))
+    assert s.queue.trailers == 2 && s.player.item.id == "t1"
+    s
+}
+
+test "after the trailers a film goes on where it was left, unless it was to start anew" {
+    for resume in [true, false] {
+        let s = trailers_first(resume)
+        press(mut s, .Next)
+        press(mut s, .Next)
+        assert s.player.item.id == "m" && answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000)) == resume
+        assert answer(mut s, "/Items/m/PlaybackInfo", 200, FILE) && s.player.position == (if resume { 600.0 } else { 0.0 })
+        start_film(mut s, 6000.0)
+        // Coming back to it, it goes on in any case.
+        plays_at(mut s, 900.0)
+        press(mut s, .Next)
+        press(mut s, .Previous)
+        assert s.player.item.id == "m" && s.player.position == 900.0
+    }
+}
+
+test "trailers stay in front of what they were shown for" {
+    let s = trailers_first(true)
+    s.enqueue([clip("n")], true)
+    assert order(s) == "t1t2mnxy"
+    press(mut s, .Shuffle(true))
+    assert order(s).starts_with("t1t2m") && s.queue.items.len() == 6 && s.player.item.id == "t1"
+    press(mut s, .Shuffle(false))
+    assert order(s).starts_with("t1t2m") && s.queue.items.len() == 6
+    s.move_in_queue(2, true)
+    assert order(s).starts_with("t1t2m")
+    s.dequeue(1)
+    assert s.queue.trailers == 1 && order(s).starts_with("t1m")
+    // Past them at once, and they are gone.
+    press(mut s, .Jump(1))
+    assert s.player.item.id == "m" && s.queue.trailers == 0 && s.queue.at == 0 && order(s).starts_with("m")
+}
+
+fn song(id: str) -> Item { Item { id: id.clone(), name: "Song $id", kind: "Audio", run_time_ticks: .Some(2000000000) } }
+
+fn songs() -> State {
+    let s = signed_in()
+    s.play_list([song("${n}") for n in 1u64..8], 0, false, .None)
+    s
+}
+
+test "a song that can't be played makes way for the next" {
+    let s = songs()
+    assert answer(mut s, "/Items/1/PlaybackInfo", 200, FILE)
+    s.on_news(.Ended { reason: .Failed, message: "unrecognized file format", at: NOWHERE })
+    assert s.player.item.id == "2" && s.toasts.len() == 1 && s.toasts[0].text.contains("Song 1")
+    assert answer(mut s, "/Items/2/PlaybackInfo", 500, "") && s.player.item.id == "3"
+    // One that plays starts the count anew.
+    opens(mut s)
+    for id in ["3", "4", "5"] {
+        assert s.player.item.id == id
+        s.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+        let _ = answer(mut s, "/Items/${s.player.item.id}/PlaybackInfo", 200, FILE)
+    }
+    // After four in a row it isn't the songs. The queue stays for another try.
+    assert s.player.item.id == "6"
+    s.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    assert s.player.item.id == "6" && s.player.error.contains("loading failed") && s.queue.items.len() == 7 && s.player.paused
+    press(mut s, .Toggle)
+    assert s.player.error.is_empty() && !s.player.paused && answer(mut s, "/Items/6/PlaybackInfo", 200, FILE)
+    start_film(mut s, 200.0)
+    assert s.player.started && s.queue.broken == 0
+}
+
+test "without a line to the server no song is skipped" {
+    let s = songs()
+    assert answer(mut s, "/Items/1/PlaybackInfo", -1004, "")
+    assert s.player.item.id == "1" && !s.player.error.is_empty() && s.queue.at == 0 && s.toasts.is_empty()
+    press(mut s, .Play)
+    assert waiting(s, "/Items/1/PlaybackInfo") == 1
+}
+
+test "repeating a song doesn't repeat the film after it" {
+    let s = songs()
+    press(mut s, .Repeat(.One))
+    act(mut s, .Escape)
+    s.play_list([song("9")], 0, false, .None)
+    assert s.queue.repeat == .One
+    s.play_list([clip("a"), clip("b")], 0, false, .None)
+    assert s.queue.repeat == .Off
+    // Nor what a film was repeated for the music after it.
+    press(mut s, .Repeat(.All))
+    press(mut s, .Stop)
+    assert s.queue.repeat == .Off
+}
+
+test "skipping the credits by itself still asks if anyone is there" {
+    let s = left_alone(2)
+    s.prefs.outro = .Skip
+    s.unattended = 1
+    assert answer(mut s, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Outro\",\"StartTicks\":17000000000,\"EndTicks\":18000000000}]}")
+    plays_at(mut s, 1701.0)
+    assert s.player.item.id == "e2" && was_told(s, "seek 1799.000 absolute")
+    plays_at(mut s, 1799.9)
+    ends(mut s)
+    assert s.player.asks && s.player.item.id == "e2"
+    // While someone is there it counts the episodes, and goes on.
+    let t = left_alone(3)
+    t.prefs.outro = .Skip
+    assert answer(mut t, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Outro\",\"StartTicks\":17000000000,\"EndTicks\":18000000000}]}")
+    plays_at(mut t, 1701.0)
+    assert t.player.item.id == "e3" && t.unattended == 1
+}
+
+test "another language chosen near the end counts for the episode opened already" {
+    let s = next_is_ready()
+    assert s.player.ahead is .Some(a) && a.queued
+    s.outbox = []
+    press(mut s, .Audio(4))
+    assert was_told(s, "playlist-clear") && s.player.ahead.is_none()
+    plays_at(mut s, 1761.0)
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    assert std.text.join(told(s), "\n").contains("follow ") && std.text.join(told(s), "\n").contains("aid=2")
+}
