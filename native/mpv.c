@@ -10,6 +10,10 @@
 // can read it; anything else wakes the UI.
 #include "native.h"
 
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <Libmpv/mpv/client.h>
+#else
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOSurface/IOSurface.h>
@@ -17,9 +21,10 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 #include <dlfcn.h>
-#include <math.h>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
+#endif
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -47,8 +52,10 @@ typedef struct News {
 
 typedef struct {
     mpv_handle *mpv;
+#if !TARGET_OS_IPHONE
     mpv_render_context *rc;
     CGLContextObj gl;
+#endif
     pthread_t renderer, listener;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -63,13 +70,20 @@ typedef struct {
     _Atomic double position, cached;
     // The render thread's own (`surf` is also read under `mu`, and only replaced under it).
     uint32_t w, h;
+#if !TARGET_OS_IPHONE
     IOSurfaceRef surf[POOL];
     GLuint tex[POOL], fbo[POOL];
+#endif
 } Player;
+
+#if TARGET_OS_IPHONE
+void *jf_film_layer(void); // ios/ios.m
+#endif
 
 static Player *in_window; // whose frames have a layer; the UI thread's own
 static _Atomic bool unseen; // nobody can see the window
 
+#if !TARGET_OS_IPHONE
 static void *gl_symbol(void *ctx, const char *name) {
     (void)ctx;
     return dlsym(RTLD_DEFAULT, name);
@@ -244,6 +258,8 @@ static void *render_main(void *arg) {
     return NULL;
 }
 
+#endif
+
 static void tell(Player *v, int32_t kind, const char *name, double number, const char *text) {
     size_t n = strlen(text);
     News *one = calloc(1, sizeof(News) + n + 1);
@@ -309,7 +325,9 @@ static char *c_string(const uint8_t *s, size_t n) {
 
 static void destroy(Player *v) {
     if (v->mpv) mpv_terminate_destroy(v->mpv);
+#if !TARGET_OS_IPHONE
     if (v->gl) CGLDestroyContext(v->gl);
+#endif
     for (News *n = v->first; n;) { News *next = n->next; free(n); n = next; }
     pthread_cond_destroy(&v->cv);
     pthread_mutex_destroy(&v->mu);
@@ -323,8 +341,12 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
     v->front = -1;
     v->position = v->cached = NAN;
     v->mpv = mpv_create();
+#if TARGET_OS_IPHONE
+    if (!v->mpv) { destroy(v); return 0; }
+#else
     v->gl = create_gl();
     if (!v->mpv || !v->gl) { destroy(v); return 0; }
+#endif
     char *all = c_string(options, len);
     for (char *o = all; o < all + len; o += strlen(o) + 1) {
         char *value = strchr(o, '=');
@@ -335,13 +357,23 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
         o = value;
     }
     free(all);
+#if TARGET_OS_IPHONE
+    int64_t layer = (int64_t)(uintptr_t)jf_film_layer();
+    mpv_set_option(v->mpv, "wid", MPV_FORMAT_INT64, &layer);
+    mpv_set_option_string(v->mpv, "vo", "gpu-next");
+    mpv_set_option_string(v->mpv, "gpu-api", "vulkan");
+    mpv_set_option_string(v->mpv, "gpu-context", "moltenvk");
+    if (getenv("JF_MPV_LOG")) mpv_set_option_string(v->mpv, "log-file", getenv("JF_MPV_LOG"));
+#endif
     if (mpv_initialize(v->mpv) < 0) { destroy(v); return 0; }
+#if !TARGET_OS_IPHONE
     pthread_create(&v->renderer, NULL, render_main, v);
     pthread_mutex_lock(&v->mu);
     while (!v->ready) pthread_cond_wait(&v->cv, &v->mu);
     bool failed = v->failed;
     pthread_mutex_unlock(&v->mu);
     if (failed) { pthread_join(v->renderer, NULL); destroy(v); return 0; }
+#endif
     pthread_create(&v->listener, NULL, listen_main, v);
     return (uint64_t)(uintptr_t)v;
 }
@@ -353,7 +385,9 @@ static int closing; // players still ending; guarded by `closing_mu`
 static void *close_main(void *arg) {
     Player *v = arg;
     pthread_join(v->listener, NULL);
+#if !TARGET_OS_IPHONE
     pthread_join(v->renderer, NULL); // the renderer goes before the core: mpv requires it
+#endif
     destroy(v);
     pthread_mutex_lock(&closing_mu);
     closing--;
@@ -435,7 +469,9 @@ void jf_mpv_layer(uint64_t player, uint64_t layer) {
     else if (in_window == v) in_window = NULL;
     pthread_mutex_lock(&v->mu);
     v->layer = (void *)(uintptr_t)layer;
+#if !TARGET_OS_IPHONE
     if (v->layer && v->front >= 0) jf_layer_show(v->layer, v->surf[v->front]);
+#endif
     pthread_mutex_unlock(&v->mu);
 }
 
@@ -469,6 +505,9 @@ uint64_t jf_mpv_frame(uint64_t player) {
     return seq;
 }
 
+#if TARGET_OS_IPHONE
+int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot) { return 0; }
+#else
 int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot) {
     Player *v = (Player *)(uintptr_t)player;
     if (!v) return 0;
@@ -482,6 +521,7 @@ int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot) {
     CFRelease(s);
     return ok == 1;
 }
+#endif
 
 static News *current; // between `jf_mpv_next` calls
 
