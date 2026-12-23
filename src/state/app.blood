@@ -815,7 +815,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.list_anew(ix)
         }
         .GuideTo(at) => s.turn_guide(at)
-        .WatchChannel { id, name } => if s.in_party() { s.say(NO_CHANNELS) } else { s.close_menus(); s.starts = 0; s.queue = Queue {}; let known = s.find(id) ?? Item { id: id.clone(), name: name.clone(), kind: "TvChannel" }; s.begin(move known, Choices {}, .None) }
+        .WatchChannel { id, name } => if s.in_party() { s.say(NO_CHANNELS) } else { s.close_menus(); s.starts = 0; s.queue = Queue {}; let known = s.find(id) ?? Item { id: id.clone(), name: name.clone(), kind: "TvChannel" }; s.begin_anew(move known, Choices {}, .None) }
         .Record { id, series } => s.record(id, series)
         .PickSeason(id) => if s.page().season != id { let ix = s.top(); s.pages[ix].season_chosen = true; s.show_season(ix, id) }
         .PickSource(n) => {
@@ -916,7 +916,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.close_menus()
             s.starts = 0
             let how = s.chosen(id)
-            if s.in_party() { s.play_for_all([move i], 0, at, how) } else { s.queue = Queue { repeat: s.repeat_for(i) }; s.begin(move i, move how, .Some(at)) }
+            if s.in_party() { s.play_for_all([move i], 0, at, how) } else { s.queue = Queue { repeat: s.repeat_for(i) }; s.begin_anew(move i, move how, .Some(at)) }
         }
         .PlayHere(n) => { let all = s.page().items.clone(); if n < all.len() && !s.pick(all[n].id) { s.play_list(move all, n, false, .None) } }
         .PlayList(shuffled) => s.play_page(shuffled)

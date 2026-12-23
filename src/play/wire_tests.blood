@@ -199,3 +199,236 @@ test "what plays here moves to the television, and it may go away" {
     assert answer(mut s, "/Sessions?controllableByUserId", 200, "[]")
     assert !s.remote.is_on() && s.toasts[s.toasts.len() - 1].text == "Salon is no longer there."
 }
+
+/// `after` seconds later the television plays `id` and names this queue.
+fn tv_queue(mut s: State, ids: Vec<str>, after: u64 = 4, id: str = "m") {
+    let all = std.text.join(["{\"Id\":\"$i\",\"PlaylistItemId\":\"q$i\"}" for i in ids], ",")
+    s.now += after * SECOND
+    s.tick()
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, tv_json(100, "false").replace("\"Id\":\"m\"", "\"Id\":\"$id\"").replace("\"SupportedCommands\"", "\"NowPlayingQueue\":[$all],\"SupportedCommands\""))
+}
+
+/// The television was sent these titles, the first of which is `m`, and names them.
+fn tv_plays(ids: Vec<str>) -> State {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    s.play_list([Item { id: i.clone(), name: i.clone(), kind: "Movie" } for i in ids], 0, false, .None)
+    tv_queue(mut s, ids)
+    assert there(s) == std.text.join(ids, "") && waiting(s, "/Items?") == 0
+    s
+}
+
+/// Its queue as this app shows it.
+fn there(s: State) -> str { std.text.join([i.id.clone() for i in s.line_up().items], "") }
+
+fn films_json(ids: Vec<str>) -> str { list_json([movie_json(i, "") for i in ids], ids.len()) }
+
+test "a queue that changes on the television changes here" {
+    let s = tv_plays(["m", "n"])
+    tv_queue(mut s, ["m", "n", "z"])
+    assert answer(mut s, "ids=m%2Cn%2Cz", 200, films_json(["z", "m", "n"])) && there(s) == "mnz"
+    // Choosing one of them takes nothing out.
+    press(mut s, .Jump(1))
+    assert sent(s, "playCommand=PlayNow").contains("itemIds=m%2Cn%2Cz&startIndex=1")
+    // Down to the one that plays, and up again.
+    tv_queue(mut s, ["m"])
+    assert there(s) == "" && waiting(s, "/Items?") == 0
+    tv_queue(mut s, ["m", "n"])
+    assert answer(mut s, "ids=m%2Cn&", 200, films_json(["m", "n"])) && there(s) == "mn"
+}
+
+test "a queue the television had before doesn't replace the one it was sent" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    tv_queue(mut s, ["m", "o"])
+    s.play_list([Item { id: "m", kind: "Movie" }, Item { id: "n", kind: "Movie" }], 0, false, .None)
+    // The answer about the old one comes late.
+    assert answer(mut s, "ids=m%2Co", 200, films_json(["m", "o"])) && there(s) == "mn"
+    tv_queue(mut s, ["m", "o"])
+    assert there(s) == "mn" && waiting(s, "/Items?") == 0
+    // Nor does the first it ever names.
+    let t = with_tv(100)
+    act(mut t, .PlayOn("tv"))
+    t.play_list([Item { id: "m", kind: "Movie" }, Item { id: "n", kind: "Movie" }], 0, false, .None)
+    tv_queue(mut t, ["m", "o"])
+    assert there(t) == "mn" && waiting(t, "/Items?") == 0
+}
+
+test "titles of the television's queue that couldn't be had are asked for again" {
+    let s = tv_plays(["m", "n"])
+    tv_queue(mut s, ["m", "n", "z"])
+    assert answer(mut s, "ids=m%2Cn%2Cz", 503, "")
+    tv_queue(mut s, ["m", "n", "z"], 1)
+    assert answer(mut s, "ids=m%2Cn%2Cz", 200, "nonsense")
+    tv_queue(mut s, ["m", "n", "z"], 1)
+    assert answer(mut s, "ids=m%2Cn%2Cz", 200, films_json(["m", "n", "z"])) && there(s) == "mnz"
+    tv_queue(mut s, ["m", "n", "z"], 1)
+    assert waiting(s, "/Items?") == 0
+}
+
+test "of two answers about the television's queue the newer counts" {
+    let s = tv_plays(["m", "n"])
+    tv_queue(mut s, ["m", "n", "y"])
+    tv_queue(mut s, ["m", "n", "y", "z"])
+    assert answer(mut s, "ids=m%2Cn%2Cy%2Cz", 200, films_json(["m", "n", "y", "z"]))
+    assert answer(mut s, "ids=m%2Cn%2Cy&", 200, films_json(["m", "n", "y"])) && there(s) == "mnyz"
+}
+
+test "the television gets time to take in what it was sent" {
+    let s = tv_plays(["m", "n"])
+    for id in ["y", "z"] { s.enqueue([Item { id: id.clone(), name: id.clone(), kind: "Movie" }], false) }
+    tv_queue(mut s, ["m", "n", "y"], 1)
+    assert there(s) == "mnyz" && waiting(s, "/Items?") == 0
+    tv_queue(mut s, ["m", "n", "y", "z"])
+    assert there(s) == "mnyz" && waiting(s, "/Items?") == 0
+}
+
+/// `after` seconds later the television plays nothing.
+fn tv_rests(mut s: State, after: u64) {
+    s.now += after * SECOND
+    s.tick()
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, "[{\"Id\":\"tv\",\"DeviceId\":\"d1\",\"DeviceName\":\"Salon\"}]")
+}
+
+test "what is started on the television after a rest shows" {
+    let s = tv_plays(["m", "n"])
+    tv_rests(mut s, 4)
+    tv_queue(mut s, ["m", "x", "y"])
+    assert answer(mut s, "ids=m%2Cx%2Cy", 200, films_json(["m", "x", "y"])) && there(s) == "mxy"
+    // A rest while it turns to what it was sent says nothing.
+    s.play_list([Item { id: "m", kind: "Movie" }, Item { id: "n", kind: "Movie" }], 0, false, .None)
+    tv_rests(mut s, 1)
+    tv_queue(mut s, ["m", "x", "y"])
+    assert there(s) == "mn" && waiting(s, "/Items?") == 0
+}
+
+test "a title added while the television's queue is asked for doesn't stand in for it" {
+    let s = tv_plays(["m", "n"])
+    tv_queue(mut s, ["m", "n", "y"])
+    s.enqueue([Item { id: "z", name: "z", kind: "Movie" }], false)
+    assert answer(mut s, "ids=m%2Cn%2Cy", 200, films_json(["m", "n", "y"])) && there(s) == "mnz"
+    tv_queue(mut s, ["m", "n", "y"])
+    assert answer(mut s, "ids=m%2Cn%2Cy", 200, films_json(["m", "n", "y"])) && there(s) == "mny"
+}
+
+test "of a long queue on the television the part that plays shows" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    let ids = ["t$n" for n in 0u64..190]
+    ids.push("m")
+    tv_queue(mut s, ids)
+    assert answer(mut s, "ids=t11%2C", 200, films_json(ids.slice(11, 191)))
+    assert s.line_up().items.len() == 180 && s.line_up().at == 179
+    // What is known already stays when it grows.
+    ids.push("z")
+    tv_queue(mut s, ids)
+    assert answer(mut s, "ids=t12%2C", 200, films_json(ids.slice(12, 192)))
+    assert s.line_up().items.len() == 181 && s.line_up().items[s.line_up().at].id == "m"
+    tv_queue(mut s, ids)
+    assert s.line_up().items.len() == 181 && waiting(s, "/Items?") == 0
+}
+
+test "the television's queue shows again when it is started once more after something else" {
+    let s = tv_plays(["m", "n"])
+    // A single film, about whose queue nothing is said.
+    s.now += 4 * SECOND
+    s.tick()
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, tv_json(100, "false").replace("\"Id\":\"m\"", "\"Id\":\"k\"")) && s.deck().item.id == "k" && there(s) == ""
+    tv_rests(mut s, 1)
+    tv_queue(mut s, ["m", "n"])
+    assert answer(mut s, "ids=m%2Cn&", 200, films_json(["m", "n"])) && there(s) == "mn"
+}
+
+test "a television that is slow to start keeps the list it was sent" {
+    let s = tv_plays(["m", "o"])
+    s.play_list([Item { id: "k", kind: "Movie" }, Item { id: "l", kind: "Movie" }], 0, false, .None)
+    for _ in 0..3 { tv_rests(mut s, 2) }
+    // The server still names what it had before.
+    tv_queue(mut s, ["m", "o"], 1, "k")
+    assert there(s) == "kl" && waiting(s, "/Items?") == 0
+    tv_queue(mut s, ["k", "l"], 1, "k")
+    assert there(s) == "kl" && waiting(s, "/Items?") == 0
+}
+
+test "a long queue on the television is followed to where it plays" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    let ids = ["t$n" for n in 0u64..400]
+    tv_queue(mut s, ids, 4, "t200")
+    assert answer(mut s, "ids=t110%2C", 200, films_json(ids.slice(110, 290))) && s.line_up().at == 90
+    // Back a little: known.
+    tv_queue(mut s, ids, 1, "t199")
+    assert waiting(s, "/Items?") == 0 && s.line_up().items.len() == 180 && s.line_up().at == 89
+    // Far on: another part, and nothing of the first with a gap in between.
+    tv_queue(mut s, ids, 1, "t390")
+    assert answer(mut s, "ids=t220%2C", 200, films_json(ids.slice(220, 400)))
+    assert s.line_up().items.len() == 180 && s.line_up().items[0].id == "t220" && s.line_up().at == 170
+}
+
+test "a queue the television goes back to shows again" {
+    let s = tv_plays(["m", "n"])
+    tv_queue(mut s, ["m", "n"], 4, "k")
+    assert there(s) == "" && waiting(s, "/Items?") == 0
+    tv_queue(mut s, ["m", "n"], 1)
+    // The server doesn't give the one that plays: once is enough.
+    assert answer(mut s, "ids=m%2Cn&", 200, films_json(["n"]))
+    tv_queue(mut s, ["m", "n"], 1)
+    assert waiting(s, "/Items?") == 0
+    tv_queue(mut s, ["m", "n"], 1, "n")
+    assert answer(mut s, "ids=m%2Cn&", 200, films_json(["m", "n"])) && there(s) == "mn"
+    // Later it is missed again.
+    tv_queue(mut s, ["m", "n"], 1, "k")
+    tv_queue(mut s, ["m", "n"], 1, "n")
+    assert answer(mut s, "ids=m%2Cn&", 200, films_json(["m", "n"])) && there(s) == "mn"
+}
+
+/// Sends the television these films.
+fn send_films(mut s: State, ids: Vec<str>) { s.play_list([Item { id: i.clone(), name: i.clone(), kind: "Movie" } for i in ids], 0, false, .None) }
+
+test "an outdated queue of the television doesn't replace what it was sent" {
+    let s = tv_plays(["m", "o"])
+    send_films(mut s, ["k", "l"])
+    // One without what plays.
+    for _ in 0..2 { tv_queue(mut s, ["x", "y"], 4, "k") }
+    assert there(s) == "kl" && waiting(s, "/Items?") == 0
+    // The list before the last one, which has the same title in it.
+    send_films(mut s, ["k", "p"])
+    tv_queue(mut s, ["v", "w"], 4, "k")
+    tv_queue(mut s, ["k", "l"], 1, "k")
+    assert there(s) == "kp" && waiting(s, "/Items?") == 0
+    // After its own, or when it was sent what it had, a change is one.
+    tv_queue(mut s, ["k", "p"], 1, "k")
+    tv_queue(mut s, ["k", "p", "z"], 1, "k")
+    assert answer(mut s, "ids=k%2Cp%2Cz", 200, films_json(["k", "p", "z"])) && there(s) == "kpz"
+    press(mut s, .Jump(1))
+    tv_queue(mut s, ["k", "p"], 4, "p")
+    assert answer(mut s, "ids=k%2Cp&", 200, films_json(["k", "p"])) && there(s) == "kp"
+}
+
+test "once the television names what it was sent, a change counts" {
+    let s = tv_plays(["m", "o"])
+    tv_queue(mut s, ["m", "p", "n"])
+    assert answer(mut s, "ids=m%2Cp%2Cn&", 200, films_json(["m", "p", "n"]))
+    // Sent in two steps what it had already.
+    send_films(mut s, ["m", "p"])
+    s.enqueue([Item { id: "n", name: "n", kind: "Movie" }], false)
+    tv_queue(mut s, ["m", "p", "n"])
+    tv_queue(mut s, ["m", "p", "n", "z"])
+    assert answer(mut s, "ids=m%2Cp%2Cn%2Cz", 200, films_json(["m", "p", "n", "z"])) && there(s) == "mpnz"
+    // Only the next one after it was sent a list is doubted.
+    send_films(mut s, ["m", "p"])
+    tv_queue(mut s, ["m", "o"])
+    assert there(s) == "mp" && waiting(s, "/Items?") == 0
+    tv_queue(mut s, ["m", "q"])
+    assert answer(mut s, "ids=m%2Cq&", 200, films_json(["m", "q"])) && there(s) == "mq"
+}
+
+test "a television that doesn't play what it was sent shows its own queue again" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    tv_queue(mut s, ["m", "n"])
+    assert answer(mut s, "ids=m%2Cn&", 200, films_json(["m", "n"]))
+    send_films(mut s, ["k", "l"])
+    tv_queue(mut s, ["m", "n"])
+    assert answer(mut s, "ids=m%2Cn&", 200, films_json(["m", "n"])) && there(s) == "mn"
+}

@@ -86,7 +86,7 @@ pub fn State.play_list(mut s: State, move items: Vec<Item>, at: u64, shuffled: b
         return
     }
     s.queue = Queue { items: move order, at: start, plain: if shuffled { move list } else { [] }, repeat: s.repeat_for(first) }
-    s.begin(move first, how.clone(), from)
+    s.begin_anew(move first, how.clone(), from)
 }
 
 /// Whether something may be shown before a title that starts `from` so many seconds into it.
@@ -106,7 +106,7 @@ fn State.play_after(mut s: State, before: Vec<Item>, items: Vec<Item>, plain: Ve
     let first = all[0].clone()
     let (chosen, start): (Choices, Option<f64>) = if trailers == 0 { (how.clone(), from) } else { (Choices {}, .Some(0.0)) }
     s.queue = Queue { items: if all.len() > 1 { move all } else { [] }, plain: plain.clone(), trailers, wished: items[0].id.clone(), how: how.clone(), from }
-    s.begin(move first, move chosen, start)
+    s.begin_anew(move first, move chosen, start)
 }
 
 /// Fetches everything in a list or a library and plays it.
@@ -185,6 +185,8 @@ fn State.shuffle(mut s: State, on: bool) {
         // Trailers stay in front, and what they were shown for stays behind them.
         let list = s.queue.items.slice(0, s.queue.trailers)
         let rest = s.queue.items.slice(s.queue.trailers, s.queue.items.len())
+        // What they were shown for may have been taken out.
+        if on && rest.is_empty() { return }
         let own = std.mem.take(mut s.queue.plain)
         if on { s.queue.plain = rest.clone() }
         for i in if on { mixed_up(rest, 0, s.now) } else { own } { list.push(i.clone()) }
@@ -254,7 +256,8 @@ fn State.go_to(mut s: State, forward: bool) {
     if s.in_party() { let e = s.party.entry(); s.ask_entry(if forward { "NextItem" } else { "PreviousItem" }, e); return }
     let .Some(item) = (if forward { s.player.next.clone() } else { s.player.previous.clone() }) else { return }
     let n = s.queue.items.len()
-    if s.queue.is_list() { s.queue.at = if forward { (s.queue.at + 1) % n } else { (s.queue.at + n - 1) % n } }
+    // Beside a title that is alone in its list are the episodes of its show, which aren't in it.
+    if s.queue.is_list() { s.queue.at = if forward { (s.queue.at + 1) % n } else { (s.queue.at + n - 1) % n } } else { s.queue = Queue { repeat: s.queue.repeat } }
     s.turn_to_title(move item)
 }
 

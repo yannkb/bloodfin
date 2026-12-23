@@ -205,7 +205,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             if s.remote.player.item.id == item { s.remote.player.lyrics = r.lyrics.clone() }
         }
         .Peers => s.on_peers(body)
-        .PeerQueue => s.on_peer_queue(body)
+        .PeerQueue => s.on_peer_queue(id, body)
         .Told => {}
         .Ordered(o) => if !o.starts() || s.starts == id { s.on_ordered(o, body) }
         .Photos(beside) => if !beside.is_empty() || s.starts == id { s.on_photos(beside, body) }
@@ -314,7 +314,8 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         .Farewell(left) | .Tuning { left, .. } => s.go_on_farewell(left)
         .Awake => s.on_awake(id, status)
         .Gathered(_) | .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) | .Listings(_) => s.toast(why)
+        .PeerQueue => s.on_no_peer_queue(id)
         // Extras: the page works without them.
-        .Theme(_) | .Circles | .PeerQueue | .Advice(_) | .Found(_) | .Spoken(_) | .Repeats(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Ignored => {}
+        .Theme(_) | .Circles | .Advice(_) | .Found(_) | .Spoken(_) | .Repeats(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Ignored => {}
     }
 }

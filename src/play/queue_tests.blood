@@ -349,3 +349,61 @@ test "another language chosen near the end counts for the episode opened already
     assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
     assert std.text.join(told(s), "\n").contains("follow ") && std.text.join(told(s), "\n").contains("aid=2")
 }
+
+test "the title that plays, started anew, is followed by what is in the new list" {
+    let s = four()
+    s.enqueue([clip("x")], true)
+    s.play_list([clip("b"), clip("c")], 0, false, .None)
+    assert s.player.next is .Some(n) && n.id == "c" && s.player.previous.is_none()
+    hear_reports(mut s)
+    opens(mut s)
+    // The offer that was turned down was another one.
+    press(mut s, .Decline)
+    s.play_list([clip("a"), clip("b"), clip("d")], 1, false, .None)
+    hear_reports(mut s)
+    opens(mut s)
+    finishes(mut s)
+    assert s.player.item.id == "d" && s.queue.at == 2
+}
+
+test "the title that plays, started by itself, leaves its list" {
+    let s = four()
+    s.home.shelves = [Shelf { key: "resume", items: [clip("b")] }]
+    act(mut s, .Play { id: "b", resume: true })
+    assert s.queue.items.is_empty() && s.player.next.is_none() && s.player.previous.is_none()
+    hear_reports(mut s)
+    opens(mut s)
+    finishes(mut s)
+    assert !s.player.is_open()
+    let t = four()
+    t.home.shelves = [Shelf { key: "resume", items: [clip("b")] }]
+    act(mut t, .PlayAt { id: "b", at: 30.0 })
+    assert t.player.position == 30.0 && t.player.next.is_none()
+    // An episode is followed by the next of its show again.
+    let e = episode_two()
+    start_film(mut e, 1800.0)
+    e.enqueue([clip("x")], true)
+    act(mut e, .Play { id: "e2", resume: true })
+    assert e.player.next.is_none() && answer(mut e, "adjacentTo=e2", 200, list_json([episode_json(2, 0), episode_json(3, 0)], 2))
+    assert e.player.next is .Some(n) && n.id == "e3"
+}
+
+test "mixing does nothing when only trailers are left" {
+    let s = trailers_first(true)
+    for _ in 0..3 { s.dequeue(2) }
+    assert order(s) == "t1t2"
+    press(mut s, .Shuffle(true))
+    assert order(s) == "t1t2" && s.queue.plain.is_empty() && s.player.item.id == "t1"
+}
+
+test "an episode that follows one alone in its list doesn't stand behind it" {
+    let s = signed_in()
+    let one = decoded<Item>(std.bytes.of_str(episode_json(2, 0))) ?? Item {}
+    s.play_list([one.clone()], 0, false, .None)
+    assert order(s) == "e2" && answer(mut s, "adjacentTo=e2", 200, list_json([episode_json(2, 0), episode_json(3, 0)], 2))
+    opens(mut s)
+    press(mut s, .Next)
+    assert s.player.item.id == "e3" && s.queue.items.is_empty()
+    s.enqueue([clip("x")], false)
+    assert order(s) == "e3x" && s.queue.at == 0 && s.player.next is .Some(n) && n.id == "x"
+}

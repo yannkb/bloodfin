@@ -5,6 +5,8 @@ namespace bloodfin
 const ASK_DEVICE: u64 = SECOND
 /// So many titles are sent to it at most: their ids are a part of the address.
 const SENT_MOST: u64 = 180
+/// After it was sent titles, what it says of its queue may be from before that for so long.
+const OBEYS_WITHIN: u64 = 3 * SECOND
 
 /// Where a playback stands, as its device last told the server.
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
@@ -48,6 +50,15 @@ pub struct Remote {
     shuffled: bool = false
     /// What its queue was made of.
     entries: Vec<Entry> = []
+    /// The request for their titles that counts, 0 for none, and whether that failed.
+    asked: u64 = 0
+    missed: bool = false
+    /// It was sent a list and hasn't named that yet, so the next it names may be an older one.
+    unsure: bool = false
+    /// What plays, if its queue was asked for because that wasn't in the known part. Once is enough: the server may not give it.
+    sought: str = ""
+    /// From then on its word about its queue counts again.
+    obeys_at: u64 = 0
     volume: f64 = 100.0
     muted: bool = false
     /// When to tell it a new volume: not at each move of the pointer.
@@ -129,7 +140,6 @@ fn State.follow_peer(mut s: State, p: Peer) {
     s.remote.queue.repeat = repeat_of(said.repeat_mode)
     let .Some(i) = p.now_playing_item else {
         s.remote.player = Player { menu: s.remote.player.menu }
-        s.remote.entries = []
         s.remote.told_at = -1.0
         return
     }
@@ -149,12 +159,46 @@ fn State.follow_peer(mut s: State, p: Peer) {
         s.remote.told = s.now
     }
     s.remote.clock(s.now)
-    // The server often doesn't know the queue. What this app sent there does as well, as long as it plays that.
-    if p.now_playing_queue.len() > 1 && p.now_playing_queue != s.remote.entries {
-        s.remote.entries = p.now_playing_queue.clone()
-        if in_list(s.remote.queue.items, i.id).is_none() { s.send(.PeerQueue, Request.titles(s.uid(), [e.id.clone() for e in p.now_playing_queue])) }
-    } else if in_list(s.remote.queue.items, i.id).is_none() { s.remote.queue.items = [] }
+    s.follow_queue(p.now_playing_queue, i.id, p.playlist_item_id ?? "")
     s.remote.find_place(p.playlist_item_id ?? "")
+}
+
+/// Takes over the queue it names while it plays `id`, which is its entry `entry`. The server often doesn't know that queue. What this
+/// app sent there does as well, as long as it plays that.
+fn State.follow_queue(mut s: State, named: Vec<Entry>, id: str, entry: str) {
+    if s.now < s.remote.obeys_at { return }
+    let here = in_list(s.remote.queue.items, id).is_some()
+    if s.remote.sought != id { s.remote.sought = "" }
+    let at: u64 = 0
+    for n in 0..named.len() { if named[n].id == id && (named[at].id != id || named[n].playlist_item_id == .Some(entry.clone())) { at = n } }
+    // One without the title that plays is out of date.
+    let known = !named.is_empty() && named[at].id == id
+    // It went back to that queue, or on to a part of a long one that isn't known.
+    let astray = !here && s.remote.asked == 0 && s.remote.sought != id && known
+    let fresh = known && named != s.remote.entries
+    let news = fresh && !s.remote.unsure && !s.remote.queue.is_of(named)
+    if s.remote.queue.is_of(named) { s.remote.unsure = false }
+    if fresh {
+        s.remote.entries = named.clone()
+        s.remote.unsure = false
+        s.remote.asked = 0
+        s.remote.missed = false
+    }
+    if named.len() > 1 && (news || s.remote.missed || (fresh && !here) || astray) {
+        // Of a long one those around the title that plays.
+        let from = std.num.min<u64>(at - std.num.min<u64>(at, SENT_MOST / 2), named.len() - std.num.min<u64>(named.len(), SENT_MOST))
+        s.send(.PeerQueue, Request.titles(s.uid(), [e.id.clone() for e in named.slice(from, named.len())]))
+        s.remote.asked = s.last_id
+        s.remote.missed = false
+        if !here { s.remote.sought = id.clone() }
+    } else if news || (!here && s.remote.asked == 0) { s.remote.queue.items = [] }
+}
+
+/// Whether it has these titles in this order.
+fn Queue.is_of(q: Queue, all: Vec<Entry>) -> bool {
+    if q.items.len() != all.len() { return false }
+    for n in 0..all.len() { if q.items[n].id != all[n].id { return false } }
+    true
 }
 
 /// Works out where it is by now.
@@ -180,13 +224,24 @@ fn Remote.find_place(mut r: Remote, entry: str) {
     r.player.previous = if at > 0 && at < n { .Some(r.queue.items[at - 1].clone()) } else { .None }
 }
 
-/// The titles of its queue, in the order it named them.
-fn State.on_peer_queue(mut s: State, body: [u8]) {
-    let all = titles_in(body) ?? []
+/// The titles of its queue, in the order it named them. An older answer is about a queue it no longer has.
+fn State.on_peer_queue(mut s: State, id: u64, body: [u8]) {
+    if s.remote.asked != id { return }
+    let .Some(all) = titles_in(body) else { s.on_no_peer_queue(id); return }
+    s.remote.asked = 0
     let list: Vec<Item> = []
+    // With a part it has left there would be a gap in between.
+    if in_list(s.remote.queue.items, s.remote.player.item.id).is_some() { for i in s.remote.queue.items { all.push(i.clone()) } }
     for e in s.remote.entries { if in_list(all, e.id) is .Some(i) { list.push(Item { playlist_item_id: e.playlist_item_id.clone(), ..i.clone() }) } }
     s.remote.queue.items = move list
     s.remote.find_place("")
+}
+
+/// They couldn't be had, and are asked for again when it next says what it plays.
+fn State.on_no_peer_queue(mut s: State, id: u64) {
+    if s.remote.asked != id { return }
+    s.remote.asked = 0
+    s.remote.missed = true
 }
 
 fn repeat_of(mode: str) -> Repeat { match mode { "RepeatAll" => .All, "RepeatOne" => .One, _ => .Off } }
@@ -216,6 +271,12 @@ fn State.play_there(mut s: State, items: Vec<Item>, n: u64, at: f64, command: st
         for i in rest { list.push(i.clone()) }
     }
     s.remote.queue.items = move list
+    // An answer to come knows nothing of this. What was added goes with the queue it was about, so that is asked for again.
+    s.remote.missed = command != "PlayNow" && (s.remote.missed || s.remote.asked != 0)
+    s.remote.asked = 0
+    s.remote.sought = ""
+    if command == "PlayNow" { s.remote.unsure = !s.remote.queue.is_of(s.remote.entries) }
+    s.remote.obeys_at = s.now + OBEYS_WITHIN
     s.send(.Told, Request { method: "POST", path: with_query("/Sessions/${s.remote.id}/Playing", [
         ("playCommand", command.clone()), ("itemIds", std.text.join(ids, ",")), ("startIndex", if n > from { "${n - from}" } else { "" }), ("startPositionTicks", if at > 0.0 { "${(at * TICKS).to_i64()}" } else { "" })
         ("mediaSourceId", how.version.clone()), ("audioStreamIndex", track_text(how.audio)), ("subtitleStreamIndex", track_text(how.subtitle))
