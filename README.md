@@ -54,17 +54,17 @@ blood test                                       # state, replies, playback rule
 JF_STEPS=steps.txt blood test -k drive           # the real app, offscreen, against a real server
 ```
 
-`drive_tests.blood` explains the steps: click, type, press keys, wait for something, save a picture. Use a
+`src/drive_tests.blood` explains the steps: click, type, press keys, wait for something, save a picture. Use a
 throwaway server: playing changes the watch history of the account.
 
-`app.blood` and `player.blood` only decide: they change the state and queue jobs. `outside.blood` carries the
-jobs out once per turn of the loop, and native threads wake that loop through a pipe.
-
-| File | What it holds |
+| Folder | What it does |
 | --- | --- |
-| `api.blood` | Requests to the server and the shape of its replies |
-| `app.blood`, `player.blood` | State and actions, playback |
-| `pages.blood`, `stage.blood`, `look.blood` | UI: pages, player, shared parts |
-| `outside.blood`, `main.blood` | Network, pictures, settings, Keychain; the window |
-| `mpv.blood`, `native/mpv.c` | The player core, drawing into a texture the UI shows |
-| `native/net.m`, `native/mac.m` | HTTP through URLSession; media keys, full screen, cursor, display sleep |
+| `src/state/` | Decides, without any I/O: `app` holds the state and what changes it, `player` the same for playback, `api` the requests to the server and the shape of its replies |
+| `src/ui/` | Draws the state: `pages`, `stage` (the player) and `look` (shared parts) |
+| `src/io/` | Everything with an effect: `outside` (network, pictures, settings, Keychain), `mpv` (the player core) and `native` (bindings to `native/`) |
+| `native/` | C and Objective-C: `mpv.c` draws into a texture the UI shows, `net.m` does HTTP through URLSession, `mac.m` media keys, full screen, cursor and display sleep |
+
+`src/main.blood` ties them to a window. The state queues jobs, `outside.blood` carries them out once per turn
+of the loop, and native threads wake that loop through a pipe.
+
+Tests sit next to what they test. Every file is in `namespace bloodfin`, whatever its folder.

@@ -1,7 +1,6 @@
 /// A native Jellyfin client for macOS.
 ///
-/// `app.blood` and `player.blood` hold the state and decide, `pages.blood` and `stage.blood` draw it,
-/// and `outside.blood` does everything with an effect. This file ties them to a window.
+/// `state/` decides, `ui/` draws and `io/` does everything with an effect. This file ties them to a window.
 namespace bloodfin
 
 /// The window for a state.

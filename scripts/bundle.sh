@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
 
 name="Bloodfin"
-version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' api.blood)
+version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/state/api.blood)
 app="dist/$name.app"
 rm -rf dist
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/icon.iconset
