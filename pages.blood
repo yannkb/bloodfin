@@ -100,10 +100,10 @@ fn sign_in(mut v: ui.View<Msg>, s: State) {
     }
 }
 
-/// The app's mark: a play sign on a tile.
+/// The app's mark: a drop on a tile.
 fn app_mark(mut v: ui.View<Msg>, key: str, side: f32) {
-    let tile = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink(0xaa5cc3), to: ink(ACCENT), vertical: true }), radius: side * 0.23, squircle: true })
-    v.col(key, ui.Box { style: tile, w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v => icon(mut v, "play", "play.fill", side * 0.42, 0xffffff) }
+    let tile = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink(0xff3d52), to: ink(0xb00d22), vertical: true }), radius: side * 0.23, squircle: true })
+    v.col(key, ui.Box { style: tile, w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v => icon(mut v, "drop", "drop.fill", side * 0.5, 0xffffff) }
     v.decorative()
 }
 

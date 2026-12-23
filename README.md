@@ -1,3 +1,5 @@
+<img src="assets/icon.svg" alt="A grinning shark fin made of blood, in a sea of blood" width="144">
+
 # Bloodfin
 
 A native macOS client for a [Jellyfin](https://jellyfin.org) server, written in
