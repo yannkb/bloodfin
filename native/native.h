@@ -17,6 +17,7 @@ void jf_mpv_unobserve(uint64_t player, uint64_t id); // everything observed with
 double jf_mpv_clock(uint64_t player, double *cached); // the position and the end of the cache in seconds, NAN while unknown
 void jf_mpv_resize(uint64_t player, uint32_t w, uint32_t h); // in pixels
 void jf_mpv_layer(uint64_t player, uint64_t layer); // frames go there from now on, see `jf_video_open`; 0 for none
+void jf_mpv_seen(int32_t on); // whether anyone can see the window; frames nobody sees aren't drawn
 uint64_t jf_mpv_frame(uint64_t player); // grows with each finished frame, 0 before the first
 int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot); // binds the newest frame; 1 when bound
 // The next event the app follows: a JF_EV_* kind, or 0 once the queue is empty. `name` gets the property's

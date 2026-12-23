@@ -81,6 +81,18 @@ static NSView *ui_view(NSWindow *w) {
     return nil;
 }
 
+// Above the window's background and below the UI, which is see-through wherever it draws nothing.
+static NSView *video;
+
+// Covered by another window, minimised, hidden, on another space or a display that sleeps: a film goes on, but unseen.
+static void look_if_seen(NSWindow *w) { jf_mpv_seen((w.occlusionState & NSWindowOcclusionStateVisible) != 0); }
+
+static void follow_sight(void) {
+    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (video && video.window == n.object) look_if_seen(n.object);
+    }];
+}
+
 // What a click means can depend on them, so the loop looks when they change.
 static void follow_modifiers(void) {
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
@@ -119,6 +131,7 @@ void jf_app_setup(void) {
     follow_fullscreen();
     follow_right_clicks();
     follow_modifiers();
+    follow_sight();
     answer_quit();
     MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
     [c.togglePlayPauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { return press(JF_KEY_TOGGLE, 0); }];
@@ -185,13 +198,11 @@ int32_t jf_window_fullscreen(uint64_t window) {
     return out_of_window ? 2 : 0;
 }
 
-// Above the window's background and below the UI, which is see-through wherever it draws nothing.
-static NSView *video;
-
 uint64_t jf_video_open(uint64_t window) {
     NSView *root = window_of(window).contentView, *ui = ui_view(window_of(window));
     if (!ui) return 0;
     jf_video_close();
+    look_if_seen(window_of(window));
     CALayer *l = [CALayer layer];
     l.opaque = YES;
     l.backgroundColor = NSColor.blackColor.CGColor;
@@ -207,6 +218,7 @@ uint64_t jf_video_open(uint64_t window) {
 void jf_video_close(void) {
     [video removeFromSuperview];
     video = nil;
+    jf_mpv_seen(1); // the window isn't followed from here on, and a player without a layer needs its frames
 }
 
 void jf_layer_show(void *layer, void *surface) {

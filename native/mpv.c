@@ -53,7 +53,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     // Guarded by `mu`.
-    bool ready, failed, quit, update;
+    bool ready, failed, quit, update, redraw;
     void *layer; // where frames show, or NULL to only publish them
     News *first, *last; // for the UI, oldest first
     uint32_t want_w, want_h;
@@ -66,6 +66,9 @@ typedef struct {
     IOSurfaceRef surf[POOL];
     GLuint tex[POOL], fbo[POOL];
 } Player;
+
+static Player *in_window; // whose frames have a layer; the UI thread's own
+static _Atomic bool unseen; // nobody can see the window
 
 static void *gl_symbol(void *ctx, const char *name) {
     (void)ctx;
@@ -174,8 +177,8 @@ static int free_surface(Player *v) {
 }
 
 static void draw(Player *v) {
-    int i = v->w ? free_surface(v) : -1;
-    int skip = i < 0; // no target: mpv still needs to be told the frame was handled
+    int i = v->w && !atomic_load(&unseen) ? free_surface(v) : -1;
+    int skip = i < 0; // no target or no viewer: mpv still needs to be told the frame was handled
     int flip = 0;
     mpv_opengl_fbo fbo = { .fbo = skip ? 0 : (int)v->fbo[i], .w = (int)v->w, .h = (int)v->h, .internal_format = GL_RGBA8 };
     mpv_render_param params[] = {
@@ -219,10 +222,10 @@ static void *render_main(void *arg) {
 
     while (err >= 0) {
         pthread_mutex_lock(&v->mu);
-        while (!v->quit && !v->update && v->want_w == v->w && v->want_h == v->h) pthread_cond_wait(&v->cv, &v->mu);
-        bool quit = v->quit, update = v->update;
+        while (!v->quit && !v->update && !v->redraw && v->want_w == v->w && v->want_h == v->h) pthread_cond_wait(&v->cv, &v->mu);
+        bool quit = v->quit, update = v->update, redraw = v->redraw;
         uint32_t w = v->want_w, h = v->want_h;
-        v->update = false;
+        v->update = v->redraw = false;
         pthread_mutex_unlock(&v->mu);
         if (quit) break;
         bool resized = w != v->w || h != v->h;
@@ -232,7 +235,7 @@ static void *render_main(void *arg) {
             pthread_mutex_unlock(&v->mu);
         }
         uint64_t flags = update ? mpv_render_context_update(v->rc) : 0;
-        if (resized || (flags & MPV_RENDER_UPDATE_FRAME)) draw(v);
+        if (resized || redraw || (flags & MPV_RENDER_UPDATE_FRAME)) draw(v);
     }
 
     if (v->rc) mpv_render_context_free(v->rc);
@@ -362,6 +365,7 @@ static void *close_main(void *arg) {
 void jf_mpv_close(uint64_t player) {
     Player *v = (Player *)(uintptr_t)player;
     if (!v) return;
+    if (in_window == v) in_window = NULL;
     pthread_mutex_lock(&v->mu);
     v->quit = true;
     v->layer = NULL;
@@ -427,10 +431,21 @@ double jf_mpv_clock(uint64_t player, double *cached) {
 void jf_mpv_layer(uint64_t player, uint64_t layer) {
     Player *v = (Player *)(uintptr_t)player;
     if (!v) return;
+    if (layer) in_window = v;
+    else if (in_window == v) in_window = NULL;
     pthread_mutex_lock(&v->mu);
     v->layer = (void *)(uintptr_t)layer;
     if (v->layer && v->front >= 0) jf_layer_show(v->layer, v->surf[v->front]);
     pthread_mutex_unlock(&v->mu);
+}
+
+void jf_mpv_seen(int32_t on) {
+    atomic_store(&unseen, !on);
+    if (!on || !in_window) return;
+    pthread_mutex_lock(&in_window->mu);
+    in_window->redraw = true; // while paused no new frame would come
+    pthread_cond_signal(&in_window->cv);
+    pthread_mutex_unlock(&in_window->mu);
 }
 
 void jf_mpv_resize(uint64_t player, uint32_t w, uint32_t h) {
