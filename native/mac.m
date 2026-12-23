@@ -117,32 +117,6 @@ static void follow_right_clicks(void) {
     }];
 }
 
-// macOS moves a window by the zone of its title bar, and the toolkit hands it every press there. The release may then never
-// come (see `performWindowDragWithEvent:`), and the app would believe the button down until the next click: what was pressed
-// stays lit, its tooltip open. A mouse that goes on without a button down gives it away. The release made up for it is far
-// outside, so it clicks nothing. It takes the pointer away too, so the move that gave it away comes again behind it. Only for
-// presses in that zone: one made up for a slider would set it to its start.
-static void follow_presses(void) {
-    static __weak NSWindow *pressed;
-    enum { made_up = -1 };
-    NSEventMask all = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved | NSEventMaskMouseExited;
-    [NSEvent addLocalMonitorForEventsMatchingMask:all handler:^NSEvent *(NSEvent *e) {
-        if (e.type == NSEventTypeLeftMouseDown) {
-            pressed = ui_view(e.window) && e.locationInWindow.y >= NSMaxY(e.window.contentLayoutRect) ? e.window : nil;
-        } else if (e.type == NSEventTypeLeftMouseUp) {
-            pressed = nil;
-            if (e.eventNumber == made_up) return nil; // only the toolkit needs this one
-        } else if (pressed && !(NSEvent.pressedMouseButtons & 1)) {
-            if (e.type == NSEventTypeMouseMoved) [NSApp postEvent:e atStart:YES];
-            [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(-9999, -9999) modifierFlags:0
-                                               timestamp:e.timestamp windowNumber:pressed.windowNumber context:nil
-                                             eventNumber:made_up clickCount:1 pressure:0] atStart:YES];
-            pressed = nil;
-        }
-        return e;
-    }];
-}
-
 // In full screen the title bar is a window of macOS's own over the top of ours. Even while it is hidden, macOS sends it all moves
 // once the mouse has touched its place, however far away the mouse goes, until it enters our window anew. The toolkit only hears of
 // moves sent to its own windows, so the last tab stayed lit. They are sent again, to our window if that is what is really under
@@ -187,7 +161,6 @@ void jf_app_setup(void) {
     media_keys = [NSMutableArray array];
     follow_fullscreen();
     follow_right_clicks();
-    follow_presses();
     follow_moves();
     follow_modifiers();
     follow_sight();
