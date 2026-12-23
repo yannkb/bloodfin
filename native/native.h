@@ -92,6 +92,7 @@ int32_t jf_edited(uint64_t *len); // 1 once when the text was accepted; fetch it
 void jf_edited_text(uint8_t *dst, size_t cap);
 void jf_copy_text(const uint8_t *text, size_t len); // to the clipboard
 void jf_window_float(uint64_t window, int32_t on); // stays above other apps' windows
+void jf_window_movable(uint64_t window, int32_t on); // off: a press in the title bar's zone doesn't move it, nor macOS when its display goes
 void jf_hide_cursor(void); // until the mouse moves
 size_t jf_host_name(uint8_t *dst, size_t cap);
 void jf_keychain_remove(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len);

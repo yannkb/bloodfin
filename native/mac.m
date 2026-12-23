@@ -50,11 +50,13 @@ static void follow_fullscreen(void) {
         out_of_window = true;
         ((NSWindow *)n.object).toolbar.visible = NO;
     }];
-    [c addObserverForName:NSWindowDidExitFullScreenNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        out_of_window = false;
-        ((NSWindow *)n.object).toolbar.visible = YES; // any earlier, and macOS puts back what it was on entering
-        jf_wake();
-    }];
+    // The second is the toolkit's own, for when macOS gives up on the way in.
+    for (NSNotificationName name in @[ NSWindowDidExitFullScreenNotification, @"BloodUiWindowDidFailToEnterFullScreenNotification" ])
+        [c addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+            out_of_window = false;
+            ((NSWindow *)n.object).toolbar.visible = YES; // any earlier, and macOS puts back what it was on entering
+            jf_wake();
+        }];
 }
 
 // Logging out or restarting asks every app to quit. The toolkit answers no and quits a moment later, but for
@@ -114,6 +116,32 @@ static void follow_right_clicks(void) {
     }];
 }
 
+// macOS moves a window by the zone of its title bar, and the toolkit hands it every press there. The release may then never
+// come (see `performWindowDragWithEvent:`), and the app would believe the button down until the next click: what was pressed
+// stays lit, its tooltip open. A mouse that goes on without a button down gives it away. The release made up for it is far
+// outside, so it clicks nothing. It takes the pointer away too, so the move that gave it away comes again behind it. Only for
+// presses in that zone: one made up for a slider would set it to its start.
+static void follow_presses(void) {
+    static __weak NSWindow *pressed;
+    enum { made_up = -1 };
+    NSEventMask all = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskMouseMoved | NSEventMaskMouseExited;
+    [NSEvent addLocalMonitorForEventsMatchingMask:all handler:^NSEvent *(NSEvent *e) {
+        if (e.type == NSEventTypeLeftMouseDown) {
+            pressed = ui_view(e.window) && e.locationInWindow.y >= NSMaxY(e.window.contentLayoutRect) ? e.window : nil;
+        } else if (e.type == NSEventTypeLeftMouseUp) {
+            pressed = nil;
+            if (e.eventNumber == made_up) return nil; // only the toolkit needs this one
+        } else if (pressed && !(NSEvent.pressedMouseButtons & 1)) {
+            if (e.type == NSEventTypeMouseMoved) [NSApp postEvent:e atStart:YES];
+            [NSApp postEvent:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:NSMakePoint(-9999, -9999) modifierFlags:0
+                                               timestamp:e.timestamp windowNumber:pressed.windowNumber context:nil
+                                             eventNumber:made_up clickCount:1 pressure:0] atStart:YES];
+            pressed = nil;
+        }
+        return e;
+    }];
+}
+
 int32_t jf_modifiers(void) {
     NSEventModifierFlags f = NSEvent.modifierFlags;
     return (f & NSEventModifierFlagCommand ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0);
@@ -130,6 +158,7 @@ void jf_app_setup(void) {
     media_keys = [NSMutableArray array];
     follow_fullscreen();
     follow_right_clicks();
+    follow_presses();
     follow_modifiers();
     follow_sight();
     answer_quit();
@@ -240,6 +269,8 @@ void jf_keep_awake(int32_t on) {
     if (on) IOPMAssertionCreateWithName(on == 1 ? kIOPMAssertionTypePreventUserIdleDisplaySleep : kIOPMAssertionTypePreventUserIdleSystemSleep,
                                         kIOPMAssertionLevelOn, on == 1 ? CFSTR("Playing video") : on == 2 ? CFSTR("Playing music") : CFSTR("Downloading"), &held);
 }
+
+void jf_window_movable(uint64_t window, int32_t on) { window_of(window).movable = on; }
 
 void jf_window_float(uint64_t window, int32_t on) { window_of(window).level = on ? NSFloatingWindowLevel : NSNormalWindowLevel; }
 

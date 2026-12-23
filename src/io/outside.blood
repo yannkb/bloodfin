@@ -84,6 +84,9 @@ pub struct Outside {
 
     pointer_x: f32 = -1.0
     pointer_y: f32 = -1.0
+    /// The pointer is on a control in the zone that macOS moves the window by.
+    on_bar: bool = false
+    movable: bool = true
     awake: i32 = 0
     controls: bool = true
     playing: bool = false
@@ -188,6 +191,10 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
             s.shift_down = held & 2 != 0
         }
         let (x, y) = (slot.session.scene.eph.pointer_x, slot.session.scene.eph.pointer_y)
+        // Asked anew each time: the page can change under a mouse that rests. What takes half the window's height isn't a control
+        // but the film, a photo, or what closes a menu.
+        o.on_bar = screen == WINDOWED && y < BAR_H && slot.session.scene.pick(.Control, x, y) is .Some(p)
+            && slot.session.scene.rect_of(ui.Id { bits: p.target.owner.key }) is .Some(rect) && rect.h < s.h / 2.0
         if x != o.pointer_x || y != o.pointer_y {
             o.pointer_x = x
             o.pointer_y = y
@@ -645,6 +652,11 @@ fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) 
     if awake != o.awake {
         o.awake = awake
         Native.keep_awake(awake)
+    }
+    // A press on a control that isn't quite still would move the window, and click nothing.
+    if o.movable == o.on_bar {
+        o.movable = !o.on_bar
+        Native.window_movable(r.window_handle(ui.app.MAIN), if o.movable { 1 } else { 0 })
     }
     if s.on_top != o.on_top {
         o.on_top = s.on_top
