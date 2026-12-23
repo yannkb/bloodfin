@@ -1,0 +1,36 @@
+/// Bindings to `native/*.{c,m}`; `native.h` documents each function.
+namespace jellyfin
+
+pub extern service Native {
+    fn wake_fd() -> i32 = "jf_wake_fd"
+    fn wake_drain() = "jf_wake_drain"
+
+    fn mpv_open(options: [u8]) -> u64 = "jf_mpv_open"
+    fn mpv_close(player: u64) = "jf_mpv_close"
+    fn mpv_finish() = "jf_mpv_finish"
+    fn mpv_command(player: u64, args: [u8]) = "jf_mpv_command"
+    fn mpv_set(player: u64, name: [u8], value: [u8]) = "jf_mpv_set"
+    fn mpv_observe(player: u64, name: [u8], format: i32) = "jf_mpv_observe"
+    fn mpv_resize(player: u64, w: u32, h: u32) = "jf_mpv_resize"
+    fn mpv_frame(player: u64) -> u64 = "jf_mpv_frame"
+    fn mpv_show(player: u64, window: u64, slot: u32) -> i32 = "jf_mpv_show"
+    fn mpv_next(player: u64, mut name: [u8], mut number: f64, mut text_len: u64) -> i32 = "jf_mpv_next"
+    fn mpv_text(mut dst: [u8]) = "jf_mpv_text"
+
+    fn http_start(id: u64, picture: i32, method: [u8], url: [u8], headers: [u8], body: [u8]) = "jf_http_start"
+    fn http_cancel(id: u64) = "jf_http_cancel"
+    fn http_next(mut status: i32, mut len: u64) -> u64 = "jf_http_next"
+    fn http_take(mut dst: [u8]) = "jf_http_take"
+
+    fn app_setup() = "jf_app_setup"
+    fn window_player(window: u64, on: i32, controls: i32) = "jf_window_player"
+    fn window_fullscreen(window: u64) -> i32 = "jf_window_fullscreen"
+    fn keep_awake(on: i32) = "jf_keep_awake"
+    fn hide_cursor() = "jf_hide_cursor"
+    fn host_name(mut dst: [u8]) -> u64 = "jf_host_name"
+    fn keychain_remove(service: [u8], account: [u8]) = "jf_keychain_remove"
+    fn now_playing(title: [u8], artist: [u8], duration: f64, position: f64, rate: f64) = "jf_now_playing"
+    fn now_playing_art(image: [u8]) = "jf_now_playing_art"
+    fn now_playing_clear() = "jf_now_playing_clear"
+    fn media_key(mut value: f64) -> i32 = "jf_media_key"
+}

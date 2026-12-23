@@ -1,0 +1,25 @@
+/// A native Jellyfin client for macOS: Blood UI, libmpv playback.
+Package {
+    name: "jellyfin"
+    version: "0.1.0"
+    entry: "jellyfin.main"
+    src: "."
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["jf_*"]
+        macos: Link {
+            c_sources: ["native/mpv.c", "native/net.m", "native/mac.m"]
+            include_dirs: ["native"]
+            c_flags: ["-O2", "-I/opt/homebrew/include", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-multichar", "-DGL_SILENCE_DEPRECATION"]
+            libs: ["mpv"]
+            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+            frameworks: ["AppKit", "Foundation", "CoreFoundation", "IOKit", "IOSurface", "MediaPlayer", "OpenGL", "Security"]
+        }
+    }
+}

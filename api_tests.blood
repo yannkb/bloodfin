@@ -1,0 +1,64 @@
+namespace jellyfin
+
+test "server addresses" {
+    assert server_url("  https://media.example.org/jf/ ") == "https://media.example.org/jf"
+    assert server_url("media.example.org") == "https://media.example.org"
+    assert server_url("nas") == "http://nas"
+    assert server_url("nas.local:8096/") == "http://nas.local:8096"
+    assert server_url("192.168.1.10") == "http://192.168.1.10"
+    assert server_url("media.example.org:8096") == "http://media.example.org:8096"
+    assert server_url("http://plain.example.org") == "http://plain.example.org"
+    assert server_url("  ") == ""
+}
+
+test "queries are escaped and skip empty values" {
+    assert escaped("a b&é/~") == "a%20b%26%C3%A9%2F~"
+    assert with_query("/x", [("a", "1"), ("b", ""), ("c", "d e")]) == "/x?a=1&c=d%20e"
+    assert with_query("/x", [("b", "")]) == "/x"
+}
+
+test "the authorization header stays plain ASCII" {
+    let h = authorization("Ann’s \"Mac\"", "id", "tok")
+    for b in std.bytes.of_str(h) { assert b >= 32 && b < 127 }
+    assert h.ends_with(", Token=\"tok\"")
+    assert !authorization("m", "id", "").contains("Token")
+    // Three quoted values plus the version, and nothing that closes a quote early.
+    assert h.split("\"").len() == 11
+}
+
+test "login keeps the password exactly" {
+    assert Request.login("tester", "s3cret \"pass\"&é").body == "{\"Username\":\"tester\",\"Pw\":\"s3cret \\\"pass\\\"&é\"}"
+}
+
+test "an item decodes with unknown, null and missing keys" {
+    let json = "{\"Name\":\"Slack Water\",\"Id\":\"e1\",\"ChannelId\":null,\"Type\":\"Episode\",\"SeriesName\":\"Harbour Lights\",\"SeriesId\":\"s1\",\"IndexNumber\":4,\"ParentIndexNumber\":2,\"RunTimeTicks\":1800230000,\"UserData\":{\"PlaybackPositionTicks\":900115000,\"Played\":false,\"Key\":\"k\"},\"ImageTags\":{\"Primary\":\"t1\"},\"Chapters\":[{\"Name\":\"x\"}]}"
+    let .Some(i) = decoded<Item>(std.bytes.of_str(json)) else { assert false; return }
+    assert i.card_title() == "Harbour Lights"
+    assert i.card_detail() == "S2:E4 · Slack Water"
+    assert i.progress() == 0.5
+    assert i.poster().is_none()
+    let .Some(p) = i.still() else { assert false; return }
+    assert p.path == "/Items/e1/Images/Primary?fillWidth=640&fillHeight=360&quality=90&format=Jpg&tag=t1"
+    assert decoded<Item>(std.bytes.of_str("<html>")).is_none()
+}
+
+test "years" {
+    assert Item { kind: "Movie", production_year: .Some(1999), end_date: .Some("2003-01-01") }.years() == "1999"
+    assert Item { kind: "Series", production_year: .Some(2017), end_date: .Some("2018-03-01") }.years() == "2017 – 2018"
+    assert Item { kind: "Series", production_year: .Some(2017), end_date: .Some("2017-03-01") }.years() == "2017"
+    assert Item { kind: "Series", production_year: .Some(2017), status: .Some("Continuing") }.years() == "2017 – Present"
+    assert Item {}.years() == ""
+}
+
+test "the playback request is valid JSON" {
+    let r = Request.playback("u", "i", .None, .Some(2), .Some(-1), 8000000, 50)
+    let .Some(v) = decoded<std.json.Value>(std.bytes.of_str(r.body)) else { assert false; return }
+    assert v.get("DeviceProfile")?.get("DirectPlayProfiles")?.at(0)?.get("Type")? == .Str("Video")
+    assert r.body.contains("\"SubtitleStreamIndex\":-1") && r.body.contains("\"MaxStreamingBitrate\":8000000") && !r.body.contains("EnableDirectPlay")
+}
+
+test "times and sizes read naturally" {
+    assert runtime_text(8040.0) == "2h 14m" && runtime_text(7200.0) == "2h" && runtime_text(2880.0) == "48m" && runtime_text(20.0) == "1m" && runtime_text(0.0) == ""
+    assert clock_text(3723.9) == "1:02:03" && clock_text(245.0) == "4:05" && clock_text(-3.0) == "0:00"
+    assert size_text(1610612736) == "1.5 GB" && size_text(71177196) == "68 MB"
+}

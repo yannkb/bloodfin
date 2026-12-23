@@ -1,0 +1,486 @@
+/// The part of Jellyfin's HTTP API this app uses: requests to send and the replies to expect. No I/O.
+namespace jellyfin
+
+pub const CLIENT: str = "Jellyfin Blood"
+pub const VERSION: str = "0.1.0"
+/// Jellyfin counts time in units of 100 ns.
+pub const TICKS: f64 = 10000000.0
+
+/// Who is signed in, and where. Kept in the Keychain.
+@derive(std.Json, Eq)
+pub struct Session {
+    server: str
+    server_name: str
+    user_id: str
+    user_name: str
+    token: str
+}
+
+@derive(Eq, Show)
+pub struct Request {
+    method: str = "GET"
+    path: str
+    body: str = ""
+}
+
+// ---------------------------------------------------------------- replies
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct ServerInfo {
+    server_name: str = ""
+    version: str = ""
+    id: str = ""
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct User { id: str = "", name: str = "" }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Login { user: User, access_token: str }
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct QuickConnect { secret: str = "", code: str = "", authenticated: bool = false }
+
+@derive(Copy, std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct UserData {
+    playback_position_ticks: i64 = 0
+    played: bool = false
+    is_favorite: bool = false
+    unplayed_item_count: Option<i64> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Person {
+    id: str = ""
+    name: str = ""
+    role: Option<str> = .None
+    @std.Json(rename: "Type") job: Option<str> = .None
+    primary_image_tag: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Stream {
+    index: i64 = 0
+    @std.Json(rename: "Type") kind: str = ""
+    codec: Option<str> = .None
+    display_title: Option<str> = .None
+    is_external: bool = false
+    delivery_method: Option<str> = .None
+    delivery_url: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Source {
+    id: str = ""
+    name: Option<str> = .None
+    container: Option<str> = .None
+    size: Option<i64> = .None
+    bitrate: Option<i64> = .None
+    @std.Json(rename: "ETag") etag: Option<str> = .None
+    media_streams: Vec<Stream> = []
+    default_audio_stream_index: Option<i64> = .None
+    default_subtitle_stream_index: Option<i64> = .None
+    supports_direct_play: bool = true
+    transcoding_url: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Item {
+    id: str = ""
+    name: str = ""
+    @std.Json(rename: "Type") kind: str = ""
+    collection_type: Option<str> = .None
+    overview: Option<str> = .None
+    taglines: Vec<str> = []
+    genres: Vec<str> = []
+    production_year: Option<i64> = .None
+    premiere_date: Option<str> = .None
+    end_date: Option<str> = .None
+    status: Option<str> = .None
+    official_rating: Option<str> = .None
+    community_rating: Option<f64> = .None
+    run_time_ticks: Option<i64> = .None
+    index_number: Option<i64> = .None
+    index_number_end: Option<i64> = .None
+    parent_index_number: Option<i64> = .None
+    series_id: Option<str> = .None
+    series_name: Option<str> = .None
+    season_id: Option<str> = .None
+    user_data: UserData = UserData {}
+    image_tags: Map<str, str> = Map.new()
+    backdrop_image_tags: Vec<str> = []
+    series_primary_image_tag: Option<str> = .None
+    parent_backdrop_item_id: Option<str> = .None
+    parent_backdrop_image_tags: Vec<str> = []
+    parent_thumb_item_id: Option<str> = .None
+    parent_thumb_image_tag: Option<str> = .None
+    people: Vec<Person> = []
+    media_sources: Vec<Source> = []
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Items { items: Vec<Item> = [], total_record_count: u64 = 0 }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Playback {
+    media_sources: Vec<Source> = []
+    play_session_id: Option<str> = .None
+    error_code: Option<str> = .None
+}
+
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Segment {
+    @std.Json(rename: "Type") kind: str = ""
+    start_ticks: i64 = 0
+    end_ticks: i64 = 0
+}
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+pub struct Segments { items: Vec<Segment> = [] }
+
+/// Decodes a reply, or None when it is not what the API promises.
+pub fn decoded<T: std.Json>(body: [u8]) -> Option<T> {
+    try { Option.Some(std.json.decode_bytes<T>(body)?) } catch { std.json.Bad { .. } => .None }
+}
+
+// ---------------------------------------------------------------- requests
+
+/// Percent-encodes everything but the characters no URL part or header value gives a meaning to.
+pub fn escaped(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `path?a=b&c=d`, leaving out parameters without a value.
+fn with_query(path: str, params: Vec<(str, str)>) -> str {
+    let out = path.clone()
+    let sep = "?"
+    for p in params {
+        if p.1.is_empty() { continue }
+        out.push("$sep${p.0}=${escaped(p.1)}")
+        sep = "&"
+    }
+    out
+}
+
+fn Request.get(path: str, params: Vec<(str, str)>) -> Request { Request { path: with_query(path, params) } }
+
+fn Request.post<T: std.Json>(path: str, body: T) -> Request { Request { method: "POST", path: path.clone(), body: std.json.encode(body) } }
+
+/// The client and, once signed in, the user, for the `Authorization` header.
+pub fn authorization(device: str, device_id: str, token: str) -> str {
+    let id = "MediaBrowser Client=\"${escaped(CLIENT)}\", Device=\"${escaped(device)}\", DeviceId=\"${escaped(device_id)}\", Version=\"$VERSION\""
+    if token.is_empty() { id } else { "$id, Token=\"${escaped(token)}\"" }
+}
+
+/// What the user typed as a server address, as a base URL: `nas:8096/` is `http://nas:8096`. A bare
+/// public name gets https, so a password never crosses the internet in clear by default.
+pub fn server_url(typed: str) -> str {
+    let all: str = typed.trim()
+    let end = all.len()
+    while end > 0 && all.byte(end - 1) == '/' { end -= 1 }
+    let s = all[0..end].clone()
+    if s.is_empty() || s.starts_with("http://") || s.starts_with("https://") { return s }
+    let host: str = s.split("/")[0].clone()
+    let name: str = host.split(":")[0].clone()
+    let local = host.contains(":") || !name.contains(".") || name.ends_with(".local") || is_ipv4(name)
+    if local { "http://$s" } else { "https://$s" }
+}
+
+fn is_ipv4(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || b == '.') { return false } }
+    s.split(".").len() == 4
+}
+
+pub fn Request.server_info() -> Request { Request { path: "/System/Info/Public" } }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct LoginBody { username: str, pw: str }
+
+pub fn Request.login(user: str, password: str) -> Request {
+    Request.post("/Users/AuthenticateByName", LoginBody { username: user.clone(), pw: password.clone() })
+}
+
+pub fn Request.logout() -> Request { Request { method: "POST", path: "/Sessions/Logout" } }
+
+pub fn Request.quick_start() -> Request { Request { method: "POST", path: "/QuickConnect/Initiate" } }
+
+pub fn Request.quick_check(secret: str) -> Request { Request.get("/QuickConnect/Connect", [("secret", secret.clone())]) }
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct QuickBody { secret: str }
+
+pub fn Request.quick_login(secret: str) -> Request { Request.post("/Users/AuthenticateWithQuickConnect", QuickBody { secret: secret.clone() }) }
+
+pub fn Request.views(uid: str) -> Request { Request.get("/UserViews", [("userId", uid.clone())]) }
+
+pub fn Request.resume(uid: str) -> Request {
+    Request.get("/UserItems/Resume", [("userId", uid.clone()), ("limit", "20"), ("mediaTypes", "Video"), ("enableTotalRecordCount", "false")])
+}
+
+/// The next episode of every series in progress, or of one.
+pub fn Request.next_up(uid: str, series: str) -> Request {
+    // Episodes already started show under Continue Watching, except on their own series' page.
+    let resumable = if series.is_empty() { "false" } else { "true" }
+    Request.get("/Shows/NextUp", [("userId", uid.clone()), ("seriesId", series.clone()), ("limit", "20"), ("enableResumable", resumable), ("enableTotalRecordCount", "false")])
+}
+
+/// The newest items of a library. The reply is a bare list.
+pub fn Request.latest(uid: str, view: str) -> Request {
+    Request.get("/Items/Latest", [("userId", uid.clone()), ("parentId", view.clone()), ("limit", "20")])
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortBy { Name, Added, Released, Rating }
+
+/// What a grid page lists.
+@derive(Eq, Show)
+pub struct Filter {
+    parent: str = ""
+    person: str = ""
+    genre: str = ""
+    types: str = ""
+    /// Everything below the parent, not only its direct children.
+    recursive: bool = true
+    sort: SortBy = .Name
+    unplayed: bool = false
+    favorite: bool = false
+}
+
+pub fn Request.items(uid: str, f: Filter, start: u64, limit: u64) -> Request {
+    let (by, order) = match f.sort {
+        .Name => ("SortName", "Ascending")
+        .Added => ("DateCreated,SortName", "Descending")
+        .Released => ("PremiereDate,ProductionYear,SortName", "Descending")
+        .Rating => ("CommunityRating,SortName", "Descending")
+    }
+    Request.get("/Items", [
+        ("userId", uid.clone()), ("parentId", f.parent.clone()), ("personIds", f.person.clone()), ("genres", f.genre.clone()),
+        ("includeItemTypes", f.types.clone()), ("recursive", if f.recursive { "true" } else { "" }),
+        ("sortBy", by), ("sortOrder", order), ("isPlayed", if f.unplayed { "false" } else { "" }), ("isFavorite", if f.favorite { "true" } else { "" }),
+        ("startIndex", "$start"), ("limit", "$limit"),
+    ])
+}
+
+pub fn Request.genres(uid: str, parent: str) -> Request {
+    Request.get("/Genres", [("userId", uid.clone()), ("parentId", parent.clone()), ("sortBy", "SortName"), ("enableImages", "false")])
+}
+
+pub fn Request.item(uid: str, id: str) -> Request { Request.get("/Items/$id", [("userId", uid.clone())]) }
+
+pub fn Request.similar(uid: str, id: str) -> Request { Request.get("/Items/$id/Similar", [("userId", uid.clone()), ("limit", "16")]) }
+
+pub fn Request.search(uid: str, text: str) -> Request {
+    Request.get("/Items", [
+        ("userId", uid.clone()), ("searchTerm", text.clone()), ("recursive", "true"), ("includeItemTypes", "Movie,Series,Episode,BoxSet,Video"), ("limit", "80"),
+        ("enableTotalRecordCount", "false"),
+    ])
+}
+
+pub fn Request.seasons(uid: str, series: str) -> Request { Request.get("/Shows/$series/Seasons", [("userId", uid.clone())]) }
+
+pub fn Request.episodes(uid: str, series: str, season: str) -> Request {
+    Request.get("/Shows/$series/Episodes", [("userId", uid.clone()), ("seasonId", season.clone()), ("fields", "Overview")])
+}
+
+/// An episode with the ones before and after it.
+pub fn Request.around(uid: str, series: str, episode: str) -> Request {
+    Request.get("/Shows/$series/Episodes", [("userId", uid.clone()), ("adjacentTo", episode.clone())])
+}
+
+pub fn Request.set_played(uid: str, id: str, on: bool) -> Request {
+    Request { method: if on { "POST" } else { "DELETE" }, path: with_query("/UserPlayedItems/$id", [("userId", uid.clone())]) }
+}
+
+pub fn Request.set_favorite(uid: str, id: str, on: bool) -> Request {
+    Request { method: if on { "POST" } else { "DELETE" }, path: with_query("/UserFavoriteItems/$id", [("userId", uid.clone())]) }
+}
+
+// ---------------------------------------------------------------- playback
+
+/// mpv plays every format as it is, so the server only converts what is over the bitrate limit.
+const DEVICE_PROFILE: str = "{\"Name\":\"Jellyfin Blood\",\"MaxStaticBitrate\":1000000000,\"MaxStreamingBitrate\":1000000000,\"DirectPlayProfiles\":[{\"Type\":\"Video\"},{\"Type\":\"Audio\"}],\"TranscodingProfiles\":[{\"Container\":\"ts\",\"Type\":\"Video\",\"Protocol\":\"hls\",\"Context\":\"Streaming\",\"VideoCodec\":\"h264\",\"AudioCodec\":\"aac,mp3,ac3\",\"MaxAudioChannels\":\"6\",\"MinSegments\":1,\"BreakOnNonKeyFrames\":true}],\"ContainerProfiles\":[],\"CodecProfiles\":[],\"SubtitleProfiles\":[{\"Format\":\"srt\",\"Method\":\"External\"},{\"Format\":\"srt\",\"Method\":\"Embed\"},{\"Format\":\"subrip\",\"Method\":\"Embed\"},{\"Format\":\"ass\",\"Method\":\"External\"},{\"Format\":\"ass\",\"Method\":\"Embed\"},{\"Format\":\"ssa\",\"Method\":\"External\"},{\"Format\":\"ssa\",\"Method\":\"Embed\"},{\"Format\":\"vtt\",\"Method\":\"External\"},{\"Format\":\"webvtt\",\"Method\":\"Embed\"},{\"Format\":\"mov_text\",\"Method\":\"Embed\"},{\"Format\":\"sub\",\"Method\":\"Embed\"},{\"Format\":\"pgssub\",\"Method\":\"Embed\"},{\"Format\":\"pgs\",\"Method\":\"Embed\"},{\"Format\":\"dvdsub\",\"Method\":\"Embed\"},{\"Format\":\"dvbsub\",\"Method\":\"Embed\"}]}"
+
+@derive(std.Json) @std.Json(rename_all: "PascalCase")
+struct PlaybackBody {
+    user_id: str
+    max_streaming_bitrate: i64
+    start_time_ticks: i64
+    media_source_id: Option<str>
+    audio_stream_index: Option<i64>
+    subtitle_stream_index: Option<i64>
+    @std.Json(raw: true) device_profile: str
+}
+
+/// Asks how to play an item. `bitrate` is a limit in bits per second; 0 plays the file as it is.
+pub fn Request.playback(uid: str, id: str, source: Option<str>, audio: Option<i64>, sub: Option<i64>, bitrate: i64, start: i64) -> Request {
+    Request.post("/Items/$id/PlaybackInfo", PlaybackBody {
+        user_id: uid.clone(), max_streaming_bitrate: if bitrate == 0 { 1000000000 } else { bitrate }, start_time_ticks: start
+        media_source_id: source.clone(), audio_stream_index: audio, subtitle_stream_index: sub, device_profile: DEVICE_PROFILE
+    })
+}
+
+/// Where the user left an item, and whether they saw it to the end.
+pub fn Request.user_data(uid: str, id: str) -> Request { Request.get("/UserItems/$id/UserData", [("userId", uid.clone())]) }
+
+pub fn Request.segments(id: str) -> Request { Request { path: "/MediaSegments/$id" } }
+
+/// Where playback stands, for the server's "now playing" and resume point.
+@derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
+pub struct Report {
+    item_id: str
+    media_source_id: str
+    play_session_id: str
+    play_method: str
+    position_ticks: i64
+    is_paused: bool = false
+    is_muted: bool = false
+    volume_level: i64 = 100
+    audio_stream_index: Option<i64> = .None
+    subtitle_stream_index: Option<i64> = .None
+    can_seek: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReportKind { Start, Progress, Stop }
+
+pub fn Request.report(kind: ReportKind, r: Report) -> Request {
+    Request.post(match kind { .Start => "/Sessions/Playing", .Progress => "/Sessions/Playing/Progress", .Stop => "/Sessions/Playing/Stopped" }, r)
+}
+
+/// The file itself, byte for byte.
+pub fn direct_url(server: str, item: str, source: Source, play_session: str) -> str {
+    let path = with_query("/Videos/$item/stream", [
+        ("static", "true"), ("mediaSourceId", source.id.clone()), ("playSessionId", play_session.clone()), ("tag", (source.etag ?? "").clone()),
+    ])
+    "$server$path"
+}
+
+// ---------------------------------------------------------------- items
+
+pub fn Item.is(i: Item, kind: str) -> bool { i.kind == kind }
+
+/// Whether pressing play on it means something.
+pub fn Item.is_playable(i: Item) -> bool { i.is("Movie") || i.is("Episode") || i.is("Video") || i.is("MusicVideo") }
+
+pub fn Item.has_page(i: Item) -> bool { i.is_playable() || i.is("Series") }
+
+pub fn Item.seconds(i: Item) -> f64 { (i.run_time_ticks ?? 0).to_f64() / TICKS }
+
+/// Where to resume, in seconds; 0 when it was not started or is finished.
+pub fn UserData.resume_at(d: UserData) -> f64 { d.playback_position_ticks.to_f64() / TICKS }
+
+pub fn Item.resume_at(i: Item) -> f64 { i.user_data.resume_at() }
+
+/// How much of it was watched, 0 to 1.
+pub fn Item.progress(i: Item) -> f32 {
+    let total = i.seconds()
+    if total <= 0.0 { 0.0 } else { std.num.min<f64>(i.resume_at() / total, 1.0).to_f32() }
+}
+
+/// `S2:E4`, or "" for anything but a numbered episode.
+pub fn Item.episode_code(i: Item) -> str {
+    let .Some(e) = i.index_number else { return "" }
+    let last = if i.index_number_end is .Some(n) && n > e { "-$n" } else { "" }
+    if i.parent_index_number is .Some(s) { "S$s:E$e$last" } else { "E$e$last" }
+}
+
+/// The years a series ran, or the year of anything else.
+pub fn Item.years(i: Item) -> str {
+    let .Some(from) = i.production_year else { return "" }
+    if !i.is("Series") { return "$from" }
+    if i.status == .Some("Continuing") { return "$from – Present" }
+    let .Some(end) = i.end_date else { return "$from" }
+    if end.len() < 4 || end[0..4] == "$from" { "$from" } else { "$from – ${end[0..4]}" }
+}
+
+/// What a card says: an episode goes by its series.
+pub fn Item.card_title(i: Item) -> str { if i.is("Episode") && i.series_name is .Some(s) { s.clone() } else { i.name.clone() } }
+
+pub fn Item.card_detail(i: Item) -> str {
+    if !i.is("Episode") { return i.years() }
+    let code = i.episode_code()
+    if code.is_empty() { i.name.clone() } else { "$code · ${i.name}" }
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// A picture on the server and the size in pixels to have it in. `path` doubles as its cache key.
+@derive(Eq, Show)
+pub struct Picture { path: str, w: u32, h: u32 }
+
+fn picture(item: str, kind: str, tag: str, w: u32, h: u32) -> Option<Picture> {
+    .Some(Picture { path: with_query("/Items/$item/Images/$kind", [("fillWidth", "$w"), ("fillHeight", "$h"), ("quality", "90"), ("format", "Jpg"), ("tag", tag.clone())]), w, h })
+}
+
+/// The upright picture. An episode shows its series' poster.
+pub fn Item.poster(i: Item) -> Option<Picture> {
+    if i.is("Episode") {
+        if i.series_id is .Some(series) && i.series_primary_image_tag is .Some(tag) { return picture(series, "Primary", tag, 360, 540) }
+        return .None
+    }
+    if i.image_tags.get_view("Primary") is .Some(tag) { return picture(i.id, "Primary", tag, 360, 540) }
+    .None
+}
+
+/// The wide picture for a card: a still for an episode, else the nearest thing to one.
+pub fn Item.still(i: Item) -> Option<Picture> {
+    let primary = i.image_tags.get_view("Primary")
+    if (i.is("Episode") || i.is("CollectionFolder") || i.is("UserView") || i.is("Video")) && primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }
+    if i.image_tags.get_view("Thumb") is .Some(tag) { return picture(i.id, "Thumb", tag, 640, 360) }
+    if !i.backdrop_image_tags.is_empty() { return picture(i.id, "Backdrop/0", i.backdrop_image_tags[0], 640, 360) }
+    if i.parent_thumb_item_id is .Some(p) && i.parent_thumb_image_tag is .Some(tag) { return picture(p, "Thumb", tag, 640, 360) }
+    if i.parent_backdrop_item_id is .Some(p) && !i.parent_backdrop_image_tags.is_empty() { return picture(p, "Backdrop/0", i.parent_backdrop_image_tags[0], 640, 360) }
+    if primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }
+    .None
+}
+
+/// The large picture behind a page.
+pub fn Item.backdrop(i: Item) -> Option<Picture> {
+    if !i.backdrop_image_tags.is_empty() { return picture(i.id, "Backdrop/0", i.backdrop_image_tags[0], 1600, 900) }
+    if i.parent_backdrop_item_id is .Some(p) && !i.parent_backdrop_image_tags.is_empty() { return picture(p, "Backdrop/0", i.parent_backdrop_image_tags[0], 1600, 900) }
+    .None
+}
+
+pub fn Person.portrait(p: Person) -> Option<Picture> {
+    let .Some(tag) = p.primary_image_tag else { return .None }
+    picture(p.id, "Primary", tag, 240, 360)
+}
+
+// ---------------------------------------------------------------- text
+
+/// `2h 14m`, `48m`, or "" when unknown.
+pub fn runtime_text(seconds: f64) -> str {
+    let m = ((seconds + 30.0) / 60.0).to_u64()
+    if m == 0 { return if seconds > 0.0 { "1m" } else { "" } }
+    if m < 60 { "${m}m" } else if m % 60 == 0 { "${m / 60}h" } else { "${m / 60}h ${m % 60}m" }
+}
+
+/// `1:02:03` or `4:05`.
+pub fn clock_text(seconds: f64) -> str {
+    let s: u64 = if seconds > 0.0 { seconds.to_u64() } else { 0 }
+    if s >= 3600 { "${s / 3600}:${two_digits(s / 60 % 60)}:${two_digits(s % 60)}" } else { "${s / 60}:${two_digits(s % 60)}" }
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn size_text(bytes: i64) -> str {
+    let gb = bytes.to_f64() / 1073741824.0
+    if gb >= 1.0 { "${one_decimal(gb)} GB" } else { "${(gb * 1024.0 + 0.5).to_u64()} MB" }
+}
+
+pub fn one_decimal(x: f64) -> str {
+    let n = (std.num.max<f64>(x, 0.0) * 10.0 + 0.5).to_u64()
+    "${n / 10}.${n % 10}"
+}

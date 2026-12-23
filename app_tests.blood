@@ -1,0 +1,904 @@
+/// The state against a server that answers what each test says. No window, network or player.
+namespace jellyfin
+
+fn act(mut s: State, move m: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move m, mut cmds)
+}
+
+fn press(mut s: State, c: Control) { act(mut s, .Player(c)) }
+
+/// How many requests with `part` in their URL still wait for an answer.
+fn waiting(s: State, part: str) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .Http { id, url, .. } && s.tags.contains(id) && url.contains(part) { n += 1 } }
+    n
+}
+
+/// Answers the oldest waiting request with `part` in its URL. False when there is none.
+fn answer(mut s: State, part: str, status: i32, body: str) -> bool {
+    let found: u64 = 0
+    for j in s.outbox { if j is .Http { id, url, .. } && found == 0 && s.tags.contains(id) && url.contains(part) { found = id } }
+    if found == 0 { return false }
+    s.on_reply(found, status, std.bytes.of_str(body))
+    true
+}
+
+/// The last request with `part` in its URL, answered or not, as `METHOD URL BODY`.
+fn sent(s: State, part: str) -> str {
+    let out = ""
+    for j in s.outbox { if j is .Http { url, request, .. } && url.contains(part) { out = "${request.method} $url ${request.body}" } }
+    out
+}
+
+/// What the player core was told, one line per job, since the outbox was last emptied.
+fn told(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for j in s.outbox {
+        match j {
+            .Command(args) => out.push(std.text.join(args, " "))
+            .Set { name, value } => out.push("$name=$value")
+            .Load(l) => out.push("load ${l.url} start=${decimal(l.start)} aid=${l.audio} sid=${l.subtitle}")
+            .ClosePlayer => out.push("close")
+            _ => {}
+        }
+    }
+    out
+}
+
+fn was_told(s: State, what: str) -> bool {
+    for x in told(s) { if x == what { return true } }
+    false
+}
+
+const SESSION: str = "{\"User\":{\"Id\":\"u\",\"Name\":\"Ann\"},\"AccessToken\":\"tok\"}"
+
+fn signed_in() -> State {
+    let s = State { now: 1000 * SECOND }
+    s.enter(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+    s
+}
+
+fn movie_json(id: str, extra: str) -> str { "{\"Id\":\"$id\",\"Name\":\"Movie $id\",\"Type\":\"Movie\",\"RunTimeTicks\":60000000000$extra}" }
+
+fn episode_json(n: u64, at: i64) -> str {
+    "{\"Id\":\"e$n\",\"Name\":\"Part $n\",\"Type\":\"Episode\",\"SeriesId\":\"s\",\"SeriesName\":\"Show\",\"SeasonId\":\"s1\",\"IndexNumber\":$n,\"ParentIndexNumber\":1,\"RunTimeTicks\":18000000000,\"UserData\":{\"PlaybackPositionTicks\":$at,\"Played\":false}}"
+}
+
+fn list_json(items: Vec<str>, total: u64) -> str { "{\"Items\":[${std.text.join(items, ",")}],\"TotalRecordCount\":$total}" }
+
+/// One file with two sound tracks, one subtitle inside it and one beside it.
+const FILE: str = "{\"MediaSources\":[{\"Id\":\"v1\",\"ETag\":\"etag\",\"Container\":\"mkv\",\"SupportsDirectPlay\":true,\"DefaultAudioStreamIndex\":2,\"DefaultSubtitleStreamIndex\":3,\"MediaStreams\":[{\"Index\":0,\"Type\":\"Subtitle\",\"IsExternal\":true,\"DeliveryMethod\":\"External\",\"DeliveryUrl\":\"/sub/0.srt\",\"DisplayTitle\":\"French\"},{\"Index\":1,\"Type\":\"Video\"},{\"Index\":2,\"Type\":\"Audio\"},{\"Index\":4,\"Type\":\"Audio\"},{\"Index\":3,\"Type\":\"Subtitle\"}]}],\"PlaySessionId\":\"ps\"}"
+
+/// Lets the server hear and answer every report.
+fn hear_reports(mut s: State) { while answer(mut s, "/Sessions/Playing", 204, "") {} }
+
+/// Plays movie `m` until its first frame shows.
+fn playing(resume_ticks: i64) -> State {
+    let s = signed_in()
+    let json = list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":$resume_ticks,\"Played\":false}")], 1)
+    assert answer(mut s, "/UserItems/Resume", 200, json)
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(resume_ticks))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    start_film(mut s, 6000.0)
+    s
+}
+
+fn left_json(ticks: i64) -> str { user_data_json(ticks, false) }
+
+fn user_data_json(ticks: i64, played: bool) -> str { "{\"PlaybackPositionTicks\":$ticks,\"PlayCount\":1,\"IsFavorite\":false,\"Played\":$played,\"Key\":\"k\"}" }
+
+/// The library of one film, `m`, open as a list.
+fn in_a_list() -> State {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder", collection_type: .Some("movies") }]
+    act(mut s, .Open("lib"))
+    assert answer(mut s, "/Items?", 200, list_json([movie_json("m", "")], 1))
+    s
+}
+
+/// The file opens, its first frame shows, and the server hears of it.
+fn start_film(mut s: State, length: f64) {
+    s.on_news(.Loaded)
+    s.on_news(.Number { name: "duration", value: length })
+    s.on_news(.Restarted)
+    hear_reports(mut s)
+}
+
+test "connecting tells a Jellyfin server from any other site" {
+    let s = State {}
+    act(mut s, .Typed { field: .Server, text: "nas:8096/" })
+    act(mut s, .Connect)
+    // A second press while waiting asks nothing.
+    act(mut s, .Connect)
+    assert waiting(s, "http://nas:8096/System/Info/Public") == 1
+    assert answer(mut s, "/System/Info/Public", 200, "<html>welcome</html>")
+    assert s.form.stage == .Server && s.form.error == "That address isn't a Jellyfin server." && !s.form.busy
+
+    act(mut s, .Connect)
+    assert answer(mut s, "/System/Info/Public", -1004, "")
+    assert s.form.error == "The server isn't accepting connections."
+
+    act(mut s, .Connect)
+    assert answer(mut s, "/System/Info/Public", 200, "{\"ServerName\":\"Nas\",\"Version\":\"12.4.0\",\"Id\":\"x\"}")
+    assert s.form.stage == .Account && s.form.server_name == "Nas" && s.form.url == "http://nas:8096" && s.form.error.is_empty()
+}
+
+test "signing in keeps the session and loads the home page" {
+    let s = State { form: Form { stage: .Account, url: "http://nas:8096", server_name: "Nas", user: " ann " } }
+    act(mut s, .Typed { field: .Password, text: "nope" })
+    act(mut s, .SignIn)
+    assert answer(mut s, "/Users/AuthenticateByName", 401, "")
+    assert s.form.error == "Wrong user name or password." && s.session.is_none()
+
+    act(mut s, .Typed { field: .Password, text: " secret " })
+    act(mut s, .SignIn)
+    // Spaces around a name are typos; in a password they may be meant.
+    assert sent(s, "AuthenticateByName").contains("{\"Username\":\"ann\",\"Pw\":\" secret \"}")
+    assert answer(mut s, "/Users/AuthenticateByName", 200, SESSION)
+    let .Some(x) = s.session else { assert false; return }
+    assert x.server == "http://nas:8096" && x.token == "tok" && x.user_name == "Ann"
+    assert s.form.password.is_empty() && s.prefs.server == "http://nas:8096"
+    let kept = false
+    for j in s.outbox { if j is .KeepSession(.Some(k)) { kept = k.token == "tok" } }
+    assert kept
+    assert s.page().kind == .Home
+    assert waiting(s, "/UserViews?userId=u") == 1 && waiting(s, "/UserItems/Resume") == 1 && waiting(s, "/Shows/NextUp") == 1
+}
+
+test "quick connect waits for approval" {
+    let s = State { form: Form { stage: .Account, url: "http://nas:8096" } }
+    act(mut s, .StartQuick)
+    assert answer(mut s, "/QuickConnect/Initiate", 200, "{\"Secret\":\"sec\",\"Code\":\"123456\",\"Authenticated\":false}")
+    assert s.form.stage == .Quick && s.form.quick.code == "123456"
+    act(mut s, .CheckQuick)
+    assert answer(mut s, "/QuickConnect/Connect?secret=sec", 200, "{\"Secret\":\"sec\",\"Code\":\"123456\",\"Authenticated\":false}")
+    assert s.session.is_none()
+    act(mut s, .CheckQuick)
+    assert answer(mut s, "/QuickConnect/Connect", 200, "{\"Secret\":\"sec\",\"Code\":\"123456\",\"Authenticated\":true}")
+    assert answer(mut s, "/Users/AuthenticateWithQuickConnect", 200, SESSION)
+    assert s.session.is_some()
+}
+
+test "two answers to Quick Connect sign in once" {
+    let s = State { form: Form { stage: .Account, url: "http://nas:8096" } }
+    act(mut s, .StartQuick)
+    assert answer(mut s, "/QuickConnect/Initiate", 200, "{\"Secret\":\"sec\",\"Code\":\"123456\"}")
+    act(mut s, .CheckQuick)
+    act(mut s, .CheckQuick)
+    for _ in 0..2 { assert answer(mut s, "/QuickConnect/Connect", 200, "{\"Secret\":\"sec\",\"Code\":\"123456\",\"Authenticated\":true}") }
+    assert waiting(s, "/Users/AuthenticateWithQuickConnect") == 1
+}
+
+test "a refused token leads back to signing in" {
+    let s = playing(0)
+    s.outbox = []
+    act(mut s, .Reload)
+    assert answer(mut s, "/UserViews", 401, "")
+    assert s.session.is_none() && s.pages.is_empty() && !s.player.is_open()
+    assert s.form.stage == .Account && s.form.server_name == "Srv" && s.form.user == "Ann" && !s.form.error.is_empty()
+    assert was_told(s, "close")
+    let forgotten = false
+    for j in s.outbox { if j is .KeepSession(.None) { forgotten = true } }
+    assert forgotten
+}
+
+test "home shelves follow the order of the libraries" {
+    let s = signed_in()
+    let views = "{\"Items\":[{\"Id\":\"a\",\"Name\":\"Films\",\"Type\":\"CollectionFolder\",\"CollectionType\":\"movies\"},{\"Id\":\"m\",\"Name\":\"Songs\",\"Type\":\"CollectionFolder\",\"CollectionType\":\"music\"},{\"Id\":\"b\",\"Name\":\"Shows\",\"Type\":\"CollectionFolder\",\"CollectionType\":\"tvshows\"}],\"TotalRecordCount\":3}"
+    assert answer(mut s, "/UserViews", 200, views)
+    assert s.views.len() == 2
+    assert answer(mut s, "parentId=b", 200, "[${movie_json("2", "")}]")
+    assert answer(mut s, "parentId=a", 200, "[${movie_json("1", "")}]")
+    assert [s.home.latest[i].title.clone() for i in s.latest_in_order()] == ["Latest in Films", "Latest in Shows"]
+}
+
+fn hundred(from: u64) -> str { list_json([movie_json("${from + i}", "") for i in 0u64..100], 250) }
+
+test "a grid grows when its end comes near and starts over with a new order" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder", collection_type: .Some("movies") }]
+    act(mut s, .Open("lib"))
+    assert sent(s, "/Items?").contains("parentId=lib&includeItemTypes=Movie&recursive=true&sortBy=SortName&sortOrder=Ascending&startIndex=0&limit=100")
+    // Nothing more to ask while the first part is on its way.
+    s.load_more()
+    assert waiting(s, "/Items?") == 1
+    assert answer(mut s, "/Items?", 200, hundred(0))
+    assert s.page().items.len() == 100 && s.page().total == 250
+
+    s.load_more()
+    assert waiting(s, "/Items?") == 0
+    s.pages[1].list_y = -3000.0
+    s.load_more()
+    s.load_more()
+    assert waiting(s, "startIndex=100") == 1
+
+    // The order changes before that part arrives: it must not end up in the new list.
+    act(mut s, .Sort(.Added))
+    assert s.page().items.len() == 100
+    assert answer(mut s, "startIndex=100", 200, hundred(100))
+    assert s.page().items.len() == 100 && s.page().loading
+    assert answer(mut s, "sortBy=DateCreated", 200, hundred(500))
+    assert s.page().items.len() == 100 && s.page().items[0].id == "500" && !s.page().loading
+}
+
+test "a failed page says why and tries again on request" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder" }]
+    act(mut s, .Open("lib"))
+    assert answer(mut s, "/Items?", -1001, "")
+    assert s.page().error == "The server took too long to answer." && !s.page().loading
+    s.load_more()
+    assert waiting(s, "/Items?") == 0
+    act(mut s, .Reload)
+    assert waiting(s, "/Items?") == 1 && s.page().error.is_empty()
+}
+
+test "watched and favourite show at once and come back when the server refuses" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
+    assert s.home.resume[0].progress() > 0.09
+    act(mut s, .SetPlayed { id: "m", on: true })
+    assert s.home.resume[0].user_data.played && s.home.resume[0].progress() == 0.0
+    assert sent(s, "UserPlayedItems") == "POST http://srv/UserPlayedItems/m?userId=u "
+    assert answer(mut s, "UserPlayedItems", 500, "")
+    assert s.toasts.len() == 1
+    assert waiting(s, "/UserItems/Resume") == 1
+    act(mut s, .SetFavorite { id: "m", on: false })
+    assert sent(s, "UserFavoriteItems") == "DELETE http://srv/UserFavoriteItems/m?userId=u "
+
+    // Notices go away by themselves.
+    let .Some(at) = s.next_tick() else { assert false; return }
+    s.now = at
+    s.tick()
+    assert s.toasts.is_empty()
+}
+
+test "a series opens at the season being watched" {
+    let s = signed_in()
+    s.home.latest = [Shelf { view: "v", title: "x", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
+    act(mut s, .Open("s"))
+    let seasons = "{\"Items\":[{\"Id\":\"s0\",\"Name\":\"Specials\",\"Type\":\"Season\",\"IndexNumber\":0},{\"Id\":\"s1\",\"Name\":\"Season 1\",\"Type\":\"Season\",\"IndexNumber\":1},{\"Id\":\"s2\",\"Name\":\"Season 2\",\"Type\":\"Season\",\"IndexNumber\":2}],\"TotalRecordCount\":3}"
+    assert answer(mut s, "/Seasons", 200, seasons)
+    // Specials come first in the list but nobody starts there.
+    assert s.page().season == "s1" && waiting(s, "seasonId=s1") == 1
+    assert answer(mut s, "/Shows/NextUp?userId=u&seriesId=s", 200, "{\"Items\":[{\"Id\":\"e9\",\"Name\":\"Nine\",\"Type\":\"Episode\",\"SeasonId\":\"s2\"}],\"TotalRecordCount\":1}")
+    assert s.page().season == "s2"
+    // The first season's episodes arrive after all: they are not what is shown.
+    assert answer(mut s, "seasonId=s1", 200, list_json([episode_json(1, 0)], 1))
+    assert s.page().episodes.is_empty()
+    assert answer(mut s, "seasonId=s2", 200, list_json([episode_json(2, 0)], 1))
+    assert s.page().episodes.len() == 1
+    act(mut s, .PickSeason("s1"))
+    assert s.page().season == "s1" && s.page().episodes.is_empty()
+}
+
+test "search asks once typing pauses, and only the newest question counts" {
+    let s = signed_in()
+    // Typing in the box is enough to get to the results.
+    act(mut s, .Typed { field: .Search, text: "ma" })
+    assert s.page().kind == .Search && s.pages.len() == 2
+    s.tick()
+    assert waiting(s, "searchTerm") == 0
+    s.now += SECOND
+    s.tick()
+    assert waiting(s, "searchTerm=ma&") == 1
+    act(mut s, .Typed { field: .Search, text: "mat" })
+    s.now += SECOND
+    s.tick()
+    assert waiting(s, "searchTerm") == 1
+    assert answer(mut s, "searchTerm=mat&", 200, list_json([movie_json("1", "")], 1))
+    assert s.search.results.len() == 1 && s.search.answered == "mat"
+    act(mut s, .Typed { field: .Search, text: "" })
+    s.now += SECOND
+    s.tick()
+    assert s.search.results.is_empty() && s.search.answered.is_empty()
+}
+
+test "back returns to the page as it was, and refreshes a home page that has changed" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder" }]
+    act(mut s, .Strip { key: "resume", dx: 300.0, most: 200.0, glide: true })
+    assert s.page().strips.lookup("resume") == .Some(200.0)
+    act(mut s, .Open("lib"))
+    assert answer(mut s, "/Items?", 200, hundred(0))
+    act(mut s, .Open("3"))
+    assert s.page().kind == .Detail && s.page().item.name == "Movie 3"
+    // Opening what is already open changes nothing.
+    act(mut s, .Open("3"))
+    assert s.pages.len() == 3
+    act(mut s, .Escape)
+    assert s.page().kind == .Grid && s.page().items.len() == 100
+    s.home.stale = true
+    let before = waiting(s, "/UserItems/Resume")
+    act(mut s, .Back)
+    assert s.page().kind == .Home && waiting(s, "/UserItems/Resume") == before + 1
+    assert s.page().strips.lookup("resume") == .Some(200.0)
+    act(mut s, .Back)
+    assert s.pages.len() == 1
+}
+
+test "playing resumes, tells the server and reports every ten seconds" {
+    let s = playing(6000000000)
+    assert was_told(s, "load http://srv/Videos/m/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag start=600.000 aid=1 sid=1")
+    let start = sent(s, "/Sessions/Playing")
+    assert start.contains("\"PositionTicks\":6000000000") && start.contains("\"PlaySessionId\":\"ps\"") && start.contains("\"PlayMethod\":\"DirectPlay\"") && start.contains("\"AudioStreamIndex\":2")
+    assert waiting(s, "/Sessions/Playing/Progress") == 0
+    s.on_news(.Number { name: "time-pos", value: 610.0 })
+    s.now += 10 * SECOND
+    s.tick()
+    s.tick()
+    assert waiting(s, "/Sessions/Playing/Progress") == 1
+    assert sent(s, "/Sessions/Playing/Progress").contains("\"PositionTicks\":6100000000")
+    assert answer(mut s, "/Sessions/Playing/Progress", 204, "")
+
+    s.on_news(.Flag { name: "pause", value: true })
+    assert sent(s, "/Sessions/Playing/Progress").contains("\"IsPaused\":true")
+    assert s.player.shows_controls(s.now + 100 * SECOND)
+
+    assert answer(mut s, "/Sessions/Playing/Progress", 204, "")
+    press(mut s, .Stop)
+    assert !s.player.is_open() && was_told(s, "close")
+    assert waiting(s, "/Sessions/Playing/Stopped") == 1
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":6100000000")
+    // Stopping twice reports once.
+    press(mut s, .Stop)
+    assert waiting(s, "/Sessions/Playing/Stopped") == 1
+}
+
+test "reports go out one at a time and in order" {
+    let s = playing(0)
+    assert !s.owes_reports()
+    for at in [49.0f64, 50.0, 51.0] {
+        s.on_news(.Number { name: "time-pos", value: at })
+        s.on_news(.Flag { name: "seeking", value: false })
+    }
+    press(mut s, .Stop)
+    act(mut s, .Quit)
+    // The server hasn't even answered the first one.
+    assert waiting(s, "/Sessions/Playing") == 1 && sent(s, "/Sessions/Playing").contains("\"PositionTicks\":490000000")
+    assert answer(mut s, "/Sessions/Playing", 204, "")
+    // Of the positions that waited only the newest is left.
+    assert waiting(s, "/Sessions/Playing") == 1 && sent(s, "/Sessions/Playing").contains("\"PositionTicks\":510000000")
+    assert waiting(s, "/Sessions/Playing/Stopped") == 0
+    // One that fails doesn't hold up the rest.
+    assert answer(mut s, "/Sessions/Playing/Progress", 500, "")
+    assert waiting(s, "/Sessions/Playing/Stopped") == 1
+    assert answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+    assert !s.owes_reports()
+}
+
+test "from the start ignores the resume point" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
+    act(mut s, .Play { id: "m", resume: false })
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert std.text.join(told(s), "\n").contains("start=0.000")
+}
+
+test "answers for a closed playback are ignored" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
+    act(mut s, .Play { id: "m", resume: true })
+    act(mut s, .Escape)
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert !s.player.is_open() && told(s) == ["close"]
+    // It never started, so there is nothing to report.
+    assert waiting(s, "/Sessions/Playing") == 0
+}
+
+test "tracks inside the file are switched by mpv's own numbers, files beside it are added once" {
+    let s = playing(0)
+    s.outbox = []
+    press(mut s, .Audio(4))
+    press(mut s, .Subtitle(0))
+    assert told(s) == ["aid=2", "sid=no", "sub-add http://srv/sub/0.srt select"]
+    s.on_news(.Text { name: "track-list", value: "[{\"id\":1,\"type\":\"sub\",\"external\":false},{\"id\":2,\"type\":\"sub\",\"external\":true,\"external-filename\":\"http://srv/sub/0.srt\"}]" })
+    hear_reports(mut s)
+    s.outbox = []
+    press(mut s, .Subtitle(-1))
+    press(mut s, .Subtitle(0))
+    press(mut s, .Subtitle(3))
+    assert told(s) == ["sid=no", "sid=no", "sid=2", "sid=1"]
+    hear_reports(mut s)
+    assert sent(s, "/Sessions/Playing/Progress").contains("\"SubtitleStreamIndex\":3")
+}
+
+test "a limit converts the stream from the same point" {
+    let s = playing(0)
+    s.on_news(.Number { name: "time-pos", value: 100.0 })
+    s.outbox = []
+    press(mut s, .Limit(3000000))
+    assert waiting(s, "/Sessions/Playing/Stopped") == 1
+    let ask = sent(s, "/PlaybackInfo")
+    assert ask.contains("\"StartTimeTicks\":1000000000") && ask.contains("\"MaxStreamingBitrate\":3000000") && ask.contains("\"MediaSourceId\":\"v1\"") && ask.contains("\"AudioStreamIndex\":2")
+    let converted = FILE.replace("\"SupportsDirectPlay\":true", "\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/m/master.m3u8?x=1\"").replace("\"Index\":3,\"Type\":\"Subtitle\"", "\"Index\":3,\"Type\":\"Subtitle\",\"DeliveryMethod\":\"Encode\"")
+    assert answer(mut s, "/PlaybackInfo", 200, converted)
+    assert was_told(s, "load http://srv/videos/m/master.m3u8?x=1 start=100.000 aid=auto sid=no")
+    start_film(mut s, 6000.0)
+    assert sent(s, "/Sessions/Playing").contains("\"PlayMethod\":\"Transcode\"")
+    // The subtitle is part of the picture now, so turning it off needs another stream.
+    s.outbox = []
+    press(mut s, .Subtitle(-1))
+    assert waiting(s, "/PlaybackInfo") == 1 && sent(s, "/PlaybackInfo").contains("\"SubtitleStreamIndex\":-1")
+}
+
+/// Episode 2 of 3 plays; the third was left at ten seconds.
+fn episode_two() -> State {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([episode_json(2, 0)], 1))
+    act(mut s, .Play { id: "e2", resume: true })
+    assert answer(mut s, "/UserItems/e2/UserData", 200, left_json(0))
+    assert answer(mut s, "adjacentTo=e2", 200, list_json([episode_json(1, 0), episode_json(2, 0), episode_json(3, 100000000)], 3))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    s
+}
+
+test "the end of an episode starts the next" {
+    let s = episode_two()
+    assert answer(mut s, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Intro\",\"StartTicks\":0,\"EndTicks\":900000000},{\"Type\":\"Outro\",\"StartTicks\":17000000000,\"EndTicks\":18000000000}]}")
+    start_film(mut s, 1800.0)
+    assert s.player.skip_label() == "Skip Intro"
+    press(mut s, .Skip)
+    assert was_told(s, "seek 90.000 absolute") && s.player.skip_label().is_empty()
+
+    assert !s.player.offers_next()
+    s.on_news(.Number { name: "time-pos", value: 1701.0 })
+    assert s.player.offers_next() && s.player.skip_label().is_empty()
+    s.on_news(.Number { name: "time-pos", value: 1799.9 })
+    s.outbox = []
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    assert s.player.item.id == "e3" && s.player.position == 10.0
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"ItemId\":\"e2\"") && sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":18000000000")
+    assert waiting(s, "/Items/e3/PlaybackInfo") == 1
+    // mpv's news about the old file must not move the new one.
+    s.on_news(.Number { name: "time-pos", value: 1800.0 })
+    assert s.player.position == 10.0
+}
+
+test "a broken connection is not the end of the episode" {
+    let s = episode_two()
+    start_film(mut s, 1800.0)
+    s.on_news(.Number { name: "time-pos", value: 600.0 })
+    s.outbox = []
+    // mpv reports it like the end of the file.
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    assert s.player.item.id == "e2" && s.player.position == 600.0
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":6000000000")
+    assert sent(s, "/Items/e2/PlaybackInfo").contains("\"StartTimeTicks\":6000000000")
+
+    // It breaks off at the same point again: more tries won't help.
+    assert answer(mut s, "/Items/e2/PlaybackInfo", 200, FILE)
+    start_film(mut s, 1800.0)
+    s.outbox = []
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    assert s.player.error.contains("before its end") && waiting(s, "/PlaybackInfo") == 0
+
+    // The user tries again, it gets further, and then it may break off once more.
+    press(mut s, .Retry)
+    assert s.player.error.is_empty() && answer(mut s, "/Items/e2/PlaybackInfo", 200, FILE)
+    start_film(mut s, 1800.0)
+    s.on_news(.Number { name: "time-pos", value: 700.0 })
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    assert s.player.error.is_empty() && waiting(s, "/Items/e2/PlaybackInfo") == 1
+
+    // The server is still away.
+    assert answer(mut s, "/Items/e2/PlaybackInfo", -1004, "")
+    assert s.player.error.contains("accepting connections") && s.player.position == 700.0
+
+    // Late in the episode too: the next one doesn't start while minutes of this one are left.
+    press(mut s, .Retry)
+    assert answer(mut s, "/Items/e2/PlaybackInfo", 200, FILE)
+    start_film(mut s, 1800.0)
+    s.on_news(.Number { name: "time-pos", value: 1700.0 })
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    assert s.player.item.id == "e2" && s.player.position == 1700.0 && s.player.error.is_empty()
+    // It ends there again although the server is back: that is all there is.
+    assert answer(mut s, "/Items/e2/PlaybackInfo", 200, FILE)
+    start_film(mut s, 1800.0)
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    assert s.player.item.id == "e3"
+}
+
+test "a failed refresh behind something to show says so" {
+    let s = signed_in()
+    assert answer(mut s, "/UserViews", -1004, "")
+    // Nothing on the page yet: it gives the reason itself.
+    assert !s.page().error.is_empty() && s.toasts.is_empty()
+    act(mut s, .Reload)
+    assert answer(mut s, "/UserViews", 200, "{\"Items\":[{\"Id\":\"lib\",\"Name\":\"Movies\",\"CollectionType\":\"movies\"}]}")
+    assert answer(mut s, "/Items/Latest", 200, "[{\"Id\":\"m1\",\"Name\":\"One\",\"Type\":\"Movie\"}]")
+    act(mut s, .Reload)
+    assert answer(mut s, "/UserViews", -1004, "")
+    assert s.toasts.len() == 1 && s.toasts[0].text.contains("accepting connections")
+}
+
+test "turning the next episode down goes back to the page at the end" {
+    let s = episode_two()
+    start_film(mut s, 1800.0)
+    s.on_news(.Number { name: "time-pos", value: 1780.0 })
+    // Without markers from the server the offer comes thirty seconds before the end.
+    assert s.player.offers_next()
+    press(mut s, .Decline)
+    assert !s.player.offers_next()
+    s.on_news(.Number { name: "time-pos", value: 1799.9 })
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    assert !s.player.is_open()
+}
+
+test "previous goes to the start first" {
+    let s = episode_two()
+    start_film(mut s, 1800.0)
+    s.on_news(.Number { name: "time-pos", value: 60.0 })
+    s.outbox = []
+    press(mut s, .Previous)
+    assert told(s) == ["seek 0.000 absolute"] && s.player.item.id == "e2"
+    press(mut s, .Previous)
+    assert s.player.item.id == "e1"
+}
+
+test "dragging the timeline seeks once, on letting go" {
+    let s = playing(0)
+    s.on_news(.Number { name: "time-pos", value: 100.0 })
+    s.outbox = []
+    press(mut s, .Scrub(0.25))
+    press(mut s, .Scrub(0.5))
+    assert s.player.shown_at() == 3000.0 && told(s).is_empty()
+    press(mut s, .Drop)
+    assert told(s) == ["seek 3000.000 absolute"]
+    press(mut s, .Scrub(0.9))
+    press(mut s, .CancelScrub)
+    assert s.player.shown_at() == 3000.0
+    // Never quite to the end, which would finish the film.
+    press(mut s, .SeekBy(100000.0))
+    assert was_told(s, "seek 5999.000 absolute")
+    press(mut s, .SeekBy(-100000.0))
+    assert was_told(s, "seek 0.000 absolute")
+}
+
+test "failures say what went wrong and can be tried again" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/PlaybackInfo", 200, "{\"MediaSources\":[],\"ErrorCode\":\"NoCompatibleStream\"}")
+    assert s.player.error == "The server has nothing to play here."
+    press(mut s, .Retry)
+    assert s.player.error.is_empty() && waiting(s, "/PlaybackInfo") == 1
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    // The first try's answer is not for this one.
+    assert waiting(s, "/UserData") == 2 && answer(mut s, "/UserData", 200, left_json(0)) && !s.player.opened
+    assert answer(mut s, "/UserData", 200, left_json(0)) && s.player.opened
+    s.on_news(.Ended { reason: .Failed, message: "loading failed" })
+    assert s.player.error == "The video can't be played: loading failed." && s.player.is_open()
+}
+
+test "quitting during a film saves where it stopped" {
+    let s = playing(0)
+    s.on_news(.Number { name: "time-pos", value: 42.0 })
+    act(mut s, .Quit)
+    assert s.quit_by.is_some() && !s.player.is_open()
+    assert sent(s, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":420000000")
+    // A server that doesn't answer holds it up for three seconds, and asking twice for no longer.
+    assert s.owes_reports() && s.next_tick() == .Some(s.now + 3 * SECOND)
+    s.now += SECOND
+    act(mut s, .Quit)
+    assert s.next_tick() == .Some(s.now + 2 * SECOND)
+}
+
+test "a message after a long rest is handled at the current time" {
+    let s = playing(0)
+    s.now = 1
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Quit, mut cmds)
+    // By the old clock its three seconds would be over already.
+    assert (s.quit_by ?? 0) > std.perf.now_ns()
+}
+
+test "a film stopped halfway resumes there, also from a list" {
+    let s = in_a_list()
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    start_film(mut s, 6000.0)
+    s.on_news(.Number { name: "time-pos", value: 1800.0 })
+    s.outbox = []
+    press(mut s, .Stop)
+    // The card shows it at once.
+    assert s.page().items[0].resume_at() == 1800.0
+
+    // Playing again before the server has heard of the stop: what it would say is out of date.
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert waiting(s, "/UserData") == 0 && !s.player.opened
+    assert answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+    assert waiting(s, "/UserItems/m/UserData") == 1 && !s.player.opened
+    assert answer(mut s, "/UserData", 200, left_json(18000000000))
+    assert std.text.join(told(s), "\n").contains("start=1800.000")
+}
+
+test "what was watched on another device meanwhile counts" {
+    let s = signed_in()
+    // The page is from when it stood at ten minutes. On the TV it has come to fifty.
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(30000000000))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert std.text.join(told(s), "\n").contains("start=3000.000")
+
+    // Without an answer this time, what the server said before is the best there is, not the old page.
+    press(mut s, .Stop)
+    s.outbox = []
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert !s.player.opened && answer(mut s, "/UserItems/m/UserData", 500, "")
+    assert std.text.join(told(s), "\n").contains("start=3000.000")
+}
+
+/// Plays `m`, about which the server says `data`, or nothing when that is empty. Gives where the stream starts.
+fn start_of(mut s: State, data: str) -> str {
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    if data.is_empty() {
+        s.now += 5 * SECOND
+        s.tick()
+    } else {
+        assert answer(mut s, "/UserItems/m/UserData", 200, data)
+    }
+    assert s.player.opened
+    let at = ""
+    for j in s.outbox { if j is .Load(l) { at = decimal(l.start) } }
+    at
+}
+
+/// Stopped at half an hour, but the server has heard of ten minutes only: the stop is still on its way.
+fn stopped_unheard() -> State {
+    let s = playing(0)
+    s.on_news(.Number { name: "time-pos", value: 600.0 })
+    s.on_news(.Flag { name: "pause", value: true })
+    hear_reports(mut s)
+    s.on_news(.Number { name: "time-pos", value: 1800.0 })
+    press(mut s, .Stop)
+    s
+}
+
+test "a stop the server never heard of still counts, unless it was watched elsewhere since" {
+    for (ticks, played, start) in [
+        (6000000000i64, false, "1800.000"), (30000000000, false, "3000.000"), (3000000000, false, "300.000"), (0, true, "0.000"),
+    ] {
+        let s = stopped_unheard()
+        assert answer(mut s, "/Sessions/Playing/Stopped", -1005, "")
+        assert start_of(mut s, user_data_json(ticks, played)) == start
+    }
+    // One that came through leaves the last word to the server.
+    let s = stopped_unheard()
+    assert answer(mut s, "/Sessions/Playing/Stopped", 204, "")
+    assert start_of(mut s, left_json(6000000000)) == "600.000"
+    // So does marking it, also while the report is still on its way.
+    let t = stopped_unheard()
+    act(mut t, .SetPlayed { id: "m", on: false })
+    assert answer(mut t, "/Sessions/Playing/Stopped", -1005, "")
+    assert start_of(mut t, left_json(0)) == "0.000"
+}
+
+test "a film doesn't wait forever to hear where it was left" {
+    // The stop hangs, so nothing is asked yet. Even a page fetched since doesn't know of it.
+    let s = stopped_unheard()
+    s.each_copy("m") { mut d => d.playback_position_ticks = 0 }
+    assert start_of(mut s, "") == "1800.000" && waiting(s, "/UserData") == 0
+
+    // The answer hangs. The timer for it runs, and when it comes after all it changes nothing.
+    let t = signed_in()
+    assert answer(mut t, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")], 1))
+    act(mut t, .Play { id: "m", resume: true })
+    assert answer(mut t, "/PlaybackInfo", 200, FILE) && !t.player.opened
+    let asked = t.now
+    t.now += 4 * SECOND
+    assert t.next_tick() == .Some(asked + 5 * SECOND)
+    t.now += SECOND
+    t.tick()
+    let n = told(t).len()
+    assert t.player.opened && t.player.position == 600.0
+    assert answer(mut t, "/UserItems/m/UserData", 200, left_json(9000000000))
+    assert t.player.position == 600.0 && told(t).len() == n
+}
+
+test "going back to the episode before, from a list that predates its stop" {
+    for stop_hangs in [true, false] {
+        let s = episode_two()
+        start_film(mut s, 1800.0)
+        s.on_news(.Number { name: "time-pos", value: 900.0 })
+        press(mut s, .Next)
+        assert answer(mut s, "adjacentTo=e3", 200, list_json([episode_json(2, 0), episode_json(3, 0)], 2))
+        assert answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+        if !stop_hangs { hear_reports(mut s) }
+        press(mut s, .Previous)
+        // The server says nothing about the place in time.
+        assert s.player.item.id == "e2" && answer(mut s, "/Items/e2/PlaybackInfo", 200, FILE)
+        s.now += 5 * SECOND
+        s.tick()
+        assert s.player.opened && s.player.position == 900.0
+    }
+}
+
+test "where something was left shows on every page as the server will have it" {
+    for (at, left, played) in [(100.0f64, 0.0f64, false), (3000.0, 3000.0, false), (5700.0, 0.0, true)] {
+        let s = in_a_list()
+        act(mut s, .Play { id: "m", resume: false })
+        assert waiting(s, "/UserData") == 0 && answer(mut s, "/PlaybackInfo", 200, FILE)
+        start_film(mut s, 6000.0)
+        s.on_news(.Number { name: "time-pos", value: at })
+        press(mut s, .Stop)
+        assert s.page().items[0].resume_at() == left && s.page().items[0].user_data.played == played
+    }
+}
+
+test "the next episode hears nothing of the one before" {
+    let s = episode_two()
+    start_film(mut s, 1800.0)
+    s.on_news(.Number { name: "time-pos", value: 1799.0 })
+    s.outbox = []
+    press(mut s, .Next)
+    assert was_told(s, "stop")
+    // It got to its end in the same moment, or was only just opening.
+    s.on_news(.Ended { reason: .Finished, message: "" })
+    s.on_news(.Loaded)
+    s.on_news(.Number { name: "time-pos", value: 1200.0 })
+    assert !s.player.loaded && s.player.position == 10.0
+    s.on_news(.Ended { reason: .Failed, message: "too late" })
+    assert s.player.item.id == "e3" && s.player.error.is_empty() && waiting(s, "/PlaybackInfo") == 1
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    s.on_news(.Ended { reason: .Failed, message: "loading failed" })
+    assert s.player.error.contains("loading failed")
+}
+
+test "another stream of the same episode still gets its neighbours and its intro" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([episode_json(2, 0)], 1))
+    act(mut s, .Play { id: "e2", resume: true })
+    // The quality changes before anything was answered.
+    press(mut s, .Limit(3000000))
+    assert waiting(s, "adjacentTo=e2") == 1 && waiting(s, "/MediaSegments/e2") == 1
+    assert answer(mut s, "adjacentTo=e2", 200, list_json([episode_json(2, 0), episode_json(3, 0)], 2))
+    assert answer(mut s, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Intro\",\"StartTicks\":0,\"EndTicks\":900000000}]}")
+    assert s.player.next.is_some() && s.player.segments.len() == 1
+    // Those of an episode left behind are not for this one.
+    press(mut s, .Next)
+    let e3 = s.player.item.id.clone()
+    act(mut s, .Escape)
+    assert e3 == "e3" && answer(mut s, "/MediaSegments/e3", 200, "{\"Items\":[{\"Type\":\"Intro\",\"StartTicks\":0,\"EndTicks\":1}]}") && s.player.segments.is_empty()
+}
+
+test "the token goes to no other site" {
+    for url in ["http://elsewhere/0.srt", "http://srv.elsewhere/0.srt", "http://srv@elsewhere/0.srt"] {
+        let s = signed_in()
+        assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
+        act(mut s, .Play { id: "m", resume: false })
+        assert answer(mut s, "/PlaybackInfo", 200, FILE.replace("/sub/0.srt", url))
+        start_film(mut s, 6000.0)
+        s.outbox = []
+        press(mut s, .Subtitle(0))
+        assert told(s) == ["sid=no"] && s.toasts.len() == 1
+    }
+}
+
+test "a failed search says so and can be asked again" {
+    let s = signed_in()
+    act(mut s, .Typed { field: .Search, text: "ma" })
+    s.now += SECOND
+    s.tick()
+    assert answer(mut s, "searchTerm", -1001, "")
+    assert s.page().error == "The server took too long to answer."
+    act(mut s, .Reload)
+    assert s.page().error.is_empty() && waiting(s, "searchTerm=ma&") == 1
+    assert answer(mut s, "searchTerm", 200, list_json([movie_json("1", "")], 1))
+    assert s.search.results.len() == 1 && s.page().error.is_empty()
+    // With something to show the page stays, and a notice says why it is old.
+    act(mut s, .Reload)
+    assert answer(mut s, "searchTerm", 200, "<html>")
+    assert s.search.results.len() == 1 && s.toasts.len() == 1
+}
+
+test "a list ends where the server has no more" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder" }]
+    act(mut s, .Open("lib"))
+    assert answer(mut s, "/Items?", 200, hundred(0))
+    s.pages[1].list_y = -3000.0
+    s.load_more()
+    // It said 250 but has only the first hundred by now.
+    assert answer(mut s, "startIndex=100", 200, list_json([], 250))
+    s.load_more()
+    assert waiting(s, "/Items?") == 0 && s.page().total == 100 && s.page().error.is_empty()
+
+    s.pages[1].total = 250
+    s.load_more()
+    assert answer(mut s, "startIndex=100", 200, "<html>")
+    s.load_more()
+    assert waiting(s, "/Items?") == 0 && !s.page().error.is_empty() && s.page().items.len() == 100
+}
+
+fn show_json(left: i64) -> str {
+    "{\"Id\":\"s\",\"Name\":\"Show\",\"Type\":\"Series\",\"UserData\":{\"UnplayedItemCount\":$left,\"PlaybackPositionTicks\":0,\"IsFavorite\":false,\"Played\":false}}"
+}
+
+test "a list learns from a page how many episodes are left" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Shows", kind: "CollectionFolder", collection_type: .Some("tvshows") }]
+    act(mut s, .Open("lib"))
+    assert answer(mut s, "/Items?", 200, list_json([show_json(5)], 1))
+    act(mut s, .Open("s"))
+    assert s.pages[1].items[0].user_data.unplayed_item_count == .Some(5) && answer(mut s, "/Items/s?", 200, show_json(4))
+    act(mut s, .Back)
+    assert s.page().items[0].user_data.unplayed_item_count == .Some(4)
+}
+
+test "an answer that can't be read is a failure like any other" {
+    let s = signed_in()
+    assert answer(mut s, "/UserViews", 200, "<html>")
+    assert s.page().error == "The server's answer made no sense."
+    act(mut s, .Reload)
+    assert s.page().error.is_empty() && answer(mut s, "/UserItems/Resume", 200, "[]")
+    assert !s.page().error.is_empty()
+
+    s.home.latest = [Shelf { view: "v", title: "x", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
+    act(mut s, .Open("s"))
+    assert answer(mut s, "/Items/s?", 200, "")
+    assert !s.page().loading && !s.page().error.is_empty()
+    act(mut s, .Reload)
+    act(mut s, .PickSeason("s1"))
+    assert s.page().error.is_empty() && answer(mut s, "seasonId=s1", 200, "<html>")
+    assert !s.page().loading && !s.page().error.is_empty()
+}
+
+test "a series shown again asks what comes next" {
+    let s = signed_in()
+    s.home.latest = [Shelf { view: "v", title: "x", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
+    act(mut s, .Open("s"))
+    assert answer(mut s, "seriesId=s", 200, list_json([episode_json(2, 0)], 1))
+    act(mut s, .PickSeason("s1"))
+    assert answer(mut s, "seasonId=s1", 200, list_json([episode_json(1, 0), episode_json(2, 0)], 2))
+    act(mut s, .Open("e2"))
+    act(mut s, .Back)
+    assert waiting(s, "seriesId=s") == 0
+    act(mut s, .Open("e2"))
+    act(mut s, .Play { id: "e2", resume: false })
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    start_film(mut s, 1800.0)
+    press(mut s, .Stop)
+    hear_reports(mut s)
+    act(mut s, .Back)
+    assert s.page().item.id == "s" && waiting(s, "seriesId=s") == 1
+}
+
+test "volume, speed and numbers for mpv" {
+    let s = playing(0)
+    s.outbox = []
+    press(mut s, .VolumeBy(20.0))
+    press(mut s, .Mute)
+    press(mut s, .VolumeBy(-30.0))
+    press(mut s, .SpeedBy(1))
+    press(mut s, .SpeedBy(-10))
+    press(mut s, .SubtitleDelay(-0.1))
+    assert told(s) == ["volume=100.000", "mute=yes", "volume=70.000", "mute=no", "speed=1.250", "speed=0.500", "sub-delay=-0.100"]
+    assert decimal(12345678.9) == "12345678.900" && decimal(-0.0001) == "0.000"
+}
+
+test "rows outside the window are left out" {
+    let s = signed_in()
+    s.h = 800.0
+    assert s.rows(1000, 100.0) == (0, 25)
+    s.pages[0].list_y = -5000.0
+    assert s.rows(1000, 100.0) == (42, 67)
+    s.pages[0].list_y = -99900.0
+    assert s.rows(1000, 100.0) == (991, 1000)
+    assert s.rows(0, 100.0) == (0, 0)
+    let c = posters_across(1240.0)
+    assert c.cols == 6 && c.rows(13) == 3 && c.w * 6.0 + 18.0 * 5.0 <= 1240.0 - 2.0 * PAD
+}
+
+test "a masked password has the length of the real one, character by character" {
+    assert masked("a é€😀b") == "**·•🔹*"
+    assert masked("s3cret pass&é").len() == "s3cret pass&é".len()
+    assert masked("").is_empty()
+}

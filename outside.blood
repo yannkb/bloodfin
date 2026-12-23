@@ -1,0 +1,385 @@
+/// Everything the app does outside itself: requests, pictures, the player core, settings and the
+/// Keychain. `Outside.turn` runs once per turn of the window's loop, brings news into the state and
+/// carries out the jobs it queued.
+namespace jellyfin
+
+pub const KEYCHAIN: str = "Jellyfin Blood"
+const ACCOUNT: str = "session"
+// What `window_fullscreen` answers; the third is the way in or out.
+const WINDOWED: i32 = 0
+const FULL: i32 = 1
+
+/// Pictures kept as textures. The window has room for 256, and each poster takes 0.8 MB.
+const PICTURE_ROOM: u64 = 150
+/// Decoding a poster takes under a millisecond; more than this many at once would drop a frame.
+const DECODES_PER_TURN: u64 = 8
+const PICTURE_RETRY: u64 = 30 * SECOND
+
+pub struct Outside {
+    /// Where settings are kept, or "" to keep nothing.
+    dir: str = ""
+    mpv: Mpv = Mpv {}
+    /// Added to the player's own options, for tests.
+    mpv_options: Vec<str> = []
+    /// The newest frame shown.
+    frame: u64 = 0
+    /// Where mpv was told to put subtitles, in percent of the height; 0 before it was.
+    sub_pos: u64 = 0
+    ready: bool = false
+    /// The item in the system's media controls, and the request for its picture.
+    announced: str = ""
+    cover: u64 = 0
+
+    /// When each picture may be asked for (again): never while it is on its way.
+    asked: Map<str, u64> = Map.new()
+    waiting: Map<u64, Picture> = Map.new()
+    /// The turn each picture was last drawn in.
+    used: Map<str, u64> = Map.new()
+    turns: u64 = 0
+
+    pointer_x: f32 = -1.0
+    pointer_y: f32 = -1.0
+    awake: bool = false
+    controls: bool = true
+    playing: bool = false
+}
+
+/// One turn. `want` lists the pictures of the last frame drawn. False once the app should end.
+pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Vec<Picture>) -> bool needs { ui.WindowHost, Native, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock } {
+    o.turns += 1
+    s.now = r.now_ns()
+    let changed = o.look(mut s, mut r)
+    if !o.ready {
+        o.ready = true
+        Native.app_setup()
+        changed = true
+    }
+
+    Native.wake_drain()
+    if o.replies(mut s, mut r) { changed = true }
+    if o.media_keys(mut s) { changed = true }
+    if o.player_news(mut s, mut r) { changed = true }
+
+    s.tick()
+    s.load_more()
+    // Jobs may queue others, such as a refresh after a failure to start the player.
+    while !s.outbox.is_empty() {
+        for j in std.mem.take(mut s.outbox) { o.carry_out(mut s, mut r, j) }
+        changed = true
+    }
+    o.pictures(mut s, mut r, want)
+    o.system(s, r)
+    if changed { r.invalidate(ui.app.MAIN) }
+
+    let .Some(by) = s.quit_by else { return true }
+    if s.owes_reports() && s.now < by { return true }
+    // The process must not end under a player that is still ending.
+    Native.mpv_finish()
+    false
+}
+
+/// Reads what only the window knows: its size, the pointer, and where the long list is.
+fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, Native, std.sys.Clock } {
+    let changed = false
+    let wall = std.sys.Clock.wall()
+    let zone = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
+    s.minutes = ((wall.ns / 1000000000 + zone) / 60 % 1440).to_u64()
+    let screen = Native.window_fullscreen(r.window_handle(ui.app.MAIN))
+    if (screen == FULL) != s.fullscreen {
+        s.fullscreen = screen == FULL
+        changed = true
+    }
+    if r.window(ui.app.MAIN) is .Some(info) {
+        if screen == WINDOWED && info.w > 0.0 {
+            s.prefs.width = info.w
+            s.prefs.height = info.h
+        }
+        if info.w != s.w || info.h != s.h {
+            s.w = info.w
+            s.h = info.h
+            changed = true
+        }
+        o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32())
+    }
+
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return changed }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lease) {
+        let slot = move lease
+        let (x, y) = (slot.session.scene.eph.pointer_x, slot.session.scene.eph.pointer_y)
+        if x != o.pointer_x || y != o.pointer_y {
+            o.pointer_x = x
+            o.pointer_y = y
+            if s.player.is_open() && x >= 0.0 {
+                // Redrawing for every move would be waste while the controls show anyway.
+                if !s.player.shows_controls(s.now) { changed = true }
+                s.control(.Moved)
+            }
+        }
+        if !s.player.is_open() && !s.pages.is_empty() {
+            let id = s.page_id()
+            if s.want_scroll != 0.0 && slot.session.scene.scroll_range_for(id.bits) is .Some(range) {
+                if slot.session.scene.eph.scroll_by(id, s.want_scroll, range.most, slot.session.scene.now_ns) { changed = true }
+            }
+            if slot.session.scene.rect_of(s.list_id()) is .Some(rect) {
+                let top = s.pages.len() - 1
+                if (rect.y - s.pages[top].list_y).abs() > s.h / 4.0 {
+                    s.pages[top].list_y = rect.y
+                    changed = true
+                }
+            }
+        }
+        s.want_scroll = 0.0
+        r.restore_slot(ix, move slot)
+    }
+    changed
+}
+
+// ---------------------------------------------------------------- network
+
+fn Outside.replies(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, Native } {
+    let changed = false
+    let decoded_now: u64 = 0
+    while decoded_now < DECODES_PER_TURN {
+        let status: i32 = 0
+        let len: u64 = 0
+        let id = Native.http_next(mut status, mut len)
+        if id == 0 { return changed }
+        let bytes = std.bytes.Bytes.zeroed(len)
+        Native.http_take(mut bytes)
+        changed = true
+        if o.waiting.remove(id) is .Some(p) {
+            decoded_now += 1
+            o.asked.insert(p.path.clone(), s.now + PICTURE_RETRY)
+            if status == 200 { o.keep_picture(mut s, mut r, p, bytes) }
+        } else if id == o.cover {
+            if status == 200 { Native.now_playing_art(bytes) }
+        } else {
+            s.on_reply(id, status, bytes)
+        }
+    }
+    // More may be waiting: come back at once instead of when something else happens.
+    r.wake_now()
+    changed
+}
+
+fn Outside.keep_picture(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, p: Picture, bytes: [u8]) needs { ui.WindowHost } {
+    let .Ok(raw) = (try image.decode(bytes, image.Caps.default())) else { return }
+    let (pixels, w, h) = cropped(raw, p.w, p.h)
+    let id = ui.ImageId.none()
+    r.with_window(ui.app.MAIN) { mut w_ => id = w_.upload_image(pixels, w, h) }
+    if id.is_none() { return }
+    s.pictures.insert(p.path.clone(), id)
+    o.used.insert(p.path.clone(), o.turns)
+}
+
+/// The middle of a picture in the shape `w` by `h`: the server fits pictures around that shape, and
+/// the window would squeeze them into it.
+pub fn cropped(raw: image.Image, w: u32, h: u32) -> (Vec<u8>, u64, u64) {
+    let (iw, ih, bw, bh) = (raw.w.to_u64(), raw.h.to_u64(), w.to_u64(), h.to_u64())
+    let cw = std.num.min<u64>(iw, std.num.max<u64>(ih * bw / bh, 1))
+    let ch = std.num.min<u64>(ih, std.num.max<u64>(iw * bh / bw, 1))
+    if cw == iw && ch == ih { return (raw.pixels.clone(), iw, ih) }
+    let (x, y) = ((iw - cw) / 2, (ih - ch) / 2)
+    let out = std.bytes.Bytes.with_capacity(cw * ch * 4)
+    for row in y..y + ch {
+        let from = (row * iw + x) * 4
+        out.push_bytes(raw.pixels.view_of()[from..from + cw * 4])
+    }
+    (std.bytes.Bytes.into_vec(move out), cw, ch)
+}
+
+/// Asks for the pictures the last frame wanted and lacked, drops requests nobody waits for any more,
+/// and lets go of the textures unused for longest.
+fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Vec<Picture>) needs { ui.WindowHost, Native } {
+    let wanted: Set<str> = Set.new()
+    for p in want {
+        if !wanted.insert(p.path.clone()) { continue }
+        o.used.insert(p.path.clone(), o.turns)
+        if s.pictures.contains(p.path) || s.now < (o.asked.lookup(p.path) ?? 0) { continue }
+        o.asked.insert(p.path.clone(), std.u64.MAX)
+        let id = s.new_id()
+        o.waiting.insert(id, p.clone())
+        Native.http_start(id, 1, std.bytes.of_str("GET"), std.bytes.of_str("${s.base()}${p.path}"), [], [])
+    }
+    let stale: Vec<u64> = []
+    o.waiting.for_each { id, p => if !wanted.contains(p.path) { stale.push(id) } }
+    for id in stale {
+        Native.http_cancel(id)
+        if o.waiting.remove(id) is .Some(p) { let _ = o.asked.remove(p.path) }
+    }
+    while s.pictures.len() > PICTURE_ROOM {
+        let oldest = ""
+        let when = std.u64.MAX
+        for path in s.pictures.keys_view() {
+            let t = o.used.lookup(path) ?? 0
+            if t < when && !wanted.contains(path) {
+                when = t
+                oldest = path.clone()
+            }
+        }
+        if oldest.is_empty() { break }
+        if s.pictures.remove(oldest) is .Some(id) { r.with_window(ui.app.MAIN) { mut w => w.release_image(id) } }
+        let _ = o.used.remove(oldest)
+        let _ = o.asked.remove(oldest)
+    }
+}
+
+// ---------------------------------------------------------------- player
+
+fn Outside.media_keys(mut o: Outside, mut s: State) -> bool needs { Native } {
+    let any = false
+    loop {
+        let value: f64 = 0.0
+        let c: Control = match Native.media_key(mut value) {
+            0 => { return any }
+            1 => .Toggle
+            2 => .Play
+            3 => .Pause
+            4 => .Next
+            5 => .Previous
+            _ => .SeekTo(value)
+        }
+        s.control(c)
+        any = true
+    }
+}
+
+fn Outside.player_news(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, Native } {
+    if !o.mpv.is_open() { return false }
+    let changed = false
+    while o.mpv.next() is .Some(e) {
+        s.on_news(e.clone())
+        changed = true
+    }
+    let newest = o.mpv.frame()
+    if newest != o.frame && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) {
+        o.frame = newest
+        r.with_window(ui.app.MAIN) { mut w => { let _ = o.mpv.show_frame(w, slot) } }
+        changed = true
+    }
+    changed
+}
+
+fn Outside.open_player(mut o: Outside, s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, Native } {
+    if o.mpv.is_open() { return true }
+    let options = ["volume=${decimal(s.prefs.volume)}", "mute=${if s.prefs.muted { "yes" } else { "no" }}", "sub-scale=${decimal(s.prefs.subtitle_scale)}"]
+    let all: Vec<str> = []
+    for x in options { all.push(x.clone()) }
+    for x in o.mpv_options { all.push(x.clone()) }
+    o.mpv = Mpv.open(all)
+    if !o.mpv.is_open() { return false }
+    o.frame = 0
+    o.sub_pos = 0
+    if ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => { let _ = reserve_video_slot(mut w, slot) } } }
+    if r.window(ui.app.MAIN) is .Some(info) { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
+    true
+}
+
+// ---------------------------------------------------------------- jobs
+
+fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, j: Job) needs { ui.WindowHost, Native, ui.desktop.CredentialHost, std.sys.Fs } {
+    match j {
+        .Http { id, url, request, token } => {
+            let headers = "Authorization: ${authorization(s.device, s.prefs.device_id, token)}\nAccept: application/json"
+            if !request.body.is_empty() { headers.push("\nContent-Type: application/json") }
+            Native.http_start(id, 0, std.bytes.of_str(request.method), std.bytes.of_str(url), std.bytes.of_str(headers), std.bytes.of_str(request.body))
+        }
+        .Cancel(id) => Native.http_cancel(id)
+        .KeepSession(session) => {
+            // Removed before it is written: updated in place, an entry from an earlier build would still belong
+            // to that build, and macOS would ask for a password at every start.
+            let removed = try ui.desktop.CredentialHost.delete(KEYCHAIN, ACCOUNT)
+            if removed is .Err(.Failed) { Native.keychain_remove(std.bytes.of_str(KEYCHAIN), std.bytes.of_str(ACCOUNT)) }
+            let saved = match session {
+                .Some(x) => (try ui.desktop.CredentialHost.set(KEYCHAIN, ACCOUNT, std.bytes.of_str(std.json.encode(x)))).is_ok()
+                .None => true
+            }
+            if !saved { s.toast("The Keychain refused to keep your sign-in, so you will have to sign in again next time.") }
+        }
+        .KeepPrefs => o.keep_prefs(mut s)
+        .Load(l) => {
+            if !o.open_player(s, mut r) {
+                s.fail_playback(s.player.key, "The video engine didn't start.")
+                return
+            }
+            o.mpv.set("http-header-fields", "Authorization: MediaBrowser Token=\"${escaped(l.token)}\"")
+            o.mpv.set("start", if l.start > 0.0 { decimal(l.start) } else { "none" })
+            o.mpv.set("aid", l.audio)
+            o.mpv.set("sid", l.subtitle)
+            o.mpv.set("sub-delay", decimal(s.player.subtitle_delay))
+            o.mpv.set("pause", "no")
+            o.mpv.command(["loadfile", l.url.clone()])
+        }
+        .Command(args) => o.mpv.command(args)
+        .Set { name, value } => o.mpv.set(name, value)
+        .NowPlaying => if s.player.is_open() {
+            let i = s.player.item
+            if i.id != o.announced {
+                o.announced = i.id.clone()
+                Native.now_playing_art([])
+                o.cover = s.new_id()
+                if i.poster() is .Some(p) { Native.http_start(o.cover, 1, std.bytes.of_str("GET"), std.bytes.of_str("${s.base()}${p.path}"), [], []) }
+            }
+            let rate = if s.player.paused { 0.0 } else { s.player.speed }
+            Native.now_playing(std.bytes.of_str(i.card_title()), std.bytes.of_str(i.card_detail()), s.player.total(), s.player.position, rate)
+        }
+        .ClosePlayer => {
+            o.mpv.close()
+            o.mpv = Mpv {}
+            o.frame = 0
+            if ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => w.clear_external(slot) } }
+            Native.http_cancel(o.cover)
+            o.announced = ""
+            o.cover = 0
+            Native.now_playing_clear()
+        }
+    }
+}
+
+fn Outside.keep_prefs(mut o: Outside, mut s: State) needs { std.sys.Fs } {
+    if o.dir.is_empty() { return }
+    if !(try save_prefs(o.dir, s.prefs)).is_ok() { s.toast("Your settings couldn't be saved.") }
+}
+
+fn save_prefs(dir: str, p: Prefs) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    // Written beside and swapped in, so a crash halfway leaves the old settings.
+    std.sys.write_text("$dir/settings.json.new", std.json.encode(p))?
+    std.sys.Fs.rename("$dir/settings.json.new", "$dir/settings.json")?
+}
+
+pub fn load_prefs(dir: str) -> Prefs needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text("$dir/settings.json")).ok() ?? ""
+    decoded<Prefs>(std.bytes.of_str(text)) ?? Prefs {}
+}
+
+pub fn load_session() -> Option<Session> needs { ui.desktop.CredentialHost } {
+    let .Ok(secret) = (try ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT)) else { return .None }
+    decoded<Session>(secret)
+}
+
+// ---------------------------------------------------------------- system
+
+/// Keeps the display on while a video plays, and the pointer and the window's buttons out of it.
+fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
+    let awake = s.player.started && !s.player.paused
+    if awake != o.awake {
+        o.awake = awake
+        Native.keep_awake(if awake { 1 } else { 0 })
+    }
+    let playing = s.player.is_open()
+    let controls = !playing || s.player.shows_controls(s.now)
+    if playing != o.playing || controls != o.controls {
+        o.playing = playing
+        o.controls = controls
+        Native.window_player(r.window_handle(ui.app.MAIN), if playing { 1 } else { 0 }, if controls { 1 } else { 0 })
+        if !controls { Native.hide_cursor() }
+    }
+    // Subtitles step up while the controls are there.
+    let sub_pos: u64 = if controls { (100.0 - CONTROLS_H / std.num.max<f32>(s.h, CONTROLS_H) * 100.0).to_u64() } else { 100 }
+    if o.mpv.is_open() && sub_pos != o.sub_pos {
+        o.sub_pos = sub_pos
+        o.mpv.set("sub-pos", "$sub_pos")
+    }
+}

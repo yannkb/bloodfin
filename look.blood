@@ -1,0 +1,399 @@
+/// Shared look: colours, text, buttons, menus, pictures and shelves of cards.
+namespace jellyfin
+
+const BG: u32 = 0x101114
+const PANEL: u32 = 0x1b1c21
+const RAISED: u32 = 0x25272d
+const HOVER: u32 = 0x34373f
+const BORDER: u32 = 0x33363d
+const TEXT: u32 = 0xf3f4f6
+const MUTED: u32 = 0xa7aab3
+const FAINT: u32 = 0x73767f
+const ACCENT: u32 = 0x00a4dc
+const ACCENT_HOVER: u32 = 0x2fbdec
+const BAD: u32 = 0xff8a82
+const GOLD: u32 = 0xf2b63c
+
+/// Space between the window's edges and a page's content.
+pub const PAD: f32 = 28.0
+pub const BAR_H: f32 = 52.0
+const GAP: f32 = 18.0
+
+fn ink(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+/// A see-through colour. The window blends in linear light, where a little white over something dark
+/// already looks like a lot and black looks like little; this makes `alpha` mean what the eye expects.
+fn veil(c: u32, alpha: f32) -> ui.Color {
+    let dark = c & 0x808080 == 0
+    ui.Color.from_rgb(c, if dark { 1.0 - (1.0 - alpha) * (1.0 - alpha) } else { alpha * alpha })
+}
+
+// ---------------------------------------------------------------- text
+
+fn line_h(size: f32) -> f32 { (size * 1.4).ceil() }
+
+fn type_style(mut v: ui.View<Msg>, size: f32, face: u8, color: u32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(ink(color)) })
+}
+
+/// One line, as wide as its text.
+fn line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = type_style(mut v, size, face, color)
+    v.text_box(key, text, .Hug, .Fixed { pt: line_h(size) }, st)
+}
+
+/// One line that takes the remaining width and ends in "…" when it doesn't fit.
+fn fill_line(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = type_style(mut v, size, face, color)
+    v.text_box(key, text, .Fill, .Fixed { pt: line_h(size) }, st)
+}
+
+/// Wraps over as many lines as it needs.
+fn para(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = type_style(mut v, size, face, color)
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn centered(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { font: ui.Font.aligned(size, face, .Center), color: .Some(ink(color)) })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn gap_x(mut v: ui.View<Msg>, key: str) { v.spacer(key, .Fill, .Fixed { pt: 0.0 }) }
+
+fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: u32) {
+    v.system_symbol(key, symbol, size * 1.25, size, ui.FACE_MEDIUM, .Color { color: ink(color) })
+}
+
+// ---------------------------------------------------------------- buttons
+
+@derive(Copy)
+struct IconLook {
+    side: f32 = 34.0
+    size: f32 = 16.0
+    /// Shown as switched on.
+    on: bool = false
+    /// The tooltip opens above, for controls at the bottom.
+    up: bool = false
+    /// ... and grows to the left, for controls at the right edge.
+    left: bool = false
+}
+
+/// A round button showing an SF Symbol. `help` names it for VoiceOver and in its tooltip.
+fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, help: str, o: IconLook, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: o.side }, h: .Fixed { pt: o.side } }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(ui.Color.clear()), hover_bg: .Some(veil(0xffffff, 0.12)), pressed_bg: .Some(veil(0xffffff, 0.2))
+            corners: .Circle, focus_for: id
+        })
+        v.button_box("hit", help, .Fill, .Fill, st, move msg)
+        v.col("art", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", symbol, o.size, if o.on { ACCENT } else { TEXT }) }
+        v.decorative()
+        if v.is_hovered(id) { tooltip(mut v, help, o) }
+    }
+}
+
+fn tooltip(mut v: ui.View<Msg>, text: str, o: IconLook) {
+    let w = text.str_width().to_f32() * 6.3 + 18.0
+    let x = if o.left { o.side - w } else { (o.side - w) / 2.0 }
+    let y = if o.up { -28.0 } else { o.side + 5.0 }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("tip", ui.Box { style: layer, w: .Fixed { pt: o.side }, h: .Fixed { pt: o.side } }) { mut v =>
+        let _ = v.paint_rect(.{ at: ui.Rect.new(x, y, w, 23.0), fill: ink(RAISED), radius: 6.0, border_w: 1.0, border_color: ink(BORDER) })
+        let _ = v.paint_text(text, .{ at: ui.Rect.new(x, y + 4.0, w, 15.0), color: ink(TEXT), font: ui.Font.aligned(11.0, ui.FACE_REGULAR, .Center) })
+    }
+    v.decorative()
+}
+
+@derive(Copy, Eq)
+enum Weight { Primary, Plain, Quiet }
+
+/// A button as wide as its label, with an optional symbol before it ("" for none).
+fn button(mut v: ui.View<Msg>, key: str, weight: Weight, symbol: str, label: str, move msg: Msg) {
+    let (bg, over, fg) = match weight {
+        .Primary => (ink(ACCENT), ink(ACCENT_HOVER), 0xffffffu32)
+        .Plain => (veil(0xffffff, 0.1), veil(0xffffff, 0.18), TEXT)
+        .Quiet => (ui.Color.clear(), veil(0xffffff, 0.1), MUTED)
+    }
+    let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(over), pressed_bg: .Some(over), radius: 8.0, pad: ui.Insets.xy(if symbol.is_empty() { 16.0 } else { 14.0 }, 0.0) })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 36.0 }, gap: 7.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        if !symbol.is_empty() { icon(mut v, "icon", symbol, 13.0, fg) }
+        if !label.is_empty() { line(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, fg) }
+    }
+}
+
+/// A small choice that is on or off, or opens a menu.
+fn chip(mut v: ui.View<Msg>, key: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { veil(ACCENT, 0.22) } else { veil(0xffffff, 0.07) }), hover_bg: .Some(if on { veil(ACCENT, 0.32) } else { veil(0xffffff, 0.14) })
+        border_w: 1.0, border: .Some(if on { veil(ACCENT, 0.6) } else { ui.Color.clear() }), corners: .Capsule, pad: ui.Insets.xy(12.0, 0.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 30.0 }, gap: 5.0, align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(if on { ui.SELECTED } else { 0 }, label)
+        if !symbol.is_empty() { icon(mut v, "icon", symbol, 11.0, if on { ACCENT_HOVER } else { MUTED }) }
+        line(mut v, "label", label, 12.0, ui.FACE_MEDIUM, TEXT)
+    }
+}
+
+// ---------------------------------------------------------------- menus
+
+struct Choice { label: str, detail: str, on: bool, msg: Msg }
+
+fn choice(label: str, detail: str, on: bool, move msg: Msg) -> Choice { Choice { label: label.clone(), detail: detail.clone(), on, msg: move msg } }
+
+/// The size of the button a menu hangs from, and which way the menu opens.
+@derive(Copy)
+struct Anchor { w: f32, h: f32, up: bool = false, left: bool = false }
+
+const ROW_H: f32 = 30.0
+
+/// A list of choices beside the button in whose stack it is declared.
+fn menu(mut v: ui.View<Msg>, move choices: Vec<Choice>, w: f32, most_h: f32, a: Anchor) {
+    let h = std.num.min<f32>(choices.len().to_f32() * ROW_H + 10.0, most_h)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    // Aligned to its end, content larger than the anchor grows past the start of it.
+    v.row("menu", ui.Box { style: layer, w: .Fixed { pt: a.w }, h: .Fixed { pt: a.h }, justify: if a.left { .End } else { .Start } }) { mut v =>
+        v.col("place", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: a.h }, justify: if a.up { .End } else { .Start } }) { mut v =>
+            if !a.up { v.spacer("under", .Fixed { pt: 1.0 }, .Fixed { pt: a.h + 6.0 }) }
+            let panel = v.style(ui.Style {
+                overlay: true, bg: .Some(ink(PANEL)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 10.0, clip_children: true, fade_enter: true
+                shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45
+            })
+            v.scroll("list", ui.Box { style: panel, w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets.all(5.0) }) { mut v =>
+                let at: u64 = 0
+                for c in move choices {
+                    let one = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(HOVER)), pressed_bg: .Some(ink(HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
+                    v.row_ix(at, ui.Box { style: one, h: .Fixed { pt: ROW_H }, gap: 8.0, align: .Center }) { mut v =>
+                        v.on_click(move c.msg)
+                        v.describe(ui.SELECTABLE | (if c.on { ui.SELECTED } else { 0 }), c.label)
+                        if c.on { icon(mut v, "mark", "checkmark", 11.0, ACCENT) } else { v.spacer("mark", .Fixed { pt: 13.75 }, .Fixed { pt: 1.0 }) }
+                        fill_line(mut v, "label", c.label, 13.0, ui.FACE_REGULAR, TEXT)
+                        if !c.detail.is_empty() { line(mut v, "detail", c.detail, 11.0, ui.FACE_REGULAR, FAINT) }
+                    }
+                    at += 1
+                }
+            }
+            if a.up { v.spacer("over", .Fixed { pt: 1.0 }, .Fixed { pt: a.h + 6.0 }) }
+        }
+    }
+}
+
+/// Catches clicks outside an open menu.
+fn menu_backdrop(mut v: ui.View<Msg>, move close: Msg) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("outside", ui.Box { style: layer, w: .Fill, h: .Fill }) { mut v =>
+        v.on_click(close.clone())
+        // The window's own Escape doesn't reach past a layer that covers it.
+        v.key(.Escape, ui.Mods {}, move close)
+    }
+    v.decorative()
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// A picture from the server in a frame of its shape, or `symbol` until it is there.
+fn picture_box(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, key: str, p: Option<Picture>, size: ui.Size, radius: f32, symbol: str) {
+    let frame = v.style(ui.Style { bg: .Some(ink(PANEL)), radius, clip_children: true })
+    v.stack(key, ui.Box { style: frame, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        let shown = false
+        if p is .Some(pic) {
+            want.push(pic.clone())
+            if s.pictures.lookup(pic.path) is .Some(image) {
+                let fade = v.style(ui.Style { fade_enter: true })
+                v.image_styled("image", size, image, fade)
+                shown = true
+            }
+        }
+        if !shown {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", symbol, std.num.min<f32>(size.w, size.h) * 0.2, HOVER) }
+        }
+    }
+}
+
+fn Item.symbol(i: Item) -> str {
+    match i.kind {
+        "Series" | "Episode" | "Season" => "tv"
+        "Person" => "person.fill"
+        "BoxSet" => "square.stack.fill"
+        "CollectionFolder" | "UserView" | "Folder" => "folder.fill"
+        _ => "film"
+    }
+}
+
+// ---------------------------------------------------------------- cards
+
+@derive(Copy, Eq, Show)
+pub enum Shape { Poster, Still, Person }
+
+fn Shape.height(shape: Shape, w: f32) -> f32 { if shape == .Still { (w * 9.0 / 16.0).round() } else { (w * 1.5).round() } }
+
+/// Under a card's picture: two lines of text and the space to the next row.
+const CAPTION_H: f32 = 46.0
+
+/// A picture with what it is underneath. Playable ones offer to play when pointed at.
+fn card(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, i: Item, shape: Shape, w: f32) {
+    let h = shape.height(w)
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 10.0 })
+    v.col("card", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h + CAPTION_H }, gap: 7.0 }) { mut v =>
+        let id = v.scope_id()
+        v.on_click(.Open(i.id.clone()))
+        let (title, detail) = match shape {
+            .Person => (i.name.clone(), (i.overview ?? "").clone())
+            _ => (i.card_title(), i.card_detail())
+        }
+        v.describe(0, "$title, $detail")
+        let over = v.hover_within(id)
+        v.stack("top", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            let p = match shape { .Still => i.still(), _ => i.poster() }
+            picture_box(mut v, s, mut want, "picture", p, ui.Size { w, h }, 10.0, i.symbol())
+            marks(mut v, i, w, h)
+            let edge = v.style(ui.Style { border_w: if over { 2.0 } else { 1.0 }, border: .Some(if over { veil(0xffffff, 0.85) } else { veil(0xffffff, 0.06) }), radius: 10.0 })
+            v.rect("edge", ui.Box { style: edge, w: .Fill, h: .Fill })
+            v.decorative()
+            if over && i.is_playable() { play_overlay(mut v, i) }
+        }
+        v.col("words", ui.Box { gap: 0.0 }) { mut v =>
+            fill_line(mut v, "title", title, 13.0, ui.FACE_MEDIUM, TEXT)
+            if !detail.is_empty() { fill_line(mut v, "detail", detail, 12.0, ui.FACE_REGULAR, MUTED) }
+        }
+    }
+}
+
+fn play_overlay(mut v: ui.View<Msg>, i: Item) {
+    v.col("play", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(veil(0x000000, 0.62)), hover_bg: .Some(ink(ACCENT)), pressed_bg: .Some(ink(ACCENT_HOVER)), corners: .Circle, fade_enter: true })
+        v.col("disc", ui.Box { style: st, w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 50.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.Play { id: i.id.clone(), resume: true })
+            v.describe(0, "Play ${i.name}")
+            icon(mut v, "icon", "play.fill", 20.0, 0xffffff)
+        }
+    }
+}
+
+/// What the user has seen of it: a tick, how many episodes are left, or how far it got.
+fn marks(mut v: ui.View<Msg>, i: Item, w: f32, h: f32) {
+    let left = i.user_data.unplayed_item_count ?? 0
+    if i.user_data.played || left > 0 {
+        v.row("corner", ui.Box { w: .Fixed { pt: w }, h: .Hug, justify: .End, pad: ui.Insets.all(7.0) }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(if i.user_data.played { veil(0x000000, 0.65) } else { ink(ACCENT) }), corners: .Capsule, pad: ui.Insets.xy(7.0, 0.0) })
+            v.row("mark", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 21.0 }, align: .Center }) { mut v =>
+                if i.user_data.played { icon(mut v, "tick", "checkmark", 10.0, 0xffffff) } else { line(mut v, "left", "$left", 11.0, ui.FACE_BOLD, 0xffffff) }
+            }
+        }
+        v.decorative()
+    }
+    let seen = i.progress()
+    if seen > 0.0 {
+        v.col("seen", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: .End, pad: ui.Insets.all(8.0) }) { mut v => progress_line(mut v, "bar", w - 16.0, seen) }
+        v.decorative()
+    }
+}
+
+fn progress_line(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
+    let track = v.style(ui.Style { bg: .Some(veil(0x000000, 0.55)), corners: .Capsule, clip_children: true })
+    let full = v.style(ui.Style { bg: .Some(ink(ACCENT)), corners: .Capsule })
+    v.stack(key, ui.Box { style: track, w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 } }) { mut v =>
+        v.rect("full", ui.Box { style: full, w: .Fixed { pt: std.num.max<f32>(w * part, 4.0) }, h: .Fill })
+    }
+}
+
+// ---------------------------------------------------------------- shelves
+
+fn Shape.shelf_w(shape: Shape) -> f32 { match shape { .Poster => 150.0, .Still => 268.0, .Person => 116.0 } }
+
+/// Content wider than the window, `n` pieces of `w` points, shifted by how far the user scrolled it.
+/// `body` draws piece `i`; those out of sight are left out.
+fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, body: |mut ui.View<Msg>, u64| -> ()) {
+    let pitch = w + GAP
+    let most = strip_most(s, n, w)
+    let at = std.num.clamp<f32>(s.page().strips.lookup(key) ?? 0.0, 0.0, most)
+    let glide = s.page().glide == key
+    // While it slides, what leaves and what arrives are both in view.
+    let margin = if glide { s.w } else { pitch }
+    let first = std.num.min<u64>((std.num.max<f32>(at - margin, 0.0) / pitch).to_u64(), n)
+    let last = std.num.min<u64>(((at + s.w + margin) / pitch).to_u64() + 1, n)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row(key, ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: h }, justify: .End }) { mut v =>
+        let slide = v.style(ui.Style { animate: glide })
+        v.row("all", ui.Box { style: slide, w: .Fixed { pt: s.w + at }, h: .Fixed { pt: h } }) { mut v =>
+            v.spacer("lead", .Fixed { pt: PAD + first.to_f32() * pitch }, .Fixed { pt: 1.0 })
+            for i in first..last {
+                v.col_ix(i, ui.Box { w: .Fixed { pt: pitch }, h: .Fixed { pt: h } }) { mut v => body(mut v, i) }
+            }
+        }
+    }
+    if most > 0.0 {
+        let name = key.clone()
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dx, dy, .. } => if dx.abs() > dy.abs() { .Send(.Strip { key: name.clone(), dx, most, glide: false }) } else { .Pass }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+fn strip_most(s: State, n: u64, w: f32) -> f32 { std.num.max<f32>(2.0 * PAD + n.to_f32() * (w + GAP) - GAP - s.w, 0.0) }
+
+/// A titled strip of cards, with buttons to page through it when it is wider than the window.
+fn shelf(mut v: ui.View<Msg>, s: State, mut want: Vec<Picture>, key: str, title: str, items: Vec<Item>, shape: Shape) {
+    if items.is_empty() { return }
+    let w = shape.shelf_w()
+    v.col("shelf-$key", ui.Box { w: .Fixed { pt: s.w }, gap: 10.0 }) { mut v =>
+        let most = strip_most(s, items.len(), w)
+        v.row("head", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+            fill_line(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, TEXT)
+            if most > 0.0 {
+                let page = std.num.max<f32>(((s.w - 2.0 * PAD) / (w + GAP)).floor(), 1.0) * (w + GAP)
+                let o = IconLook { side: 28.0, size: 12.0, left: true }
+                icon_button(mut v, "left", "chevron.left", "Previous", o, .Strip { key: key.clone(), dx: -page, most, glide: true })
+                icon_button(mut v, "right", "chevron.right", "Next", o, .Strip { key: key.clone(), dx: page, most, glide: true })
+            }
+        }
+        strip(mut v, s, key, items.len(), w, shape.height(w) + CAPTION_H) { mut v, i => card(mut v, s, mut want, items[i], shape, w) }
+    }
+}
+
+// ---------------------------------------------------------------- grids and long lists
+
+/// How cards of one shape fill the page's width.
+@derive(Copy, Eq, Show)
+pub struct Cells { cols: u64, w: f32, row_h: f32 }
+
+pub fn posters_across(w: f32) -> Cells {
+    let room = std.num.max<f32>(w - 2.0 * PAD, 160.0)
+    let cols = std.num.max<u64>(((room + GAP) / (158.0 + GAP)).to_u64(), 1)
+    let card = ((room - GAP * (cols - 1).to_f32()) / cols.to_f32()).floor()
+    Cells { cols, w: card, row_h: Shape.Poster.height(card) + CAPTION_H + 14.0 }
+}
+
+pub fn Cells.rows(c: Cells, n: u64) -> u64 { (n + c.cols - 1) / c.cols }
+
+/// The rows of the page's long list worth drawing: those in the window, and a window's height of them
+/// on both sides so scrolling finds them ready.
+pub fn State.rows(s: State, count: u64, row_h: f32) -> (u64, u64) {
+    let above = std.num.max<f32>(-s.page().list_y - s.h, 0.0)
+    let first = std.num.min<u64>((above / row_h).to_u64(), count)
+    let last = std.num.min<u64>(((above + 3.0 * s.h) / row_h).to_u64() + 1, count)
+    (first, last)
+}
+
+// ---------------------------------------------------------------- states
+
+fn spinner(mut v: ui.View<Msg>, key: str, size: f32) { ui.kit.spinner(mut v, key, size, ink(TEXT)) }
+
+/// Fills a page that has nothing to show, saying why and what to do about it.
+fn notice(mut v: ui.View<Msg>, s: State, key: str, symbol: str, title: str, detail: str, move action: Option<Msg>, label: str) {
+    v.col(key, ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: std.num.max<f32>(s.h - BAR_H - 120.0, 220.0) }, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+        icon(mut v, "icon", symbol, 34.0, FAINT)
+        v.col("words", ui.Box { w: .Fixed { pt: 420.0 }, gap: 6.0 }) { mut v =>
+            centered(mut v, "title", title, 17.0, ui.FACE_SEMIBOLD, TEXT)
+            if !detail.is_empty() { centered(mut v, "detail", detail, 13.0, ui.FACE_REGULAR, MUTED) }
+        }
+        if move action is .Some(msg) { button(mut v, "action", .Plain, "", label, move msg) }
+    }
+}

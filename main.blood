@@ -1,0 +1,63 @@
+/// A native Jellyfin client for macOS.
+///
+/// `app.blood` and `player.blood` hold the state and decide, `pages.blood` and `stage.blood` draw it,
+/// and `outside.blood` does everything with an effect. This file ties them to a window.
+namespace jellyfin
+
+/// The window for a state.
+pub fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32) {
+    sh.window_with(ui.app.MAIN, "Jellyfin", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(s.prefs.width, s.prefs.height), min: .Some(ui.app.Size.new(760.0, 520.0)), toolbar: .Unified {}, close: .Ask, visible: s.quit_by.is_none()
+        }
+        theme: .Dark
+        capacity: 4096
+    })
+    sh.on_close(.Quit)
+    sh.on_change { info => .Resized(info) }
+    sh.fd(wake, .Wake)
+    if s.next_tick() is .Some(at) { sh.at("tick", at, .Wake) }
+    if s.form.stage == .Quick { sh.every("quick", std.time.Duration { ns: 3000000000 }, .CheckQuick) }
+}
+
+fn run(mut s: State, mut o: Outside) -> u8 needs { ui.WindowHost, Native, ui.desktop.CredentialHost, std.sys.Fs, std.sys.Clock } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let wake = Native.wake_fd()
+    let want: Vec<Picture> = []
+    while r.next(mut s, { s, mut sh => declare(s, mut sh, wake) }, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+        if !r.is_open(ui.app.MAIN) { return 2 }
+        if !o.turn(mut s, mut r, want) { break }
+    }
+    0
+}
+
+/// `update` at the current time. The last turn can be a minute ago when nothing happened since.
+fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
+    s.now = std.perf.now_ns()
+    update(mut s, move m, mut c)
+}
+
+/// `draw` with a fresh list of pictures: only the last frame counts.
+fn draw_frame(s: State, mut v: ui.View<Msg>, mut want: Vec<Picture>) {
+    want.clear()
+    draw(s, mut v, mut want)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Native, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, std.sys.Host } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let o = Outside { dir: "$home/Library/Application Support/Jellyfin Blood" }
+        let s = State { prefs: load_prefs(o.dir) }
+        let name: [u8; 128] = [0; 128]
+        s.device = std.text.from_utf8_lossy(name[0..Native.host_name(mut name)])
+        if s.prefs.device_id.is_empty() {
+            // The server tells devices apart by this, so it must stay the same from now on.
+            s.prefs.device_id = (try std.Uuid.v4()).ok().map({ move u => u.text() }) ?? s.device.clone()
+            s.outbox.push(.KeepPrefs)
+        }
+        s.form.server = s.prefs.server.clone()
+        if load_session() is .Some(x) { s.enter(x.clone()) }
+        run(mut s, mut o)
+    }
+}

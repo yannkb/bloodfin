@@ -1,0 +1,112 @@
+/// The player core. Calls are asynchronous, so a slow seek or a stalled stream never blocks the
+/// window; every value the UI shows comes back as news.
+namespace jellyfin
+
+priv const FORMAT_STRING: i32 = 1
+priv const FORMAT_FLAG: i32 = 3
+priv const FORMAT_DOUBLE: i32 = 5
+
+@derive(Copy)
+pub struct Mpv { priv handle: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum EndReason { Finished, Stopped, Failed }
+
+/// What the core reports. Property names are mpv's own.
+@derive(Eq, Show)
+pub enum MpvNews {
+    Loaded
+    /// Playback started, or resumed after a seek.
+    Restarted
+    Ended { reason: EndReason, message: str }
+    Number { name: str, value: f64 }
+    Flag { name: str, value: bool }
+    Text { name: str, value: str }
+    /// The property has no value now, for example because nothing is loaded.
+    Unset(str)
+}
+
+/// The properties the player follows, by the type they arrive as.
+priv const NUMBERS: [str; 6] = ["time-pos", "duration", "demuxer-cache-time", "volume", "speed", "sub-delay"]
+priv const FLAGS: [str; 4] = ["pause", "paused-for-cache", "seeking", "mute"]
+priv const TEXTS: [str; 2] = ["track-list", "hwdec-current"]
+
+priv const DEFAULTS: [str; 13] = [
+    "vo=libmpv", "hwdec=auto-safe", "idle=yes", "terminal=no", "osc=no", "osd-level=0",
+    "input-default-bindings=no", "load-scripts=no", "ytdl=no", "sub-auto=no", "audio-client-name=Jellyfin",
+    "demuxer-max-bytes=150MiB", "demuxer-max-back-bytes=50MiB",
+]
+
+pub fn Mpv.is_open(m: Mpv) -> bool { m.handle != 0 }
+
+/// Starts a core. `options` are mpv's, as `name=value`, applied after the defaults. The result is not
+/// open when mpv or its renderer refuses to start.
+pub fn Mpv.open(options: Vec<str>) -> Mpv needs { Native } {
+    let all: Vec<str> = []
+    for o in DEFAULTS { all.push(o.clone()) }
+    for o in options { all.push(o.clone()) }
+    let m = Mpv { handle: Native.mpv_open(nul_terminated(all)) }
+    for name in NUMBERS { Native.mpv_observe(m.handle, std.bytes.of_str(name), FORMAT_DOUBLE) }
+    for name in FLAGS { Native.mpv_observe(m.handle, std.bytes.of_str(name), FORMAT_FLAG) }
+    for name in TEXTS { Native.mpv_observe(m.handle, std.bytes.of_str(name), FORMAT_STRING) }
+    m
+}
+
+/// Ends the core, in the background: a stalled stream can hold it up for a while.
+pub fn Mpv.close(m: Mpv) needs { Native } { Native.mpv_close(m.handle) }
+
+/// Runs a command, one argument per element, so URLs and titles need no quoting.
+pub fn Mpv.command(m: Mpv, args: Vec<str>) needs { Native } { Native.mpv_command(m.handle, nul_terminated(args)) }
+
+pub fn Mpv.set(m: Mpv, name: str, value: str) needs { Native } { Native.mpv_set(m.handle, std.bytes.of_str(name), std.bytes.of_str(value)) }
+
+/// The size in pixels to render at: the video box on screen.
+pub fn Mpv.resize(m: Mpv, w: u32, h: u32) needs { Native } { Native.mpv_resize(m.handle, w, h) }
+
+/// Grows by one with each finished frame; 0 before the first.
+pub fn Mpv.frame(m: Mpv) -> u64 needs { Native } { Native.mpv_frame(m.handle) }
+
+/// Shows the newest frame in the window's texture `slot`, which `reserve_video_slot` has claimed.
+pub fn Mpv.show_frame(m: Mpv, w: ui.Window, slot: ui.ExternalSlot) -> bool needs { Native } {
+    Native.mpv_show(m.handle, w.host_handle(), slot.raw) == 1
+}
+
+/// Claims texture `slot` in the window's own books with one black pixel, so frames can be swapped in
+/// under it. Once per window.
+pub fn reserve_video_slot(mut w: ui.Window, slot: ui.ExternalSlot) -> bool needs { ui.WindowHost } {
+    w.upload_external(slot, [0, 0, 0, 255], 1, 1, .Bgra8)
+}
+
+/// The next event worth telling the app about, or None once the queue is empty.
+pub fn Mpv.next(m: Mpv) -> Option<MpvNews> needs { Native } {
+    let raw_name: [u8; 32] = [0; 32]
+    let number: f64 = 0.0
+    let text_len: u64 = 0
+    let kind = Native.mpv_next(m.handle, mut raw_name, mut number, mut text_len)
+    if kind == 0 { return .None }
+    let text = std.bytes.Bytes.zeroed(text_len)
+    Native.mpv_text(mut text)
+    let value = std.text.from_utf8_lossy(text)
+    let name_len: u64 = 0
+    while name_len < raw_name.len() && raw_name[name_len] != 0 { name_len += 1 }
+    let name = std.text.from_utf8_lossy(raw_name[0..name_len])
+    .Some(match kind {
+        1 => .Loaded
+        2 => .Restarted
+        3 => .Ended { reason: if number == 0.0 { .Finished } else if number == 4.0 { .Failed } else { .Stopped }, message: value }
+        4 => .Number { name, value: number }
+        5 => .Flag { name, value: number != 0.0 }
+        6 => .Text { name, value }
+        _ => .Unset(name)
+    })
+}
+
+/// NUL ends an argument, so one inside a string would split it: it is left out.
+priv fn nul_terminated(parts: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        for b in std.bytes.of_str(p) { if b != 0 { out.push_byte(b) } }
+        out.push_byte(0)
+    }
+    out
+}
