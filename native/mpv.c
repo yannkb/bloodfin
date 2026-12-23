@@ -285,8 +285,34 @@ static void tell_property(Player *v, mpv_event_property *p) {
     else if (p->format == MPV_FORMAT_STRING) tell(v, JF_EV_TEXT, p->name, 0, *(char **)p->data);
 }
 
+#if TARGET_OS_IPHONE
+#define REFIT 0x4a46
+
+// mpv's iOS output reads the size of its layer only when the video's shape changes, so after a turn of
+// the device the shape changes by a hair, at most a pixel. By another hair each time, as two quick
+// changes that cancel out would be none.
+typedef struct Shape { double aspect; int hairs; bool missed; } Shape;
+
+static void refit(Player *v, Shape *s) {
+    if (!s->hairs) {
+        double w, h, par;
+        if (mpv_get_property(v->mpv, "video-params/w", MPV_FORMAT_DOUBLE, &w) < 0 || mpv_get_property(v->mpv, "video-params/h", MPV_FORMAT_DOUBLE, &h) < 0
+            || mpv_get_property(v->mpv, "video-params/par", MPV_FORMAT_DOUBLE, &par) < 0 || w <= 0 || h <= 0 || par <= 0) { s->missed = true; return; } // nothing plays yet
+        s->aspect = w * par / h;
+    }
+    s->missed = false;
+    s->hairs = s->hairs % 8 + 1;
+    char aspect[32];
+    snprintf(aspect, sizeof aspect, "%.8f", s->aspect * (1 + s->hairs * 0.00005));
+    mpv_set_property_string(v->mpv, "video-aspect-override", aspect);
+}
+#endif
+
 static void *listen_main(void *arg) {
     Player *v = arg;
+#if TARGET_OS_IPHONE
+    Shape shape = { 0 };
+#endif
     pthread_setname_np("jf-mpv-news");
     for (;;) {
         mpv_event *e = mpv_wait_event(v->mpv, -1);
@@ -295,14 +321,28 @@ static void *listen_main(void *arg) {
         pthread_mutex_unlock(&v->mu);
         if (quit || e->event_id == MPV_EVENT_SHUTDOWN) return NULL;
         switch (e->event_id) {
+#if TARGET_OS_IPHONE
+        case MPV_EVENT_GET_PROPERTY_REPLY:
+            if (e->reply_userdata == REFIT) refit(v, &shape);
+            break;
+#endif
         case MPV_EVENT_START_FILE:
+#if TARGET_OS_IPHONE
+            if (shape.hairs) mpv_set_property_string(v->mpv, "video-aspect-override", "no"); // this video has a shape of its own
+            shape.hairs = 0;
+#endif
             // From here on the position is the new file's, or unknown.
             atomic_store(&v->position, NAN);
             atomic_store(&v->cached, NAN);
             tell(v, JF_EV_OPENING, "", 0, "");
             break;
         case MPV_EVENT_FILE_LOADED: tell(v, JF_EV_LOADED, "", 0, ""); break;
-        case MPV_EVENT_PLAYBACK_RESTART: tell(v, JF_EV_RESTARTED, "", 0, ""); break;
+        case MPV_EVENT_PLAYBACK_RESTART:
+#if TARGET_OS_IPHONE
+            if (shape.missed) refit(v, &shape);
+#endif
+            tell(v, JF_EV_RESTARTED, "", 0, "");
+            break;
         case MPV_EVENT_END_FILE: {
             mpv_event_end_file *end = e->data;
             char reason[8];
@@ -489,6 +529,9 @@ void jf_mpv_resize(uint64_t player, uint32_t w, uint32_t h) {
     if (!v || w > 16384 || h > 16384) return;
     pthread_mutex_lock(&v->mu);
     if (v->want_w != w || v->want_h != h) {
+#if TARGET_OS_IPHONE
+        if (v->want_w) mpv_get_property_async(v->mpv, REFIT, "pause", MPV_FORMAT_FLAG); // `listen_main` does the rest
+#endif
         v->want_w = w;
         v->want_h = h;
         pthread_cond_signal(&v->cv);

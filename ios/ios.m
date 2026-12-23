@@ -171,9 +171,50 @@ size_t jf_host_name(uint8_t *dst, size_t cap) {
 // --- Only on a Mac
 
 int32_t jf_modifiers(void) { return 0; }
-int32_t jf_right_click(void) { return 0; }
+// The background of Bloodfin's pages, `BG` in `src/ui/look.blood`.
+static UIColor *page_color(void) { return [UIColor colorWithRed:0x10 / 255.0 green:0x11 / 255.0 blue:0x14 / 255.0 alpha:1]; }
+
+int32_t jf_right_click(void) { return blood_host_view().takePress; } // holding a title opens its menu
 void jf_hide_cursor(void) {}
-void jf_window_player(uint64_t window, int32_t on, int32_t controls) {}
+
+// Darkens the picture's top and bottom behind the controls, up to the screen's edges.
+@interface ShadeView : UIView
+@end
+@implementation ShadeView
++ (Class)layerClass { return CAGradientLayer.class; }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat h = MAX(self.bounds.size.height, 1);
+    ((CAGradientLayer *)self.layer).locations = @[@0, @(MIN(130 / h, 0.4)), @(MAX(1 - 190 / h, 0.5)), @1];
+}
+@end
+
+static void show_shade(BOOL on) {
+    static ShadeView *shade;
+    if (!shade) {
+        if (!on) return;
+        BloodView *v = blood_host_view();
+        shade = [[ShadeView alloc] initWithFrame:v.superview.bounds];
+        shade.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        shade.userInteractionEnabled = NO;
+        shade.alpha = 0;
+        ((CAGradientLayer *)shade.layer).colors = @[(id)[UIColor colorWithWhite:0 alpha:0.7].CGColor, (id)UIColor.clearColor.CGColor, (id)UIColor.clearColor.CGColor, (id)[UIColor colorWithWhite:0 alpha:0.8].CGColor];
+        [v.superview insertSubview:shade belowSubview:v];
+    }
+    [UIView animateWithDuration:0.2 animations:^{ shade.alpha = on; }];
+}
+
+void jf_window_player(uint64_t window, int32_t on, int32_t controls) {
+    show_shade(on && controls);
+    BloodView *v = blood_host_view();
+    v.films = on != 0;
+    v.superview.backgroundColor = on ? UIColor.blackColor : page_color(); // beside the notch and under the clock
+}
+int32_t jf_is_touched(void) { return 1; }
+void jf_touch(int32_t slides, int32_t opened) {
+    blood_host_view().slides = slides != 0;
+    if (opened) [blood_host_view() opened];
+}
 int32_t jf_window_fullscreen(uint64_t window) { return 1; } // always: so no room is kept for a title bar
 void jf_window_movable(uint64_t window, int32_t on) {}
 void jf_window_float(uint64_t window, int32_t on) {}
@@ -185,15 +226,19 @@ void jf_window_float(uint64_t window, int32_t on) {}
 @implementation Root
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = UIColor.blackColor;
+    self.view.backgroundColor = page_color();
     BloodView *v = [[BloodView alloc] initWithFrame:self.view.bounds];
     v.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:v];
+    self.view.keyboardLayoutGuide.usesBottomSafeArea = NO; // down to the screen's edge without a keyboard
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [v.topAnchor constraintEqualToAnchor:safe.topAnchor], [v.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [v.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor], [v.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [v.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
     ]];
+    v.whole = [v.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor];
+    v.aboveKeyboard = [v.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor];
+    v.whole.active = YES;
     blood_host_use(v);
 }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }

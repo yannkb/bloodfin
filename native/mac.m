@@ -235,6 +235,9 @@ void jf_window_player(uint64_t window, int32_t on, int32_t controls) {
         [w standardWindowButton:b.unsignedIntegerValue].hidden = on && !controls;
 }
 
+int32_t jf_is_touched(void) { return 0; }
+void jf_touch(int32_t slides, int32_t opened) {}
+
 int32_t jf_window_fullscreen(uint64_t window) {
     if (window_of(window).styleMask & NSWindowStyleMaskFullScreen) return 1;
     return out_of_window ? 2 : 0;

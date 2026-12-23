@@ -146,7 +146,7 @@ pub enum PageKind {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Menu { None, Libraries, User, Peers, Party, Downloads, Filter, Sort, Days, Source, Audio, Subtitle, Second, Speed, Quality, Chapters, Queue, More, Fit, Repeat, Device }
+pub enum Menu { None, Libraries, Sections, User, Peers, Party, Downloads, Filter, Sort, Days, Source, Audio, Subtitle, Second, Speed, Quality, Chapters, Queue, More, Fit, Repeat, Device }
 
 /// One visited page with everything it shows, so Back returns to it as it was.
 pub struct Page {
@@ -509,6 +509,8 @@ pub enum Msg {
     OpenFile { path: str, in_finder: bool }
     /// A click on the picture: one pauses, two go to full screen.
     StagePress(u32)
+    /// ... on a screen that is touched, `x` points from the left.
+    StageTap { clicks: u32, x: f32 }
     Fullscreen
     /// Keeps the window above those of other apps, or no longer.
     KeepOnTop
@@ -522,6 +524,8 @@ pub struct Texture { id: ui.ImageId, w: u32, h: u32 }
 
 pub struct State {
     device: str = "Mac"
+    /// Fingers instead of a pointer: nothing is pointed at before it is pressed.
+    touch: bool = false
     prefs: Prefs = Prefs {}
     w: f32 = 1240.0
     h: f32 = 800.0
@@ -954,6 +958,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Party(a) => s.on_party_act(a)
         .Mirror => { s.close_menus(); s.remote.mirrors = !s.remote.mirrors }
         .SendKey(name) => s.command_there(name, [])
+        .StageTap { clicks, x } => s.tap_stage(clicks, x)
         .StagePress(clicks) => {
             s.control(.Toggle)
             if clicks == 2 { cmds.fullscreen() }
@@ -966,7 +971,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             else if s.title_menu.is_some() { s.title_menu = .None }
             else if s.deck().menu != .None { s.control(.CloseMenu) }
             else if s.player.fills() {
-                if s.fullscreen { cmds.fullscreen() }
+                if s.fullscreen && !s.touch { cmds.fullscreen() }
                 else { s.stop() }
             } else if s.photos.is_open() { s.on_photo_key(if s.photos.close { .Closer } else { .Close }) }
             else if !s.picks.is_empty() { s.picks = [] }

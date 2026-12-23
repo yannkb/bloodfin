@@ -31,8 +31,8 @@ fn State.open_title_menu(mut s: State, id: str, x: f32, y: f32) {
 /// A right click, with the title that is under the pointer or "".
 pub fn State.right_click(mut s: State, id: str) {
     if s.session.is_none() || s.question.is_some() { return }
-    if s.player.fills() { s.control(.Menu(.More)); return }
-    if id.is_empty() { s.title_menu = .None; return }
+    if s.player.fills() { if !s.touch { s.control(.Menu(.More)) }; return }
+    if id.is_empty() { if !s.touch { s.title_menu = .None }; return }
     s.title_menu = .None
     s.open_title_menu(id, -1.0, 0.0)
 }

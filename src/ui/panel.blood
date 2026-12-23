@@ -14,14 +14,16 @@ const SAVE_H: f32 = 56.0
 
 fn panel_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.page().panel
-    let side: f32 = if is_section(section_of(p.name)) { SIDE_W } else { 0.0 }
-    let w = std.num.min<f32>(s.w - side - 2.0 * PAD, PANEL_W)
+    let side: f32 = if is_section(section_of(p.name)) && !s.slim() { SIDE_W } else { 0.0 }
+    let w = std.num.min<f32>(s.w - side - 2.0 * pad_of(s.w), PANEL_W)
     let st = v.style(ui.Style { fade_enter: true })
-    let pad = ui.Insets { left: side + PAD, right: PAD, top: BAR_H + 16.0, bottom: s.foot() + (if p.asks_to_save() { SAVE_H + 30.0 } else { 36.0 }) }
+    let pad = ui.Insets { left: side + pad_of(s.w), right: pad_of(s.w), top: BAR_H + 16.0, bottom: s.foot() + (if p.asks_to_save() { SAVE_H + 30.0 } else { 36.0 }) }
     v.scroll("page-${s.page().key}", ui.Box { style: st, w: .Fill, h: .Fill, gap: 10.0, pad }) { mut v =>
         let has = s.has_docs(p)
         v.row("head", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v =>
             fill_line(mut v, "title", if has || is_section(p.name) { s.title_of(p) } else { "" }, 24.0, ui.FACE_BOLD, TEXT)
+            // Instead of the list at the side.
+            if s.slim() && is_section(p.name) { chip(mut v, "sections", "list.bullet", "All Settings", false, .Menu(.Sections)) }
         }
         if has {
             rows_view(mut v, s, mut want, s.rows_of(p), w)
@@ -211,27 +213,32 @@ fn lines_in(mut v: ui.View<Msg>, text: str, size: f32, w: f32) -> f32 { std.num.
 fn edit_row(mut v: ui.View<Msg>, s: State, e: Edit, i: u64, w: f32, y: f32) -> f32 {
     let room: f32 = match e.input { .Switch { .. } => 60.0, .Pick { .. } => 260.0, .Long(_) => 80.0, _ => FIELD_W + 20.0 }
     let h: f32 = 22.0 + 18.0 + (if e.note.is_empty() { 0.0 } else { lines_in(mut v, e.note, 12.0, w - 28.0 - room) * line_h(12.0) })
-    v.row_ix(i, ui.Box { min_h: 44.0, gap: 16.0, align: .Center, pad: ui.Insets.xy(14.0, 7.0) }) { mut v =>
-        v.col("words", ui.Box { gap: 1.0 }) { mut v =>
-            para(mut v, "label", e.label, 13.0, ui.FACE_REGULAR, TEXT)
-            if e.input is .Long(text) && !text.is_empty() { let first = text.lines(); para(mut v, "now", if first.len() > 3 { "${first[0]}\n${first[1]}\n…" } else { text }, 12.0, ui.FACE_REGULAR, MUTED) }
-            if !e.note.is_empty() { para(mut v, "note", e.note, 12.0, ui.FACE_REGULAR, FAINT) }
-        }
-        match e.input {
-            .Switch { on, flip } => switch_view(mut v, e.label, on, flip.clone())
-            .Text { now, hint, how, secret } => entry(mut v, "field", e.label, now, hint, secret, FIELD_W, { move text => .Edit { path: e.path.clone(), how, text: move text } }, .Save)
-            .Long(_) => button(mut v, "edit", .Plain, "", "Edit…", .Write { path: e.path.clone(), title: e.label.clone() })
-            .Pick { now, of, how } => pick(mut v, s, "pick", e.label, now, of, s.page().panel.open == e.path, y > s.h * 0.5, .Choose(e.path.clone()), std.num.clamp<f32>(if y > s.h * 0.5 { y - BAR_H - 20.0 } else { s.h - y - 60.0 }, 150.0, 420.0)) { value => .Edit { path: e.path.clone(), how, text: value.clone() } }
-            .Folder(now) => {
-                v.row("folder", ui.Box { w: .Fixed { pt: FIELD_W }, gap: 8.0, align: .Center }) { mut v =>
-                    let st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(ink(MUTED)) })
-                    v.text_box("path", now, .Fill, .Fixed { pt: line_h(12.0) }, st)
-                    button(mut v, "choose", .Plain, "", "Choose…", .Ask(Question { title: e.label.clone(), label: "Use This Folder", blanks: [Blank { label: "Folder on the server", value: now.clone(), kind: .Folder }], then: [change(e.path, .Text, "{0}")] }))
-                }
+    // Beside a field there would be no room for what it is called.
+    let below = s.touch && w < 500.0 && (e.input is .Text { .. } || e.input is .Folder(_) || e.input is .Pick { .. })
+    if below { v.col_ix(i, ui.Box { min_h: 44.0, gap: 7.0, pad: ui.Insets.xy(14.0, 9.0) }) { mut v => edit_parts(mut v, s, e, w - 28.0, y) }; return h + 40.0 }
+    v.row_ix(i, ui.Box { min_h: 44.0, gap: 16.0, align: .Center, pad: ui.Insets.xy(14.0, 7.0) }) { mut v => edit_parts(mut v, s, e, FIELD_W, y) }
+    std.num.max<f32>(h, 44.0)
+}
+
+fn edit_parts(mut v: ui.View<Msg>, s: State, e: Edit, wide: f32, y: f32) {
+    v.col("words", ui.Box { gap: 1.0 }) { mut v =>
+        para(mut v, "label", e.label, 13.0, ui.FACE_REGULAR, TEXT)
+        if e.input is .Long(text) && !text.is_empty() { let first = text.lines(); para(mut v, "now", if first.len() > 3 { "${first[0]}\n${first[1]}\n…" } else { text }, 12.0, ui.FACE_REGULAR, MUTED) }
+        if !e.note.is_empty() { para(mut v, "note", e.note, 12.0, ui.FACE_REGULAR, FAINT) }
+    }
+    match e.input {
+        .Switch { on, flip } => switch_view(mut v, e.label, on, flip.clone())
+        .Text { now, hint, how, secret } => entry(mut v, "field", e.label, now, hint, secret, wide, { move text => .Edit { path: e.path.clone(), how, text: move text } }, .Save)
+        .Long(_) => button(mut v, "edit", .Plain, "", "Edit…", .Write { path: e.path.clone(), title: e.label.clone() })
+        .Pick { now, of, how } => pick(mut v, s, "pick", e.label, now, of, s.page().panel.open == e.path, y > s.h * 0.5, .Choose(e.path.clone()), std.num.clamp<f32>(if y > s.h * 0.5 { y - BAR_H - 20.0 } else { s.h - y - 60.0 }, 150.0, 420.0)) { value => .Edit { path: e.path.clone(), how, text: value.clone() } }
+        .Folder(now) => {
+            v.row("folder", ui.Box { w: .Fixed { pt: wide }, gap: 8.0, align: .Center }) { mut v =>
+                let st = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(ink(MUTED)) })
+                v.text_box("path", now, .Fill, .Fixed { pt: line_h(12.0) }, st)
+                button(mut v, "choose", .Plain, "", "Choose…", .Ask(Question { title: e.label.clone(), label: "Use This Folder", blanks: [Blank { label: "Folder on the server", value: now.clone(), kind: .Folder }], then: [change(e.path, .Text, "{0}")] }))
             }
         }
     }
-    std.num.max<f32>(h, 44.0)
 }
 
 fn small_field_style(empty: bool, secret: bool) -> ui.Style {
@@ -298,7 +305,7 @@ fn pick(mut v: ui.View<Msg>, s: State, key: str, label: str, now: str, of: Vec<(
     v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: FIELD_H } }) { mut v =>
         let wide = std.num.min<f32>(v.measure_text(shown, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, 214.0)
         pick_button(mut v, label, shown, wide, open, move toggle)
-        if open {
+        if open && !s.touch {
             let all = s.narrowed(of, now) { value => send(value) }
             let longest: f32 = 0.0
             for (_, name) in of { longest = std.num.max<f32>(longest, name.str_width().to_f32()) }
@@ -432,7 +439,7 @@ fn save_bar(mut v: ui.View<Msg>, s: State, side: f32) {
     let p = s.page().panel
     let new = p.name.starts_with("new-")
     v.col("save", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: side, bottom: s.foot() } }) { mut v =>
-        let st = v.style(ui.Style { overlay: true, bg: .Some(veil(RAISED, 0.85)), frost: 1.0, fade_enter: true, pad: ui.Insets.xy(PAD, 0.0) })
+        let st = v.style(ui.Style { overlay: true, bg: .Some(veil(RAISED, 0.85)), frost: 1.0, fade_enter: true, pad: ui.Insets.xy(pad_of(s.w), 0.0) })
         v.row("bar", ui.Box { style: st, w: .Fill, h: .Fixed { pt: SAVE_H }, gap: 8.0, align: .Center }) { mut v =>
             fill_line(mut v, "text", if new { "" } else if p.changed.is_empty() { "Saving…" } else { "Changes aren't saved yet." }, 13.0, ui.FACE_REGULAR, MUTED)
             if p.saving || p.saves_next { spinner(mut v, "spin", 15.0) }
@@ -453,10 +460,10 @@ fn question(mut v: ui.View<Msg>, s: State) {
         v.key(.Escape, ui.Mods {}, .Escape)
         v.key(.Enter, ui.Mods {}, .Answer)
         let st = v.style(ui.Style { overlay: true, bg: .Some(ink(RAISED)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 14.0, pad: ui.Insets.all(22.0), shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.5 })
-        v.col("box", ui.Box { style: st, w: .Fixed { pt: 440.0 }, h: .Hug, gap: 14.0 }) { mut v =>
+        v.col("box", ui.Box { style: st, w: .Fixed { pt: s.question_w() + 44.0 }, h: .Hug, gap: 14.0 }) { mut v =>
             v.col("words", ui.Box { gap: 6.0 }) { mut v =>
                 para(mut v, "title", q.title, 16.0, ui.FACE_SEMIBOLD, TEXT)
-                if !q.text.is_empty() { para(mut v, "text", folded(short(q.text, 600), 52), 13.0, ui.FACE_REGULAR, MUTED) }
+                if !q.text.is_empty() { para(mut v, "text", folded(short(q.text, 600), if s.narrow() { 36 } else { 52 }), 13.0, ui.FACE_REGULAR, MUTED) }
             }
             for n in 0..q.blanks.len() { if q.blanks[n].only.is_empty() || q.blanks[n].only == q.blanks[0].value { blank_view(mut v, s, q.blanks[n], n) } }
             v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
@@ -466,6 +473,9 @@ fn question(mut v: ui.View<Msg>, s: State) {
         }
     }
 }
+
+/// How wide what a question asks for is.
+fn State.question_w(s: State) -> f32 { std.num.min<f32>(s.w - 76.0, 396.0) }
 
 /// The field of the question that gets the keyboard: the first one, or the one that narrows down the open choices.
 fn State.question_field(s: State) -> Option<ui.Id> {
@@ -531,20 +541,20 @@ fn blank_view(mut v: ui.View<Msg>, s: State, b: Blank, n: u64) {
     v.col("blank-$n", ui.Box { gap: 5.0 }) { mut v =>
         line(mut v, "label", b.label, 12.0, ui.FACE_MEDIUM, MUTED)
         match b.kind {
-            .Text => entry(mut v, "field", b.label, b.value, b.hint, false, 396.0, { move text => .Blank { n, text: move text } }, .Answer)
-            .Secret => entry(mut v, "field", b.label, b.value, b.hint, true, 396.0, { move text => .Blank { n, text: move text } }, .Answer)
+            .Text => entry(mut v, "field", b.label, b.value, b.hint, false, s.question_w(), { move text => .Blank { n, text: move text } }, .Answer)
+            .Secret => entry(mut v, "field", b.label, b.value, b.hint, true, s.question_w(), { move text => .Blank { n, text: move text } }, .Answer)
             .Pick(of) => {
                 let open = s.blank == .Some(n)
                 let shown = b.value.clone()
                 for (value, name) in of { if value == b.value { shown = name.clone(); break } }
-                let wide = std.num.min<f32>(v.measure_text(shown, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, 350.0)
+                let wide = std.num.min<f32>(v.measure_text(shown, ui.Font.sized(13.0, ui.FACE_REGULAR)) + 1.0, s.question_w() - 46.0)
                 pick_button(mut v, b.label, shown, wide, open, .ChooseBlank(n))
                 // In the dialog, not over it: what comes after it would show through.
-                if open { menu_panel(mut v, s.narrowed(of, b.value) { value => .Blank { n, text: value.clone() } }, 396.0, std.num.clamp<f32>(s.h * 0.4, 150.0, 260.0), if of.len() > MANY { .Some(s.filter.clone()) } else { .None }) }
+                if open { menu_panel(mut v, s.narrowed(of, b.value) { value => .Blank { n, text: value.clone() } }, s.question_w(), std.num.clamp<f32>(s.h * 0.4, 150.0, 260.0), if of.len() > MANY { .Some(s.filter.clone()) } else { .None }) }
             }
             .Folder => {
                 v.row("path", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                    entry(mut v, "field", b.label, b.value, "The server's disks", false, 362.0, { move text => .Blank { n, text: move text } }, .Answer)
+                    entry(mut v, "field", b.label, b.value, "The server's disks", false, s.question_w() - 34.0, { move text => .Blank { n, text: move text } }, .Answer)
                     icon_button(mut v, "up", "arrow.up", "Up one folder", IconLook { side: 28.0, size: 13.0, left: true }, .Blank { n, text: folder_above(b.value) })
                 }
                 let st = v.style(ui.Style { bg: .Some(ink(BG)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 8.0, clip_children: true })

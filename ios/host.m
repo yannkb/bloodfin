@@ -12,9 +12,8 @@
 enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key, Text };
 #define HOST 1uLL
 #define INBOX 512
-// The smallest window Bloodfin lays itself out for. A smaller screen shows it scaled down.
-#define LEAST_W 760.0
-#define LEAST_H 520.0
+// How many of Bloodfin's points a point of the screen is. Its text is meant for a Mac, a little small for a phone.
+#define PHONE_ZOOM 0.9
 
 static HostEvent inbox[INBOX];
 static uint32_t inbox_len;
@@ -37,6 +36,7 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
 @interface BloodView ()
 - (void)send:(uint32_t)kind at:(CGPoint)p;
 - (void)leave;
+- (void)showKeyboard;
 @end
 
 @implementation BloodView {
@@ -48,15 +48,21 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     CGPoint _origin, _last;
     NSTimeInterval _began, _moved;
     CGPoint _speed; // logical points per second
-    enum { Pressed, Dragging, Scrolling } _doing;
-    BOOL _types, _active, _coasts;
+    enum { Pressed, Held, Dragging, Scrolling } _doing;
+    BOOL _types, _wantsTypes, _active, _coasts, _held;
+    UIGestureRecognizer *_edge;
+    CGPoint _tapped;
+    NSTimeInterval _tappedAt;
 }
 
 + (Class)layerClass { return CAMetalLayer.class; }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
-    _zoom = 1;
+    _zoom = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone ? PHONE_ZOOM : 1;
+    UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(goBack:)];
+    edge.edges = UIRectEdgeLeft;
+    _edge = edge;
     self.opaque = NO;
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     _link.paused = YES;
@@ -67,6 +73,9 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     return self;
 }
 
+// The screen's edge is beside this view where there is a notch.
+- (void)didMoveToSuperview { [super didMoveToSuperview]; [self.superview addGestureRecognizer:_edge]; }
+
 - (UiMetal *)metal { return _metal; }
 - (CGFloat)pixelsPerPoint { return self.window.screen.scale / _zoom; }
 - (void)tellSize { push(Resize, 0, (int32_t)lround(_laid.width * 16), (int32_t)lround(_laid.height * 16)); }
@@ -75,7 +84,6 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     [super layoutSubviews];
     CGSize s = self.bounds.size;
     if (!self.window || s.width < 1 || s.height < 1) return;
-    _zoom = MAX(1, MAX(LEAST_W / s.width, LEAST_H / s.height));
     CGSize laid = CGSizeMake(floor(s.width * _zoom), floor(s.height * _zoom));
     if (_metal && CGSizeEqualToSize(laid, _laid)) return;
     _laid = laid;
@@ -98,7 +106,7 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     if (_active) push(Tick, 0, 0, 0);
 }
 
-// --- Touches. A tap is a click, a drag scrolls, and a drag after holding still moves what is under the finger, such as a slider.
+// --- Touches. A tap is a click and a drag scrolls, or moves the slider under the finger.
 
 - (CGPoint)at:(UITouch *)t { CGPoint p = [t locationInView:self]; return CGPointMake(p.x * _zoom, p.y * _zoom); }
 - (void)send:(uint32_t)kind at:(CGPoint)p { push(kind, 0, (int32_t)lround(p.x * 16), (int32_t)lround(p.y * 16)); }
@@ -109,18 +117,44 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     _finger = touches.anyObject;
     _origin = _last = [self at:_finger];
     _began = _moved = _finger.timestamp;
+    // Two taps of a finger land further apart than Blood allows for a double click.
+    if (_films && _began - _tappedAt < 0.35 && hypot(_origin.x - _tapped.x, _origin.y - _tapped.y) < 30) _origin = _last = _tapped;
+    _slides = NO;
     _speed = CGPointZero;
     _coasts = NO;
     _doing = Pressed;
     [self send:Move at:_origin];
     [self send:Down at:_origin];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(hold) object:nil];
+    if (!_films) [self performSelector:@selector(hold) withObject:nil afterDelay:0.45];
+}
+
+// A finger that rests on a title for a while asks for its menu.
+- (void)hold {
+    if (!_finger || _doing != Pressed) return;
+    _held = YES;
+    jf_wake();
+}
+- (void)opened {
+    if (!_finger || _doing != Pressed) return;
+    _doing = Held; // so letting go is no click
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+}
+- (BOOL)takePress {
+    BOOL held = _held && _finger && _doing == Pressed;
+    _held = NO;
+    return held;
+}
+
+- (void)goBack:(UIScreenEdgePanGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateEnded && [g translationInView:self].x > 60) push(Key, 0, UI_KEY_ESCAPE, 0);
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (!_finger || ![touches containsObject:_finger]) return;
     CGPoint p = [self at:_finger];
-    if (_doing == Pressed && hypot(p.x - _origin.x, p.y - _origin.y) > 8 * _zoom) {
-        _doing = _finger.timestamp - _began > 0.3 ? Dragging : Scrolling;
+    if ((_doing == Pressed || _doing == Held) && hypot(p.x - _origin.x, p.y - _origin.y) > 8 * _zoom) {
+        _doing = _slides ? Dragging : Scrolling;
         if (_doing == Scrolling) push(UI_EV_BLUR, 0, 0, 0); // takes the press back
     }
     if (_doing == Dragging) [self send:Move at:p];
@@ -137,11 +171,18 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     if (_doing == Scrolling) {
         _coasts = _finger.timestamp - _moved < 0.05 && hypot(_speed.x, _speed.y) > 60;
         if (_coasts) _link.paused = NO; else [self leave];
-    } else {
-        [self send:Up at:[self at:_finger]];
+    } else if (_doing == Held) {
+        push(UI_EV_BLUR, 0, 0, 0); // it was no click
         [self leave];
+    } else {
+        BOOL tap = _doing == Pressed;
+        [self send:Up at:tap ? _origin : [self at:_finger]];
+        [self leave];
+        if (tap) { _tapped = _origin; _tappedAt = _finger.timestamp; }
+        if (_types && !self.isFirstResponder) [self showKeyboard]; // it went away while the field kept the focus
     }
     _finger = nil;
+    [self settleTypes];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -149,15 +190,28 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     push(UI_EV_BLUR, 0, 0, 0);
     [self leave];
     _finger = nil;
+    [self settleTypes];
 }
 
 // --- The keyboard, up while a field of the app has the focus.
 
 - (void)setTypes:(BOOL)on {
-    if (on == _types) return;
-    _types = on;
+    _wantsTypes = on;
+    if (on || !_finger) [self settleTypes]; // a button must not move away from under the finger
+}
+- (void)settleTypes {
+    if (_wantsTypes == _types) return;
+    _types = _wantsTypes;
+    [self showKeyboard];
+}
+- (void)showKeyboard {
     // Not from within the app's own frame: the keyboard changes the layout.
-    dispatch_async(dispatch_get_main_queue(), ^{ if (self->_types) [self becomeFirstResponder]; else [self resignFirstResponder]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL on = self->_types;
+        (on ? self.whole : self.aboveKeyboard).active = NO;
+        (on ? self.aboveKeyboard : self.whole).active = YES;
+        if (on) [self becomeFirstResponder]; else [self resignFirstResponder];
+    });
 }
 - (BOOL)canBecomeFirstResponder { return _types; }
 - (BOOL)hasText { return YES; }
@@ -171,6 +225,7 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
         else push(Text, 0, 0, (int32_t)c[i]);
     }
 }
+- (UIKeyboardAppearance)keyboardAppearance { return UIKeyboardAppearanceDark; }
 - (UITextAutocorrectionType)autocorrectionType { return UITextAutocorrectionTypeNo; }
 - (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
 - (UITextSpellCheckingType)spellCheckingType { return UITextSpellCheckingTypeNo; }
@@ -178,8 +233,17 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
 @end
 
 #if TARGET_OS_SIMULATOR
+// A finger for tests, at a place in the view.
+@interface Finger : UITouch
+@property(nonatomic) CGPoint place;
+@end
+@implementation Finger
+- (CGPoint)locationInView:(UIView *)v { return self.place; }
+- (NSTimeInterval)timestamp { return CACurrentMediaTime(); }
+@end
+
 // Tests: the simulator has no way to tap from the command line. Reads lines from the file in JF_DRIVE and empties it:
-// `tap X Y`, `scroll X Y DX DY` in Blood's points, `type TEXT`, `enter`.
+// `down X Y`, `drag X Y`, `up`, `tap X Y`, `scroll X Y DX DY` in Blood's points, `type TEXT`, `enter`, `turn up`, `turn side`.
 static void drive(void) {
     NSString *path = NSProcessInfo.processInfo.environment[@"JF_DRIVE"];
     if (!path) return;
@@ -189,12 +253,23 @@ static void drive(void) {
         [@"" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
         for (NSString *line in [all componentsSeparatedByString:@"\n"]) {
             float x, y, dx, dy;
+            static Finger *finger;
+            NSSet *all = finger ? [NSSet setWithObject:finger] : nil;
+            if (sscanf(line.UTF8String, "down %f %f", &x, &y) == 2) {
+                finger = [Finger new];
+                finger.place = CGPointMake(x / PHONE_ZOOM, y / PHONE_ZOOM);
+                [view touchesBegan:[NSSet setWithObject:finger] withEvent:nil];
+            } else if (finger && sscanf(line.UTF8String, "drag %f %f", &x, &y) == 2) {
+                finger.place = CGPointMake(x / PHONE_ZOOM, y / PHONE_ZOOM);
+                [view touchesMoved:all withEvent:nil];
+            } else if (finger && [line isEqual:@"up"]) [view touchesEnded:all withEvent:nil];
             if (sscanf(line.UTF8String, "tap %f %f", &x, &y) == 2) {
                 [view send:Move at:CGPointMake(x, y)]; [view send:Down at:CGPointMake(x, y)]; [view send:Up at:CGPointMake(x, y)]; [view leave];
             } else if (sscanf(line.UTF8String, "scroll %f %f %f %f", &x, &y, &dx, &dy) == 4) {
                 [view send:Move at:CGPointMake(x, y)]; push(Scroll, UI_WHEEL_PRECISE, dx * 16, dy * 16);
             } else if ([line hasPrefix:@"type "]) [view insertText:[line substringFromIndex:5]];
             else if ([line isEqual:@"enter"]) [view insertText:@"\n"];
+            else if ([line hasPrefix:@"turn "]) [view.window.windowScene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:[line hasSuffix:@"up"] ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskLandscapeRight] errorHandler:nil];
         }
     }];
 }
@@ -212,7 +287,7 @@ static bool in_front(void) { return UIApplication.sharedApplication.applicationS
 
 // --- Window
 
-uint64_t blood_ui_capabilities(void) { return UI_CAP_TRIS | UI_CAP_ICONS | UI_CAP_EXTERNAL_TEX; }
+uint64_t blood_ui_capabilities(void) { return UI_CAP_TRIS | UI_CAP_ICONS | UI_CAP_EXTERNAL_TEX | UI_CAP_IME; } // without IME, Blood never tells when a field has the focus
 uint64_t blood_ui_now_ns(void) { return now(); }
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t n, uint64_t kind) {
     [view.window layoutIfNeeded];

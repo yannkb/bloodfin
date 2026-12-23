@@ -318,7 +318,7 @@ fn Remote.next_tick(r: Remote, now: u64) -> Option<u64> {
 
 /// The devices to play on, this one first.
 fn State.peer_choices(s: State) -> Vec<Choice> {
-    let out = [choice("This Mac", "", !s.remote.is_on(), .PlayOn(""))]
+    let out = [choice(s.here(), "", !s.remote.is_on(), .PlayOn(""))]
     for p in s.peers {
         let who = if p.user_name is .Some(u) && s.session is .Some(x) && u != x.user_name { u.clone() } else { "" }
         out.push(choice(p.device_name, together([p.client.clone(), who]), p.id == s.remote.id, .PlayOn(p.id.clone())))
