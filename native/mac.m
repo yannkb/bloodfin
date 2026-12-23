@@ -2,6 +2,7 @@
 // the UI, keeping the display on, hiding the cursor, full screen, quitting at logout, a panel for long texts,
 // and media keys with the Now Playing panel.
 #import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
@@ -142,6 +143,17 @@ static void follow_presses(void) {
     }];
 }
 
+// The first sound of a process has macOS list the audio plug-ins. macOS ends the service that does so when it is idle and
+// memory runs short, and its return took 0.5 to 3 seconds here, up to 10 when it had only just come back. The film's first
+// picture waited for that. Asked at the start, a film waits for the rest at most, and the answer holds for as long as the app
+// runs. This opens no sound device.
+static void look_up_sound(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        AudioComponentDescription output = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0 };
+        AudioComponentFindNext(NULL, &output);
+    });
+}
+
 int32_t jf_modifiers(void) {
     NSEventModifierFlags f = NSEvent.modifierFlags;
     return (f & NSEventModifierFlagCommand ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0);
@@ -161,6 +173,7 @@ void jf_app_setup(void) {
     follow_presses();
     follow_modifiers();
     follow_sight();
+    look_up_sound();
     answer_quit();
     MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
     [c.togglePlayPauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { return press(JF_KEY_TOGGLE, 0); }];
