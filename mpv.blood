@@ -1,6 +1,6 @@
 /// The player core. Calls are asynchronous, so a slow seek or a stalled stream never blocks the
 /// window; every value the UI shows comes back as news.
-namespace jellyfin
+namespace bloodfin
 
 priv const FORMAT_STRING: i32 = 1
 priv const FORMAT_FLAG: i32 = 3
@@ -33,7 +33,7 @@ priv const TEXTS: [str; 2] = ["track-list", "hwdec-current"]
 
 priv const DEFAULTS: [str; 13] = [
     "vo=libmpv", "hwdec=auto-safe", "idle=yes", "terminal=no", "osc=no", "osd-level=0",
-    "input-default-bindings=no", "load-scripts=no", "ytdl=no", "sub-auto=no", "audio-client-name=Jellyfin",
+    "input-default-bindings=no", "load-scripts=no", "ytdl=no", "sub-auto=no", "audio-client-name=Bloodfin",
     "demuxer-max-bytes=150MiB", "demuxer-max-back-bytes=50MiB",
 ]
 

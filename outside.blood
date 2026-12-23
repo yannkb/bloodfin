@@ -1,9 +1,9 @@
 /// Everything the app does outside itself: requests, pictures, the player core, settings and the
 /// Keychain. `Outside.turn` runs once per turn of the window's loop, brings news into the state and
 /// carries out the jobs it queued.
-namespace jellyfin
+namespace bloodfin
 
-pub const KEYCHAIN: str = "Jellyfin Blood"
+pub const KEYCHAIN: str = "Bloodfin"
 const ACCOUNT: str = "session"
 // What `window_fullscreen` answers; the third is the way in or out.
 const WINDOWED: i32 = 0

@@ -6,5 +6,5 @@
 *.exp
 *.o
 *.obj
-/jellyfin
+/bloodfin
 /dist/

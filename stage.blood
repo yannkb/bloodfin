@@ -1,5 +1,5 @@
 /// The player's picture and its controls.
-namespace jellyfin
+namespace bloodfin
 
 /// The window's texture slot that mpv's frames go to.
 pub const VIDEO_SLOT: u32 = 1

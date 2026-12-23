@@ -1,5 +1,5 @@
 /// The window outside the player: signing in, the top bar and the pages.
-namespace jellyfin
+namespace bloodfin
 
 const POSTER_W: f32 = 200.0
 const EPISODE_H: f32 = 134.0

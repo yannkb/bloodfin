@@ -1,5 +1,5 @@
 /// Bindings to `native/*.{c,m}`; `native.h` documents each function.
-namespace jellyfin
+namespace bloodfin
 
 pub extern service Native {
     fn wake_fd() -> i32 = "jf_wake_fd"

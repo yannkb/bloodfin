@@ -1,6 +1,6 @@
 /// One playback, from asking the server how to play an item to telling it where the user stopped.
 /// Like `app.blood` this does no I/O: mpv's news comes in, jobs for it go out.
-namespace jellyfin
+namespace bloodfin
 
 /// How long the controls stay after the pointer rests.
 const CONTROLS_FOR: u64 = 3 * SECOND

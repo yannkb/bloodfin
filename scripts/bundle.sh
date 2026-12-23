@@ -1,15 +1,15 @@
 #!/bin/sh
-# Builds "dist/Jellyfin Blood.app". With --install, also puts it in /Applications (the old copy goes to the Trash).
+# Builds "dist/Bloodfin.app". With --install, also puts it in /Applications (the old copy goes to the Trash).
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
 
-name="Jellyfin Blood"
+name="Bloodfin"
 version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' api.blood)
 app="dist/$name.app"
 rm -rf dist
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/icon.iconset
-blood build --release -o "$app/Contents/MacOS/jellyfin"
+blood build --release -o "$app/Contents/MacOS/bloodfin"
 
 # The icon: one SVG, rendered by the system at each size.
 swift - assets/icon.svg dist/icon.iconset <<'SWIFT'
@@ -38,9 +38,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>$name</string>
-  <key>CFBundleExecutable</key><string>jellyfin</string>
+  <key>CFBundleExecutable</key><string>bloodfin</string>
   <key>CFBundleIconFile</key><string>icon</string>
-  <key>CFBundleIdentifier</key><string>local.jellyfin.blood</string>
+  <key>CFBundleIdentifier</key><string>local.bloodfin</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>$name</string>
   <key>CFBundlePackageType</key><string>APPL</string>

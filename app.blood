@@ -3,7 +3,7 @@
 ///
 /// Nothing here does I/O. Work for the outside world is queued in `State.outbox`, which
 /// `Outside.turn` carries out between frames.
-namespace jellyfin
+namespace bloodfin
 
 pub const SECOND: u64 = 1000000000
 const PAGE_SIZE: u64 = 100

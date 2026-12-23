@@ -2,11 +2,11 @@
 ///
 /// `app.blood` and `player.blood` hold the state and decide, `pages.blood` and `stage.blood` draw it,
 /// and `outside.blood` does everything with an effect. This file ties them to a window.
-namespace jellyfin
+namespace bloodfin
 
 /// The window for a state.
 pub fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>, wake: i32) {
-    sh.window_with(ui.app.MAIN, "Jellyfin", ui.app.WindowSpec {
+    sh.window_with(ui.app.MAIN, "Bloodfin", ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(s.prefs.width, s.prefs.height), min: .Some(ui.app.Size.new(760.0, 520.0)), toolbar: .Unified {}, close: .Ask, visible: s.quit_by.is_none()
         }
@@ -47,7 +47,7 @@ fn draw_frame(s: State, mut v: ui.View<Msg>, mut want: Vec<Picture>) {
 pub fn main() -> u8 {
     provide { ui.WindowHost, Native, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, std.sys.Host } {
         let home = std.sys.Env.var("HOME") ?? ""
-        let o = Outside { dir: "$home/Library/Application Support/Jellyfin Blood" }
+        let o = Outside { dir: "$home/Library/Application Support/Bloodfin" }
         let s = State { prefs: load_prefs(o.dir) }
         let name: [u8; 128] = [0; 128]
         s.device = std.text.from_utf8_lossy(name[0..Native.host_name(mut name)])

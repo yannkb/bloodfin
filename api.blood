@@ -1,7 +1,7 @@
 /// The part of Jellyfin's HTTP API this app uses: requests to send and the replies to expect. No I/O.
-namespace jellyfin
+namespace bloodfin
 
-pub const CLIENT: str = "Jellyfin Blood"
+pub const CLIENT: str = "Bloodfin"
 pub const VERSION: str = "0.1.0"
 /// Jellyfin counts time in units of 100 ns.
 pub const TICKS: f64 = 10000000.0
@@ -310,7 +310,7 @@ pub fn Request.set_favorite(uid: str, id: str, on: bool) -> Request {
 // ---------------------------------------------------------------- playback
 
 /// mpv plays every format as it is, so the server only converts what is over the bitrate limit.
-const DEVICE_PROFILE: str = "{\"Name\":\"Jellyfin Blood\",\"MaxStaticBitrate\":1000000000,\"MaxStreamingBitrate\":1000000000,\"DirectPlayProfiles\":[{\"Type\":\"Video\"},{\"Type\":\"Audio\"}],\"TranscodingProfiles\":[{\"Container\":\"ts\",\"Type\":\"Video\",\"Protocol\":\"hls\",\"Context\":\"Streaming\",\"VideoCodec\":\"h264\",\"AudioCodec\":\"aac,mp3,ac3\",\"MaxAudioChannels\":\"6\",\"MinSegments\":1,\"BreakOnNonKeyFrames\":true}],\"ContainerProfiles\":[],\"CodecProfiles\":[],\"SubtitleProfiles\":[{\"Format\":\"srt\",\"Method\":\"External\"},{\"Format\":\"srt\",\"Method\":\"Embed\"},{\"Format\":\"subrip\",\"Method\":\"Embed\"},{\"Format\":\"ass\",\"Method\":\"External\"},{\"Format\":\"ass\",\"Method\":\"Embed\"},{\"Format\":\"ssa\",\"Method\":\"External\"},{\"Format\":\"ssa\",\"Method\":\"Embed\"},{\"Format\":\"vtt\",\"Method\":\"External\"},{\"Format\":\"webvtt\",\"Method\":\"Embed\"},{\"Format\":\"mov_text\",\"Method\":\"Embed\"},{\"Format\":\"sub\",\"Method\":\"Embed\"},{\"Format\":\"pgssub\",\"Method\":\"Embed\"},{\"Format\":\"pgs\",\"Method\":\"Embed\"},{\"Format\":\"dvdsub\",\"Method\":\"Embed\"},{\"Format\":\"dvbsub\",\"Method\":\"Embed\"}]}"
+const DEVICE_PROFILE: str = "{\"Name\":\"Bloodfin\",\"MaxStaticBitrate\":1000000000,\"MaxStreamingBitrate\":1000000000,\"DirectPlayProfiles\":[{\"Type\":\"Video\"},{\"Type\":\"Audio\"}],\"TranscodingProfiles\":[{\"Container\":\"ts\",\"Type\":\"Video\",\"Protocol\":\"hls\",\"Context\":\"Streaming\",\"VideoCodec\":\"h264\",\"AudioCodec\":\"aac,mp3,ac3\",\"MaxAudioChannels\":\"6\",\"MinSegments\":1,\"BreakOnNonKeyFrames\":true}],\"ContainerProfiles\":[],\"CodecProfiles\":[],\"SubtitleProfiles\":[{\"Format\":\"srt\",\"Method\":\"External\"},{\"Format\":\"srt\",\"Method\":\"Embed\"},{\"Format\":\"subrip\",\"Method\":\"Embed\"},{\"Format\":\"ass\",\"Method\":\"External\"},{\"Format\":\"ass\",\"Method\":\"Embed\"},{\"Format\":\"ssa\",\"Method\":\"External\"},{\"Format\":\"ssa\",\"Method\":\"Embed\"},{\"Format\":\"vtt\",\"Method\":\"External\"},{\"Format\":\"webvtt\",\"Method\":\"Embed\"},{\"Format\":\"mov_text\",\"Method\":\"Embed\"},{\"Format\":\"sub\",\"Method\":\"Embed\"},{\"Format\":\"pgssub\",\"Method\":\"Embed\"},{\"Format\":\"pgs\",\"Method\":\"Embed\"},{\"Format\":\"dvdsub\",\"Method\":\"Embed\"},{\"Format\":\"dvbsub\",\"Method\":\"Embed\"}]}"
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
 struct PlaybackBody {

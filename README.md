@@ -1,7 +1,8 @@
-# Jellyfin Blood
+# Bloodfin
 
 A native macOS client for a [Jellyfin](https://jellyfin.org) server, written in
 [Blood](https://github.com/anomalyco/blood). Films play through mpv's library; there is no web view.
+It is an unofficial client, not part of the Jellyfin project.
 
 *Written with AI.*
 
@@ -34,15 +35,15 @@ It needs macOS 15, Blood 0.0.19 and Homebrew's mpv (`brew install mpv`), which t
 doesn't contain. Only built and tested on Apple silicon.
 
 ```sh
-blood build && ./jellyfin      # dev build
-scripts/bundle.sh              # dist/Jellyfin Blood.app, signed for this Mac only
-scripts/bundle.sh --install    # also replaces /Applications/Jellyfin Blood.app (the old one goes to the Trash)
+blood build && ./bloodfin      # dev build
+scripts/bundle.sh              # dist/Bloodfin.app, signed for this Mac only
+scripts/bundle.sh --install    # also replaces /Applications/Bloodfin.app (the old one goes to the Trash)
 ```
 
 After each rebuild macOS asks once whether the app may read its saved session, because a locally signed
 app counts as a new one. Choose Always Allow, or Deny and sign in again.
 
-Settings are in `~/Library/Application Support/Jellyfin Blood/settings.json`. Only pictures are cached on disk.
+Settings are in `~/Library/Application Support/Bloodfin/settings.json`. Only pictures are cached on disk.
 
 ## Development
 

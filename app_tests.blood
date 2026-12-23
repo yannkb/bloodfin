@@ -1,5 +1,5 @@
 /// The state against a server that answers what each test says. No window, network or player.
-namespace jellyfin
+namespace bloodfin
 
 fn act(mut s: State, move m: Msg) {
     let cmds = ui.Cmds.new<Msg>()

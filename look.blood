@@ -1,5 +1,5 @@
 /// Shared look: colours, text, buttons, menus, pictures and shelves of cards.
-namespace jellyfin
+namespace bloodfin
 
 const BG: u32 = 0x101114
 const PANEL: u32 = 0x1b1c21

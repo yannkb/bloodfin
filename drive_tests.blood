@@ -3,7 +3,7 @@
 ///
 /// A step is a word and its arguments. `a/b/#3` names a view by the keys on the way to it, and `@page`
 /// is the shown page.
-namespace jellyfin
+namespace bloodfin
 
 fn view_id(path: str) -> ui.Id {
     let parts = path.split("/")

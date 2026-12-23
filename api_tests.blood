@@ -1,4 +1,4 @@
-namespace jellyfin
+namespace bloodfin
 
 test "server addresses" {
     assert server_url("  https://media.example.org/jf/ ") == "https://media.example.org/jf"
