@@ -143,6 +143,23 @@ static void follow_presses(void) {
     }];
 }
 
+// In full screen the title bar is a window of macOS's own over the top of ours. Even while it is hidden, macOS sends it all moves
+// once the mouse has touched its place, however far away the mouse goes, until it enters our window anew. The toolkit only hears of
+// moves sent to its own windows, so the last tab stayed lit. They are sent again, to our window if that is what is really under
+// the mouse.
+static void follow_moves(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *e) {
+        if (!e.window || ui_view(e.window)) return e;
+        NSPoint at = [e.window convertPointToScreen:e.locationInWindow];
+        NSWindow *under = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:0]];
+        if (ui_view(under))
+            [NSApp postEvent:[NSEvent mouseEventWithType:e.type location:[under convertPointFromScreen:at] modifierFlags:e.modifierFlags
+                                               timestamp:e.timestamp windowNumber:under.windowNumber context:nil
+                                             eventNumber:e.eventNumber clickCount:0 pressure:0] atStart:YES];
+        return e;
+    }];
+}
+
 // The first sound of a process has macOS list the audio plug-ins. macOS ends the service that does so when it is idle and
 // memory runs short, and its return took 0.5 to 3 seconds here, up to 10 when it had only just come back. The film's first
 // picture waited for that. Asked at the start, a film waits for the rest at most, and the answer holds for as long as the app
@@ -171,6 +188,7 @@ void jf_app_setup(void) {
     follow_fullscreen();
     follow_right_clicks();
     follow_presses();
+    follow_moves();
     follow_modifiers();
     follow_sight();
     look_up_sound();
