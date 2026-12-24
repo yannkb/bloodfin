@@ -57,7 +57,16 @@ mpv decodes on the graphics chip and draws straight into a layer of the window t
 interface is drawn only when something in it changes, so a film doesn't redraw the window with each frame. Files are played
 as they are; the server converts only what is above the quality limit.
 
-## Setup
+## Install
+
+For a Mac with Apple silicon and macOS 15 or later.
+
+1. Install mpv with [Homebrew](https://brew.sh): `brew install mpv`. Without it the app doesn't start.
+2. Open the disk image from the [releases](https://github.com/yannkb/bloodfin/releases) and drag Bloodfin to Applications.
+3. Open Bloodfin. macOS blocks it, because Apple hasn't checked it. Go to System Settings → Privacy & Security, scroll
+   down and click Open Anyway. The button is there for about an hour after the attempt.
+
+## Build it yourself
 
 It needs macOS 15, Blood 0.0.19 and Homebrew's mpv (`brew install mpv`), which the app uses in place and
 doesn't contain. Only built and tested on Apple silicon.
@@ -66,6 +75,7 @@ doesn't contain. Only built and tested on Apple silicon.
 blood build && ./bloodfin      # dev build
 scripts/bundle.sh              # dist/Bloodfin.app, signed for this Mac only
 scripts/bundle.sh --install    # also replaces /Applications/Bloodfin.app (the old one goes to the Trash)
+scripts/bundle.sh --dmg        # also makes a disk image
 ```
 
 After each rebuild macOS asks once whether the app may read its saved session, because a locally signed
@@ -78,6 +88,8 @@ Settings are in `~/Library/Application Support/Bloodfin/settings.json`. On disk 
 something plays, what it read ahead.
 
 ## Development
+
+`main` holds releases, `dev` what comes next: base changes on `dev`. `scripts/release.sh X.Y.Z` makes a release.
 
 ```sh
 blood test                                       # state, replies, playback rules

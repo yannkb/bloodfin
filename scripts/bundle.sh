@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds "dist/Bloodfin.app". With --install, also puts it in /Applications (the old copy goes to the Trash).
+# With --dmg, also makes a disk image of it to hand out.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
@@ -64,4 +65,14 @@ if [ "${1:-}" = "--install" ]; then
     if [ -e "$dest" ]; then mv "$dest" "$HOME/.Trash/$name $(date +%Y%m%d-%H%M%S).app"; fi
     ditto "$app" "$dest"
     echo "installed $dest"
+fi
+if [ "${1:-}" = "--dmg" ]; then
+    image="dist/$name-$version-arm64.dmg"
+    mkdir dist/image
+    ditto "$app" "dist/image/$name.app"
+    ln -s /Applications dist/image/Applications
+    hdiutil create -quiet -volname "$name $version" -srcfolder dist/image -format UDZO "$image"
+    rm -r dist/image
+    hdiutil verify -quiet "$image"
+    echo "built $image"
 fi
