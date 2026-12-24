@@ -10,6 +10,11 @@
 // can read it; anything else wakes the UI.
 #include "native.h"
 
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include <CoreFoundation/CoreFoundation.h>
+#include <Libmpv/mpv/client.h>
+#else
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOSurface/IOSurface.h>
@@ -17,9 +22,10 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl3.h>
 #include <dlfcn.h>
-#include <math.h>
 #include <mpv/client.h>
 #include <mpv/render_gl.h>
+#endif
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -47,8 +53,10 @@ typedef struct News {
 
 typedef struct {
     mpv_handle *mpv;
+#if !TARGET_OS_IPHONE
     mpv_render_context *rc;
     CGLContextObj gl;
+#endif
     pthread_t renderer, listener;
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -63,13 +71,20 @@ typedef struct {
     _Atomic double position, cached;
     // The render thread's own (`surf` is also read under `mu`, and only replaced under it).
     uint32_t w, h;
+#if !TARGET_OS_IPHONE
     IOSurfaceRef surf[POOL];
     GLuint tex[POOL], fbo[POOL];
+#endif
 } Player;
+
+#if TARGET_OS_IPHONE
+void *jf_film_layer(void); // ios/ios.m
+#endif
 
 static Player *in_window; // whose frames have a layer; the UI thread's own
 static _Atomic bool unseen; // nobody can see the window
 
+#if !TARGET_OS_IPHONE
 static void *gl_symbol(void *ctx, const char *name) {
     (void)ctx;
     return dlsym(RTLD_DEFAULT, name);
@@ -244,6 +259,8 @@ static void *render_main(void *arg) {
     return NULL;
 }
 
+#endif
+
 static void tell(Player *v, int32_t kind, const char *name, double number, const char *text) {
     size_t n = strlen(text);
     News *one = calloc(1, sizeof(News) + n + 1);
@@ -269,8 +286,34 @@ static void tell_property(Player *v, mpv_event_property *p) {
     else if (p->format == MPV_FORMAT_STRING) tell(v, JF_EV_TEXT, p->name, 0, *(char **)p->data);
 }
 
+#if TARGET_OS_IPHONE
+#define REFIT 0x4a46
+
+// mpv's iOS output reads the size of its layer only when the video's shape changes, so after a turn of
+// the device the shape changes by a hair, at most a pixel. By another hair each time, as two quick
+// changes that cancel out would be none.
+typedef struct Shape { double aspect; int hairs; bool missed; } Shape;
+
+static void refit(Player *v, Shape *s) {
+    if (!s->hairs) {
+        double w, h, par;
+        if (mpv_get_property(v->mpv, "video-params/w", MPV_FORMAT_DOUBLE, &w) < 0 || mpv_get_property(v->mpv, "video-params/h", MPV_FORMAT_DOUBLE, &h) < 0
+            || mpv_get_property(v->mpv, "video-params/par", MPV_FORMAT_DOUBLE, &par) < 0 || w <= 0 || h <= 0 || par <= 0) { s->missed = true; return; } // nothing plays yet
+        s->aspect = w * par / h;
+    }
+    s->missed = false;
+    s->hairs = s->hairs % 8 + 1;
+    char aspect[32];
+    snprintf(aspect, sizeof aspect, "%.8f", s->aspect * (1 + s->hairs * 0.00005));
+    mpv_set_property_string(v->mpv, "video-aspect-override", aspect);
+}
+#endif
+
 static void *listen_main(void *arg) {
     Player *v = arg;
+#if TARGET_OS_IPHONE
+    Shape shape = { 0 };
+#endif
     pthread_setname_np("jf-mpv-news");
     for (;;) {
         mpv_event *e = mpv_wait_event(v->mpv, -1);
@@ -279,14 +322,28 @@ static void *listen_main(void *arg) {
         pthread_mutex_unlock(&v->mu);
         if (quit || e->event_id == MPV_EVENT_SHUTDOWN) return NULL;
         switch (e->event_id) {
+#if TARGET_OS_IPHONE
+        case MPV_EVENT_GET_PROPERTY_REPLY:
+            if (e->reply_userdata == REFIT) refit(v, &shape);
+            break;
+#endif
         case MPV_EVENT_START_FILE:
+#if TARGET_OS_IPHONE
+            if (shape.hairs) mpv_set_property_string(v->mpv, "video-aspect-override", "no"); // this video has a shape of its own
+            shape.hairs = 0;
+#endif
             // From here on the position is the new file's, or unknown.
             atomic_store(&v->position, NAN);
             atomic_store(&v->cached, NAN);
             tell(v, JF_EV_OPENING, "", 0, "");
             break;
         case MPV_EVENT_FILE_LOADED: tell(v, JF_EV_LOADED, "", 0, ""); break;
-        case MPV_EVENT_PLAYBACK_RESTART: tell(v, JF_EV_RESTARTED, "", 0, ""); break;
+        case MPV_EVENT_PLAYBACK_RESTART:
+#if TARGET_OS_IPHONE
+            if (shape.missed) refit(v, &shape);
+#endif
+            tell(v, JF_EV_RESTARTED, "", 0, "");
+            break;
         case MPV_EVENT_END_FILE: {
             mpv_event_end_file *end = e->data;
             char reason[8];
@@ -309,7 +366,9 @@ static char *c_string(const uint8_t *s, size_t n) {
 
 static void destroy(Player *v) {
     if (v->mpv) mpv_terminate_destroy(v->mpv);
+#if !TARGET_OS_IPHONE
     if (v->gl) CGLDestroyContext(v->gl);
+#endif
     for (News *n = v->first; n;) { News *next = n->next; free(n); n = next; }
     pthread_cond_destroy(&v->cv);
     pthread_mutex_destroy(&v->mu);
@@ -323,8 +382,12 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
     v->front = -1;
     v->position = v->cached = NAN;
     v->mpv = mpv_create();
+#if TARGET_OS_IPHONE
+    if (!v->mpv) { destroy(v); return 0; }
+#else
     v->gl = create_gl();
     if (!v->mpv || !v->gl) { destroy(v); return 0; }
+#endif
     char *all = c_string(options, len);
     for (char *o = all; o < all + len; o += strlen(o) + 1) {
         char *value = strchr(o, '=');
@@ -335,13 +398,29 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
         o = value;
     }
     free(all);
+#if TARGET_OS_IPHONE
+    int64_t layer = (int64_t)(uintptr_t)jf_film_layer();
+    mpv_set_option(v->mpv, "wid", MPV_FORMAT_INT64, &layer);
+    mpv_set_option_string(v->mpv, "vo", "gpu-next");
+    mpv_set_option_string(v->mpv, "gpu-api", "vulkan");
+    mpv_set_option_string(v->mpv, "gpu-context", "moltenvk");
+    // iOS tells no app which authorities it trusts, and without a list every https address is refused.
+    // This one is Mozilla's, from https://curl.se/docs/caextract.html.
+    CFURLRef list = CFBundleCopyResourceURL(CFBundleGetMainBundle(), CFSTR("cacert"), CFSTR("pem"), NULL);
+    char path[1024];
+    if (list && CFURLGetFileSystemRepresentation(list, true, (UInt8 *)path, sizeof path)) mpv_set_option_string(v->mpv, "tls-ca-file", path);
+    if (list) CFRelease(list);
+    if (getenv("JF_MPV_LOG")) mpv_set_option_string(v->mpv, "log-file", getenv("JF_MPV_LOG"));
+#endif
     if (mpv_initialize(v->mpv) < 0) { destroy(v); return 0; }
+#if !TARGET_OS_IPHONE
     pthread_create(&v->renderer, NULL, render_main, v);
     pthread_mutex_lock(&v->mu);
     while (!v->ready) pthread_cond_wait(&v->cv, &v->mu);
     bool failed = v->failed;
     pthread_mutex_unlock(&v->mu);
     if (failed) { pthread_join(v->renderer, NULL); destroy(v); return 0; }
+#endif
     pthread_create(&v->listener, NULL, listen_main, v);
     return (uint64_t)(uintptr_t)v;
 }
@@ -353,7 +432,9 @@ static int closing; // players still ending; guarded by `closing_mu`
 static void *close_main(void *arg) {
     Player *v = arg;
     pthread_join(v->listener, NULL);
+#if !TARGET_OS_IPHONE
     pthread_join(v->renderer, NULL); // the renderer goes before the core: mpv requires it
+#endif
     destroy(v);
     pthread_mutex_lock(&closing_mu);
     closing--;
@@ -435,7 +516,9 @@ void jf_mpv_layer(uint64_t player, uint64_t layer) {
     else if (in_window == v) in_window = NULL;
     pthread_mutex_lock(&v->mu);
     v->layer = (void *)(uintptr_t)layer;
+#if !TARGET_OS_IPHONE
     if (v->layer && v->front >= 0) jf_layer_show(v->layer, v->surf[v->front]);
+#endif
     pthread_mutex_unlock(&v->mu);
 }
 
@@ -453,6 +536,9 @@ void jf_mpv_resize(uint64_t player, uint32_t w, uint32_t h) {
     if (!v || w > 16384 || h > 16384) return;
     pthread_mutex_lock(&v->mu);
     if (v->want_w != w || v->want_h != h) {
+#if TARGET_OS_IPHONE
+        if (v->want_w) mpv_get_property_async(v->mpv, REFIT, "pause", MPV_FORMAT_FLAG); // `listen_main` does the rest
+#endif
         v->want_w = w;
         v->want_h = h;
         pthread_cond_signal(&v->cv);
@@ -469,6 +555,9 @@ uint64_t jf_mpv_frame(uint64_t player) {
     return seq;
 }
 
+#if TARGET_OS_IPHONE
+int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot) { return 0; }
+#else
 int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot) {
     Player *v = (Player *)(uintptr_t)player;
     if (!v) return 0;
@@ -482,6 +571,7 @@ int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot) {
     CFRelease(s);
     return ok == 1;
 }
+#endif
 
 static News *current; // between `jf_mpv_next` calls
 

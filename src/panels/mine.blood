@@ -146,7 +146,7 @@ fn State.subtitle_rows(s: State, p: Panel) -> Vec<Row> { [
     ])
     p.switch("user.Configuration.RememberSubtitleSelections", "Keep the track chosen before")
     Row.Head("Look"), p.pick("app.subtitle_scale", "Size", [("0.6", "Smaller"), ("0.8", "Small"), ("1.0", "Normal"), ("1.25", "Large"), ("1.5", "Larger"), ("2.0", "Largest")])
-    p.text("app.subtitle_font", "Font", "The name of a font on this Mac.", "The system's"), p.switch("app.subtitle_bold", "Bold")
+    p.text("app.subtitle_font", "Font", "The name of a font on ${s.here().replace("This", "this")}.", "The system's"), p.switch("app.subtitle_bold", "Bold")
     p.pick("app.subtitle_color", "Colour", [("#FFFFFF", "White"), ("#D3D3D3", "Grey"), ("#FFFF00", "Yellow"), ("#00FF00", "Green"), ("#00FFFF", "Cyan"), ("#FF8080", "Red"), ("#8080FF", "Blue")])
     p.pick("app.subtitle_edge", "Edge", [("Outline", "Outline"), ("Shadow", "Shadow"), ("Box", "Dark box"), ("Plain", "None")])
     p.pick("app.subtitle_height", "Height", [("100", "At the bottom"), ("95", "A little higher"), ("90", "Higher"), ("80", "Much higher"), ("10", "At the top")])
@@ -157,7 +157,7 @@ fn State.app_rows(s: State, p: Panel) -> Vec<Row> { [
     Row.Head("Playback"), p.switch("app.read_ahead", "Read far ahead", "Up to 20 minutes, into a file, when the disk has room. A weak connection then has time to recover.")
     p.switch("app.own_layer", "Video on a layer of its own", "Turn it off only if the picture is wrong. Without it playing takes more power.")
     Row.Head("Library"), p.switch("app.theme_songs", "Theme songs on a show's page"), p.pick("app.slide_seconds", "Slideshow, each photo for", [("$n.0", "$n seconds") for n in [3u64, 5, 8, 10, 15, 30, 60]])
-    Row.Head("Remote Control"), p.switch("app.controllable", "Let other devices play to this Mac", "It then shows under “Play On” in other Jellyfin apps.")
-    Row.Head("About"), Row.Fact { name: "Version", value: VERSION }, Row.Fact { name: "This Mac's name on the server", value: s.device.clone() }
+    Row.Head("Remote Control"), p.switch("app.controllable", "Let other devices play to ${s.here().replace("This", "this")}", "It then shows under “Play On” in other Jellyfin apps.")
+    Row.Head("About"), Row.Fact { name: "Version", value: VERSION }, Row.Fact { name: "${s.here()}'s name on the server", value: s.device.clone() }
     Row.Buttons([knob("Source Code", "chevron.left.forwardslash.chevron.right", .Visit("https://github.com/yannkb/bloodfin"))])
 ] }

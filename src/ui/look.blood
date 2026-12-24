@@ -93,7 +93,9 @@ fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, help: str, o: IconLoo
         // Without a symbol the caller draws something over it.
         v.col("art", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => if !symbol.is_empty() { icon(mut v, "icon", symbol, o.size, if o.on { ACCENT } else { TEXT }) } }
         v.decorative()
-        if v.is_hovered(id) && !o.open { tooltip(mut v, help, o) }
+        // Not on a phone, where only a finger that presses it points at it.
+        let room = v.vp()
+        if v.is_hovered(id) && !o.open && room.w >= 600.0 && room.h >= 500.0 { tooltip(mut v, help, o) }
     }
 }
 
@@ -242,6 +244,7 @@ const TITLE_MENU_W: f32 = 268.0
 
 /// The menu of a title where it was asked for, moved so that all of it is in the window.
 fn title_menu(mut v: ui.View<Msg>, s: State) {
+    if s.touch { return }
     let .Some(m) = s.title_menu else { return }
     menu_backdrop(mut v, .NoTitleMenu)
     let all = s.title_choices(m)
@@ -358,6 +361,8 @@ fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w
         v.describe(0, "$title, $detail")
         let over = v.hover_within(id)
         if over { want.pointed = i.id.clone() }
+        // A finger that presses it isn't after what a pointer finds on it.
+        over = over && !s.touch
         v.stack("top", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
             let art = if s.prefs.show_pictures && shape == .Still && i.is("Episode") && s.page().kind == .Home { i.of_show() } else { i.art(shape) }
             picture_box(mut v, s, mut want, "picture", art, ui.Size { w, h }, 10.0, i.symbol())
@@ -439,12 +444,12 @@ fn progress_line(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
 
 // ---------------------------------------------------------------- shelves
 
-fn Shape.shelf_w(shape: Shape) -> f32 { match shape { .Poster => 150.0, .Still => 268.0, .Person => 116.0, .Square => 158.0 } }
+fn Shape.shelf_w(shape: Shape, narrow: bool) -> f32 { if narrow { match shape { .Poster => 118.0, .Still => 220.0, .Person => 96.0, .Square => 132.0 } } else { match shape { .Poster => 150.0, .Still => 268.0, .Person => 116.0, .Square => 158.0 } } }
 
 /// Content wider than the window, `n` pieces of `w` points, shifted by how far the user scrolled it.
 /// `body` draws piece `i`; those out of sight are left out.
 fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, body: |mut ui.View<Msg>, u64| -> ()) {
-    let pitch = w + GAP
+    let pitch = w + gap_of(s.w)
     let most = strip_most(s, n, w)
     let at = std.num.clamp<f32>(s.page().strips.lookup(key) ?? 0.0, 0.0, most)
     let glide = s.page().glide == key
@@ -456,7 +461,7 @@ fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, body: 
     v.row(key, ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: h }, justify: .End }) { mut v =>
         let slide = v.style(ui.Style { animate: glide })
         v.row("all", ui.Box { style: slide, w: .Fixed { pt: s.w + at }, h: .Fixed { pt: h } }) { mut v =>
-            v.spacer("lead", .Fixed { pt: PAD + first.to_f32() * pitch }, .Fixed { pt: 1.0 })
+            v.spacer("lead", .Fixed { pt: pad_of(s.w) + first.to_f32() * pitch }, .Fixed { pt: 1.0 })
             for i in first..last {
                 v.col_ix(i, ui.Box { w: .Fixed { pt: pitch }, h: .Fixed { pt: h } }) { mut v => body(mut v, i) }
             }
@@ -473,17 +478,17 @@ fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, body: 
     }
 }
 
-fn strip_most(s: State, n: u64, w: f32) -> f32 { std.num.max<f32>(2.0 * PAD + n.to_f32() * (w + GAP) - GAP - s.w, 0.0) }
+fn strip_most(s: State, n: u64, w: f32) -> f32 { std.num.max<f32>(2.0 * pad_of(s.w) + n.to_f32() * (w + gap_of(s.w)) - gap_of(s.w) - s.w, 0.0) }
 
 /// A titled strip of cards, with buttons to page through it when it is wider than the window.
 /// A click on the title sends the first of `open`.
 fn shelf(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, title: str, items: Vec<Item>, shape: Shape, open: Vec<Msg>) {
     if items.is_empty() { return }
-    let w = shape.shelf_w()
+    let w = shape.shelf_w(s.narrow())
     v.col("shelf-$key", ui.Box { w: .Fixed { pt: s.w }, gap: 10.0 }) { mut v =>
         let most = strip_most(s, items.len(), w)
         // A heading to click lines up by its text, not by its edge.
-        v.row("head", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: if open.is_empty() { PAD } else { PAD - 8.0 }, right: PAD } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: if open.is_empty() { pad_of(s.w) } else { pad_of(s.w) - 8.0 }, right: pad_of(s.w) } }) { mut v =>
             if open.is_empty() { fill_line(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, TEXT) } else {
                 let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(veil(0xffffff, 0.1)), radius: 7.0, pad: ui.Insets.xy(8.0, 0.0) })
                 v.row("all", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 30.0 }, gap: 6.0, align: .Center }) { mut v =>
@@ -494,8 +499,8 @@ fn shelf(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, title: str, i
                 }
                 gap_x(mut v, "gap")
             }
-            if most > 0.0 {
-                let page = std.num.max<f32>(((s.w - 2.0 * PAD) / (w + GAP)).floor(), 1.0) * (w + GAP)
+            if most > 0.0 && !s.touch {
+                let page = std.num.max<f32>(((s.w - 2.0 * pad_of(s.w)) / (w + gap_of(s.w))).floor(), 1.0) * (w + gap_of(s.w))
                 let o = IconLook { side: 28.0, size: 12.0, left: true }
                 icon_button(mut v, "left", "chevron.left", "Previous", o, .Strip { key: key.clone(), dx: -page, most, glide: true })
                 icon_button(mut v, "right", "chevron.right", "Next", o, .Strip { key: key.clone(), dx: page, most, glide: true })
@@ -512,10 +517,11 @@ fn shelf(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, title: str, i
 pub struct Cells { cols: u64, w: f32, row_h: f32 }
 
 pub fn cells_across(w: f32, shape: Shape) -> Cells {
-    let room = std.num.max<f32>(w - 2.0 * PAD, 160.0)
-    let least: f32 = match shape { .Still => 250.0, .Square => 166.0, _ => 158.0 }
-    let cols = std.num.max<u64>(((room + GAP) / (least + GAP)).to_u64(), 1)
-    let card = ((room - GAP * (cols - 1).to_f32()) / cols.to_f32()).floor()
+    let gap = gap_of(w)
+    let room = std.num.max<f32>(w - 2.0 * pad_of(w), 160.0)
+    let least: f32 = if w < 600.0 { match shape { .Still => 140.0, .Square => 140.0, _ => 96.0 } } else { match shape { .Still => 250.0, .Square => 166.0, _ => 158.0 } }
+    let cols = std.num.max<u64>(((room + gap) / (least + gap)).to_u64(), 1)
+    let card = ((room - gap * (cols - 1).to_f32()) / cols.to_f32()).floor()
     Cells { cols, w: card, row_h: shape.height(card) + CAPTION_H + 14.0 }
 }
 
@@ -538,7 +544,7 @@ fn spinner(mut v: ui.View<Msg>, key: str, size: f32) { ui.kit.spinner(mut v, key
 fn notice(mut v: ui.View<Msg>, s: State, key: str, symbol: str, title: str, detail: str, move action: Option<Msg>, label: str) {
     v.col(key, ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: std.num.max<f32>(s.h - BAR_H - 120.0, 220.0) }, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
         icon(mut v, "icon", symbol, 34.0, FAINT)
-        v.col("words", ui.Box { w: .Fixed { pt: 420.0 }, gap: 6.0 }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 32.0, 420.0) }, gap: 6.0 }) { mut v =>
             centered(mut v, "title", title, 17.0, ui.FACE_SEMIBOLD, TEXT)
             if !detail.is_empty() { centered(mut v, "detail", detail, 13.0, ui.FACE_REGULAR, MUTED) }
         }
