@@ -14,11 +14,15 @@ enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key, Text };
 #define INBOX 512
 // How many of Bloodfin's points a point of the screen is. Its text is meant for a Mac, a little small for a phone.
 #define PHONE_ZOOM 0.9
+// How far behind the screen's clock the page follows the finger, in seconds: about as old as iOS's news of it is.
+#define FINGER_LAG 0.016
+#define PLACES 16
 
 static HostEvent inbox[INBOX];
 static uint32_t inbox_len;
 static atomic_bool woken;
 static BloodView *view;
+static NSString *pasted; // what the field is about to ask for
 
 void jf_wake(void) {
     atomic_store(&woken, true);
@@ -45,12 +49,16 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     CGSize _laid;
     CADisplayLink *_link;
     __weak UITouch *_finger;
-    CGPoint _origin, _last;
-    NSTimeInterval _began, _moved;
+    CGPoint _origin, _shown; // `_shown`: up to where the page followed the finger
+    struct { NSTimeInterval at; CGPoint p; } _places[PLACES]; // where the finger was lately, the oldest first
+    int _placed;
+    NSTimeInterval _began, _ticked;
     CGPoint _speed; // logical points per second
     enum { Pressed, Held, Dragging, Scrolling } _doing;
     BOOL _types, _wantsTypes, _active, _coasts, _held;
     UIGestureRecognizer *_edge;
+    UIEditMenuInteraction *_menu;
+    BOOL _typed; // the keyboard was up when the finger came down
     CGPoint _tapped;
     NSTimeInterval _tappedAt;
 }
@@ -63,8 +71,11 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(goBack:)];
     edge.edges = UIRectEdgeLeft;
     _edge = edge;
+    _menu = [[UIEditMenuInteraction alloc] initWithDelegate:self];
+    [self addInteraction:_menu];
     self.opaque = NO;
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+    _link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120); // with CADisableMinimumFrameDurationOnPhone, or an iPhone stays at 60
     _link.paused = YES;
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
@@ -93,33 +104,62 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     [self tellSize];
 }
 
-- (void)setActive:(BOOL)on { _active = on; _link.paused = !on && !_coasts; }
+- (void)setActive:(BOOL)on { _active = on; [self settleLink]; }
+- (void)settleLink { _link.paused = !_active && !_coasts && !(_finger && _doing == Scrolling); }
 
 - (void)tick:(CADisplayLink *)link {
+    if (_finger && _doing == Scrolling) [self follow:[self placeAt:link.timestamp - FINGER_LAG]];
     if (_coasts) {
-        double dt = link.targetTimestamp - link.timestamp;
+        double dt = MIN(MAX(link.timestamp - _ticked, 0), 0.05); // more than a frame when one was missed
         push(Scroll, UI_WHEEL_PRECISE, (int32_t)lround(_speed.x * dt * 16), (int32_t)lround(_speed.y * dt * 16));
-        double keep = pow(0.135, dt * 2); // as slow as UIKit's normal deceleration
+        double keep = pow(0.998, dt * 1000); // UIKit's normal deceleration
         _speed = CGPointMake(_speed.x * keep, _speed.y * keep);
-        if (hypot(_speed.x, _speed.y) < 20) { _coasts = NO; [self leave]; [self setActive:_active]; }
+        if (hypot(_speed.x, _speed.y) < 20) { _coasts = NO; [self leave]; [self settleLink]; }
     }
+    _ticked = link.timestamp;
     if (_active) push(Tick, 0, 0, 0);
+}
+
+// iOS tells where the finger is at moments of its own. One step per message would make frames without
+// a step and frames with two, so each frame asks where the finger was at its own time.
+- (CGPoint)placeAt:(NSTimeInterval)t {
+    int i = _placed - 1;
+    while (i > 0 && _places[i].at > t) i--;
+    if (i == _placed - 1 || _places[i].at > t) return _places[i].p;
+    CGPoint a = _places[i].p, b = _places[i + 1].p;
+    double f = (t - _places[i].at) / MAX(_places[i + 1].at - _places[i].at, 0.0001);
+    return CGPointMake(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f);
+}
+- (void)addPlace:(CGPoint)p at:(NSTimeInterval)t {
+    if (_placed == PLACES) memmove(_places, _places + 1, --_placed * sizeof *_places);
+    _places[_placed].at = t;
+    _places[_placed++].p = p;
+}
+- (void)follow:(CGPoint)p {
+    int32_t dx = (int32_t)lround((p.x - _shown.x) * 16), dy = (int32_t)lround((p.y - _shown.y) * 16);
+    if (!dx && !dy) return;
+    push(Scroll, UI_WHEEL_PRECISE, dx, dy);
+    _shown.x += dx / 16.0; // what rounding left out comes with the next step
+    _shown.y += dy / 16.0;
 }
 
 // --- Touches. A tap is a click and a drag scrolls, or moves the slider under the finger.
 
 - (CGPoint)at:(UITouch *)t { CGPoint p = [t locationInView:self]; return CGPointMake(p.x * _zoom, p.y * _zoom); }
 - (void)send:(uint32_t)kind at:(CGPoint)p { push(kind, 0, (int32_t)lround(p.x * 16), (int32_t)lround(p.y * 16)); }
+- (BOOL)ticks { return !_link.paused; }
 - (void)leave { push(Move, 0, -16, -16); }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (_finger) return;
     _finger = touches.anyObject;
-    _origin = _last = [self at:_finger];
-    _began = _moved = _finger.timestamp;
+    _origin = [self at:_finger];
+    _began = _finger.timestamp;
+    _placed = 0;
     // Two taps of a finger land further apart than Blood allows for a double click.
-    if (_films && _began - _tappedAt < 0.35 && hypot(_origin.x - _tapped.x, _origin.y - _tapped.y) < 30) _origin = _last = _tapped;
+    if (_films && _began - _tappedAt < 0.35 && hypot(_origin.x - _tapped.x, _origin.y - _tapped.y) < 30) _origin = _tapped;
     _slides = NO;
+    _typed = self.isFirstResponder;
     _speed = CGPointZero;
     _coasts = NO;
     _doing = Pressed;
@@ -155,22 +195,29 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     CGPoint p = [self at:_finger];
     if ((_doing == Pressed || _doing == Held) && hypot(p.x - _origin.x, p.y - _origin.y) > 8 * _zoom) {
         _doing = _slides ? Dragging : Scrolling;
-        if (_doing == Scrolling) push(UI_EV_BLUR, 0, 0, 0); // takes the press back
+        if (_doing == Scrolling) {
+            push(UI_EV_BLUR, 0, 0, 0); // takes the press back
+            _shown = p; // the way to here only told that it is no tap
+            [self settleLink];
+        }
     }
     if (_doing == Dragging) [self send:Move at:p];
     if (_doing != Scrolling) return;
-    double dx = p.x - _last.x, dy = p.y - _last.y, dt = MAX(_finger.timestamp - _moved, 0.001);
-    push(Scroll, UI_WHEEL_PRECISE, (int32_t)lround(dx * 16), (int32_t)lround(dy * 16));
-    _speed = CGPointMake(_speed.x * 0.4 + dx / dt * 0.6, _speed.y * 0.4 + dy / dt * 0.6);
-    _last = p;
-    _moved = _finger.timestamp;
+    NSArray<UITouch *> *all = [event coalescedTouchesForTouch:_finger] ?: @[_finger];
+    for (UITouch *t in all) [self addPlace:[self at:t] at:t.timestamp];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     if (!_finger || ![touches containsObject:_finger]) return;
     if (_doing == Scrolling) {
-        _coasts = _finger.timestamp - _moved < 0.05 && hypot(_speed.x, _speed.y) > 60;
-        if (_coasts) _link.paused = NO; else [self leave];
+        // As fast as over the last 60 ms, unless it rested before it left.
+        int last = _placed - 1, i = last;
+        while (i > 0 && _places[last].at - _places[i].at < 0.06) i--;
+        double dt = MAX(_places[last].at - _places[i].at, 0.001);
+        _speed = last > i ? CGPointMake((_places[last].p.x - _places[i].p.x) / dt, (_places[last].p.y - _places[i].p.y) / dt) : CGPointZero;
+        _coasts = _finger.timestamp - _places[last].at < 0.05 && hypot(_speed.x, _speed.y) > 60;
+        if (!_coasts) [self follow:_places[last].p];
+        if (!_coasts) [self leave];
     } else if (_doing == Held) {
         push(UI_EV_BLUR, 0, 0, 0); // it was no click
         [self leave];
@@ -179,9 +226,12 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
         [self send:Up at:tap ? _origin : [self at:_finger]];
         [self leave];
         if (tap) { _tapped = _origin; _tappedAt = _finger.timestamp; }
+        // As in any field: a tap where the keyboard is up already, or holding, offers to paste.
+        if (tap && _wantsTypes && (_typed || _tappedAt - _began > 0.45)) [self performSelector:@selector(offerPaste) withObject:nil afterDelay:_typed ? 0.05 : 0.6];
         if (_types && !self.isFirstResponder) [self showKeyboard]; // it went away while the field kept the focus
     }
     _finger = nil;
+    [self settleLink];
     [self settleTypes];
 }
 
@@ -190,6 +240,7 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
     push(UI_EV_BLUR, 0, 0, 0);
     [self leave];
     _finger = nil;
+    [self settleLink];
     [self settleTypes];
 }
 
@@ -202,6 +253,7 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
 - (void)settleTypes {
     if (_wantsTypes == _types) return;
     _types = _wantsTypes;
+    if (!_types) [_menu dismissMenu];
     [self showKeyboard];
 }
 - (void)showKeyboard {
@@ -213,6 +265,23 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
         if (on) [self becomeFirstResponder]; else [self resignFirstResponder];
     });
 }
+- (void)offerPaste {
+    if (!_types || !self.isFirstResponder || _finger) return;
+    CGRect at = [self editMenuInteraction:_menu targetRectForConfiguration:nil];
+    [_menu presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:CGPointMake(CGRectGetMidX(at), CGRectGetMinY(at))]];
+}
+- (CGRect)editMenuInteraction:(UIEditMenuInteraction *)i targetRectForConfiguration:(UIEditMenuConfiguration *)c {
+    return CGRectMake(_caret.origin.x / _zoom, _caret.origin.y / _zoom, _caret.size.width / _zoom, _caret.size.height / _zoom);
+}
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+    if (action == @selector(paste:)) return _types && UIPasteboard.generalPasteboard.hasStrings;
+    return action == @selector(selectAll:) && _types;
+}
+- (void)paste:(id)sender {
+    pasted = UIPasteboard.generalPasteboard.string; // read here, where iOS knows that the user asked for it
+    if (pasted.length) push(Key, UI_MOD_CMD, 'v', 0);
+}
+- (void)selectAll:(id)sender { push(Key, UI_MOD_CMD, 'a', 0); }
 - (BOOL)canBecomeFirstResponder { return _types; }
 - (BOOL)hasText { return YES; }
 - (void)deleteBackward { push(Key, 0, UI_KEY_BACKSPACE, 0); }
@@ -243,7 +312,7 @@ static void push(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
 @end
 
 // Tests: the simulator has no way to tap from the command line. Reads lines from the file in JF_DRIVE and empties it:
-// `down X Y`, `drag X Y`, `up`, `tap X Y`, `scroll X Y DX DY` in Blood's points, `type TEXT`, `enter`, `turn up`, `turn side`.
+// `down X Y`, `drag X Y`, `up`, `tap X Y`, `scroll X Y DX DY` in Blood's points, `type TEXT`, `enter`, `paste`, `all`, `turn up`, `turn side`.
 static void drive(void) {
     NSString *path = NSProcessInfo.processInfo.environment[@"JF_DRIVE"];
     if (!path) return;
@@ -268,6 +337,8 @@ static void drive(void) {
             } else if (sscanf(line.UTF8String, "scroll %f %f %f %f", &x, &y, &dx, &dy) == 4) {
                 [view send:Move at:CGPointMake(x, y)]; push(Scroll, UI_WHEEL_PRECISE, dx * 16, dy * 16);
             } else if ([line hasPrefix:@"type "]) [view insertText:[line substringFromIndex:5]];
+            else if ([line isEqual:@"paste"]) [view paste:nil];
+            else if ([line isEqual:@"all"]) [view selectAll:nil];
             else if ([line isEqual:@"enter"]) [view insertText:@"\n"];
             else if ([line hasPrefix:@"turn "]) [view.window.windowScene requestGeometryUpdateWithPreferences:[[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:[line hasSuffix:@"up"] ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskLandscapeRight] errorHandler:nil];
         }
@@ -328,13 +399,18 @@ static uint64_t drain(HostEvent *ev, uint64_t cap) {
 }
 
 static void turn(uint64_t wait_ms) {
-    double until = CACurrentMediaTime() + MIN(wait_ms, 60000uLL) / 1000.0;
+    double start = CACurrentMediaTime(), until = start + MIN(wait_ms, 60000uLL) / 1000.0;
     @autoreleasepool {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false); // what UIKit has waiting, even when nothing waits for the app
         for (;;) {
-            double left = until - CACurrentMediaTime();
-            if (inbox_len || atomic_exchange(&woken, false) || left <= 0) return;
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, left, true);
+            if (inbox_len) return;
+            // While frames come by themselves, news such as a poster waits for the next one. A frame of its own
+            // would be one more than the screen shows, and the one after it would come late. In the background
+            // no frames come, so not for long.
+            bool ticks = view.ticks && CACurrentMediaTime() - start < 0.05;
+            double left = (ticks ? start + 0.05 : until) - CACurrentMediaTime();
+            if (!ticks && (atomic_exchange(&woken, false) || left <= 0)) return;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, MAX(left, 0), true);
         }
     }
 }
@@ -403,16 +479,18 @@ uint64_t blood_ui_clear_external_texture(uint64_t h, uint64_t slot) {
 uint64_t blood_ui_a11y_update(uint64_t h, const A11yNode *n, uint64_t c, const uint64_t *gone, uint64_t gc, const uint8_t *t, uint64_t tn, uint64_t focus, uint64_t changed) { return 1; }
 uint64_t blood_ui_set_ime_cursor(uint64_t h, const ImeCursor *c, uint64_t n) {
     if (h != HOST || !c || !n) return 0;
+    view.caret = CGRectMake(c->x, c->y, c->w, c->h);
     view.types = c->active != 0;
     return 1;
 }
 uint64_t blood_ui_ime_preedit(uint64_t h, uint8_t *out, uint64_t cap) { return 0; }
 uint64_t blood_ui_ime_commit(uint64_t h, uint8_t *out, uint64_t cap) { return 0; }
 uint64_t blood_ui_clipboard_read(uint64_t h, uint8_t *out, uint64_t cap) {
-    NSData *d = [UIPasteboard.generalPasteboard.string dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *d = [pasted ?: UIPasteboard.generalPasteboard.string dataUsingEncoding:NSUTF8StringEncoding];
     if (!out || !cap) return d.length;
     if (!d.length || d.length > cap) return 0;
     memcpy(out, d.bytes, d.length);
+    pasted = nil;
     return d.length;
 }
 uint64_t blood_ui_clipboard_write(uint64_t h, const uint8_t *t, uint64_t n) {

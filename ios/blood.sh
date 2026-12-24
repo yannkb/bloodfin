@@ -7,7 +7,8 @@ mkdir -p ios/build
 python3 ios/mpv.py
 if [[ $PLATFORM_NAME == iphonesimulator ]]; then target=ios-sim-arm64; export BLOOD_IOS_SIMULATOR_SDK=$SDKROOT
 else target=ios-arm64; export BLOOD_IOS_SDK=$SDKROOT; fi
-blood build bloodfin.main --emit staticlib --target $target --emit-header ios/build/BloodApp.h -o ios/build/libbloodfin-$PLATFORM_NAME.a
+[[ $CONFIGURATION == Release ]] && release=(--release)
+blood build bloodfin.main $release --emit staticlib --target $target --emit-header ios/build/BloodApp.h -o ios/build/libbloodfin-$PLATFORM_NAME.a
 # Xcode makes real folders where it expects the sources.
 for d in ui desktop; do [[ -L ios/build/$d ]] || rm -rf ios/build/$d; done
 ln -sfn ${$(echo $PWD/.blood/pkgs/*/mac/metal_mac.m):h:h} ios/build/ui
