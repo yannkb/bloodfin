@@ -1,5 +1,0 @@
-/// Where the iOS app starts: `ios/ios.m` calls this once its window is up.
-namespace bloodfin
-
-@export("jf_main")
-pub fn jf_main() -> u8 { main() }

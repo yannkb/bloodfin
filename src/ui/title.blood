@@ -2,10 +2,8 @@
 namespace bloodfin
 
 const POSTER_W: f32 = 200.0
+const EPISODE_H: f32 = 134.0
 const STILL_W: f32 = 206.0
-
-/// How high an episode's row is. A narrow one has a smaller picture and no plot.
-fn State.episode_h(s: State) -> f32 { if s.narrow() { 92.0 } else { 134.0 } }
 
 fn detail_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.page()
@@ -22,9 +20,9 @@ fn detail_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
             if i.is_channel() { subtitle(mut v, "coming", "What's On") }
             item_grid(mut v, s, mut want, p.items)
         } else if p.has_list() && !p.list_error.is_empty() { list_end(mut v, s) } else if p.has_list() && p.listing {
-            v.row("listing", ui.Box { pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v => spinner(mut v, "spin", 18.0) }
+            v.row("listing", ui.Box { pad: ui.Insets.xy(PAD, 0.0) }) { mut v => spinner(mut v, "spin", 18.0) }
         } else if p.has_list() && p.full && !i.is_channel() {
-            v.row("nothing", ui.Box { pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v => line(mut v, "text", "There is nothing in it yet.", 14.0, ui.FACE_REGULAR, MUTED) }
+            v.row("nothing", ui.Box { pad: ui.Insets.xy(PAD, 0.0) }) { mut v => line(mut v, "text", "There is nothing in it yet.", 14.0, ui.FACE_REGULAR, MUTED) }
         }
         if i.chapters.len() > 1 { scenes(mut v, s, mut want) }
         // Those of a record are its artists and those of a book its author, who stand under its name.
@@ -34,7 +32,7 @@ fn detail_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
 }
 
 /// A heading over a part of the page.
-fn subtitle(mut v: ui.View<Msg>, key: str, text: str) { let pad = pad_of(v.vp().w); v.row(key, ui.Box { pad: ui.Insets.xy(pad, 0.0) }) { mut v => line(mut v, "title", text, 18.0, ui.FACE_SEMIBOLD, TEXT) } }
+fn subtitle(mut v: ui.View<Msg>, key: str, text: str) { v.row(key, ui.Box { pad: ui.Insets.xy(PAD, 0.0) }) { mut v => line(mut v, "title", text, 18.0, ui.FACE_SEMIBOLD, TEXT) } }
 
 /// The chapters, with a picture of each. A click plays from there.
 fn scenes(mut v: ui.View<Msg>, s: State, mut want: Wants) {
@@ -72,8 +70,6 @@ fn hero(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     // Without a large picture the words start at the top. One that may still come has its place kept.
     let wide = i.backdrop().is_some() || (!s.page().full && !i.is_square() && !i.is("Person"))
     let art_h = if wide { std.num.clamp<f32>(s.w * 9.0 / 16.0, 260.0, 520.0) } else { 0.0 }
-    let image_w = std.num.max<f32>(s.w, art_h * 16.0 / 9.0)
-    if s.slim() && !s.narrow() { art_h = s.h * 0.8 }
     v.stack("hero", ui.Box { w: .Fixed { pt: s.w }, h: .Hug }) { mut v =>
         let clip = v.style(ui.Style { clip_children: true })
         v.stack("art", ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: art_h } }) { mut v =>
@@ -81,27 +77,14 @@ fn hero(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                 want.pictures.push(p.clone())
                 if s.pictures.lookup(p.path) is .Some(t) {
                     let fade = v.style(ui.Style { fade_enter: true, opacity: 0.75 })
-                    // Its middle, where it is wider than the window.
-                    v.row("place", ui.Box { w: .Fixed { pt: (s.w + image_w) / 2.0 }, h: .Hug, justify: .End }) { mut v => v.image_styled("image", ui.Size { w: image_w, h: image_w * 9.0 / 16.0 }, t.id, fade) }
+                    v.image_styled("image", ui.Size { w: s.w, h: s.w * 9.0 / 16.0 }, t.id, fade)
                 }
             }
             let down = v.style(ui.Style { gradient: .Some(ui.Gradient { from: veil(BG, 0.15), to: ink(BG), vertical: true }) })
             v.rect("down", ui.Box { style: down, w: .Fill, h: .Fixed { pt: art_h } })
         }
         v.decorative()
-        if s.narrow() {
-            // Under the large picture, or else under its own.
-            v.col("content", ui.Box { w: .Fixed { pt: s.w }, gap: 16.0, pad: ui.Insets { left: pad_of(s.w), right: pad_of(s.w), top: if wide { art_h - 44.0 } else { BAR_H + 12.0 } } }) { mut v =>
-                if !wide {
-                    let shape = if i.is_square() { Shape.Square } else if i.is_channel() || i.is_program() || i.is("Episode") { Shape.Still } else { Shape.Poster }
-                    let w: f32 = match shape { .Still => 240.0, .Square => 210.0, _ => 140.0 }
-                    v.row("picture-place", ui.Box { justify: .Center }) { mut v => picture_box(mut v, s, mut want, "picture", i.art(shape), ui.Size { w, h: shape.height(w) }, if i.is("MusicArtist") { w / 2.0 } else { 12.0 }, i.symbol()) }
-                }
-                v.col("words", ui.Box { gap: 12.0 }) { mut v => hero_words(mut v, s) }
-            }
-            return
-        }
-        v.row("content", ui.Box { w: .Fixed { pt: s.w }, gap: 28.0, pad: ui.Insets { left: pad_of(s.w), right: pad_of(s.w), top: std.num.max<f32>(art_h - 270.0, BAR_H + 24.0) } }) { mut v =>
+        v.row("content", ui.Box { w: .Fixed { pt: s.w }, gap: 28.0, pad: ui.Insets { left: PAD, right: PAD, top: std.num.max<f32>(art_h - 270.0, BAR_H + 24.0) } }) { mut v =>
             if i.is("Episode") {
                 let w = POSTER_W * 1.5
                 picture_box(mut v, s, mut want, "still", i.still(), ui.Size { w, h: w * 9.0 / 16.0 }, 12.0, i.symbol())
@@ -128,20 +111,20 @@ fn hero_words(mut v: ui.View<Msg>, s: State) {
             line(mut v, "name", name, 15.0, ui.FACE_SEMIBOLD, ACCENT_HOVER)
         }
     }
-    para(mut v, "title", i.name, if s.narrow() { 26.0 } else { 32.0 }, ui.FACE_BOLD, TEXT)
+    para(mut v, "title", i.name, 32.0, ui.FACE_BOLD, TEXT)
     if i.is_program() && i.episode_title is .Some(name) { para(mut v, "episode", name, 16.0, ui.FACE_SEMIBOLD, MUTED) }
     if i.original_title is .Some(name) && name != i.name && !name.is_empty() { para(mut v, "original", name, 14.0, ui.FACE_REGULAR, MUTED) }
     makers(mut v, i)
     facts(mut v, s, i)
     if !i.genres.is_empty() {
         v.row("genres", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            for n in 0..std.num.min<u64>(i.genres.len(), if s.narrow() { 3 } else { 5 }) { chip(mut v, "genre-$n", "", i.genres[n], false, .Genre(i.genres[n].clone())) }
+            for n in 0..std.num.min<u64>(i.genres.len(), 5) { chip(mut v, "genre-$n", "", i.genres[n], false, .Genre(i.genres[n].clone())) }
         }
     }
     actions(mut v, s)
     if !i.taglines.is_empty() { para(mut v, "tagline", i.taglines[0], 14.0, ui.FACE_SEMIBOLD, MUTED) }
     if i.overview is .Some(text) { para(mut v, "overview", without_tags(text), 14.0, ui.FACE_REGULAR, TEXT) }
-    credits(mut v, i, s.narrow())
+    credits(mut v, i)
     tracks(mut v, s)
     if p.loading { spinner(mut v, "spin", 16.0) }
 }
@@ -170,27 +153,26 @@ fn link(mut v: ui.View<Msg>, key: str, text: str, size: f32, move msg: Msg) {
 }
 
 /// Who made it, for whom, and where else to read about it.
-fn credits(mut v: ui.View<Msg>, i: Item, narrow: bool) {
-    let most: u64 = if narrow { 2 } else { 4 }
+fn credits(mut v: ui.View<Msg>, i: Item) {
     for (key, job, head) in [("directors", "Director", "Directed by"), ("writers", "Writer", "Written by"), ("authors", "Author", "By")] {
         let who = [p.clone() for p in i.people if p.job is .Some(x) && x == job]
         if who.is_empty() || i.is("Series") { continue }
         v.row(key, ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             line(mut v, "head", head, 13.0, ui.FACE_REGULAR, FAINT)
-            for n in 0..std.num.min<u64>(who.len(), most) { link(mut v, "who-$n", who[n].name, 13.0, .OpenNamed { id: who[n].id.clone(), name: who[n].name.clone(), kind: "Person" }) }
+            for n in 0..std.num.min<u64>(who.len(), 4) { link(mut v, "who-$n", who[n].name, 13.0, .OpenNamed { id: who[n].id.clone(), name: who[n].name.clone(), kind: "Person" }) }
         }
     }
     if !i.studios.is_empty() {
         v.row("studios", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             line(mut v, "head", if i.is("Series") { "Network" } else { "Studio" }, 13.0, ui.FACE_REGULAR, FAINT)
-            for n in 0..std.num.min<u64>(i.studios.len(), std.num.min<u64>(most, 3)) { link(mut v, "studio-$n", i.studios[n].name, 13.0, .OpenNamed { id: i.studios[n].id.clone(), name: i.studios[n].name.clone(), kind: "Studio" }) }
+            for n in 0..std.num.min<u64>(i.studios.len(), 3) { link(mut v, "studio-$n", i.studios[n].name, 13.0, .OpenNamed { id: i.studios[n].id.clone(), name: i.studios[n].name.clone(), kind: "Studio" }) }
         }
     }
     let links = [l.clone() for l in i.external_urls if l.url.is_some()]
     if !links.is_empty() {
         v.row("links", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
             line(mut v, "head", "Read more", 13.0, ui.FACE_REGULAR, FAINT)
-            for n in 0..std.num.min<u64>(links.len(), most + 2) { link(mut v, "link-$n", links[n].name ?? "Link", 13.0, .Visit((links[n].url ?? "").clone())) }
+            for n in 0..std.num.min<u64>(links.len(), 6) { link(mut v, "link-$n", links[n].name ?? "Link", 13.0, .Visit((links[n].url ?? "").clone())) }
         }
     }
 }
@@ -224,9 +206,8 @@ fn facts(mut v: ui.View<Msg>, s: State, i: Item) {
                 line(mut v, "text", one_decimal(score), 14.0, ui.FACE_MEDIUM, MUTED)
             }
         }
-        if ends && !s.narrow() { line(mut v, "ends", "Ends at ${s.ends_at(i.seconds() - i.resume_at())}", 14.0, ui.FACE_REGULAR, FAINT) }
+        if ends { line(mut v, "ends", "Ends at ${s.ends_at(i.seconds() - i.resume_at())}", 14.0, ui.FACE_REGULAR, FAINT) }
     }
-    if ends && s.narrow() { line(mut v, "ends", "Ends at ${s.ends_at(i.seconds() - i.resume_at())}", 14.0, ui.FACE_REGULAR, FAINT) }
 }
 
 /// What pressing play on a page starts: the title itself, or a show's next episode.
@@ -238,88 +219,67 @@ fn Page.playable(p: Page) -> Option<Item> {
 }
 
 fn actions(mut v: ui.View<Msg>, s: State) {
-    if !s.narrow() { v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v => starts(mut v, s); marks_row(mut v, s) }; return }
-    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v => starts(mut v, s) }
-    v.row("actions-more", ui.Box { gap: 8.0, align: .Center }) { mut v => marks_row(mut v, s) }
-}
-
-/// What plays the title.
-fn starts(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
     let i = p.item
-    if p.playable() is .Some(first) {
-        let at = first.resume_at()
-        let what = if i.is("Series") { " ${first.episode_code()}" } else { "" }
-        main_button(mut v, s, "play", "play.fill", if at > 0.0 { "Resume$what from ${clock_text(at)}" } else { "Play$what" }, .Play { id: first.id.clone(), resume: true })
-        if at > 0.0 { button(mut v, "restart", .Plain, "arrow.counterclockwise", if s.narrow() { "" } else { "From the Start" }, .Play { id: first.id.clone(), resume: false }) }
-    } else if i.is_list() {
-        main_button(mut v, s, "play", "play.fill", "Play", .PlayAs { id: i.id.clone(), how: .All })
-        button(mut v, "shuffle", .Plain, "shuffle", "Shuffle", .PlayAs { id: i.id.clone(), how: .Shuffled })
-    } else if i.is("Book") && s.may_download(i) {
-        main_button(mut v, s, "read", "book", "Open", .OpenBook(i.id.clone()))
-    } else if s.is_on(i) && i.channel_id is .Some(c) {
-        main_button(mut v, s, "watch", "play.fill", "Watch", .WatchChannel { id: c.clone(), name: (i.channel_name ?? "").clone() })
+    v.row("actions", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        if p.playable() is .Some(first) {
+            let at = first.resume_at()
+            let what = if i.is("Series") { " ${first.episode_code()}" } else { "" }
+            button(mut v, "play", .Primary, "play.fill", if at > 0.0 { "Resume$what from ${clock_text(at)}" } else { "Play$what" }, .Play { id: first.id.clone(), resume: true })
+            if at > 0.0 { button(mut v, "restart", .Plain, "arrow.counterclockwise", "From the Start", .Play { id: first.id.clone(), resume: false }) }
+        } else if i.is_list() {
+            button(mut v, "play", .Primary, "play.fill", "Play", .PlayAs { id: i.id.clone(), how: .All })
+            button(mut v, "shuffle", .Plain, "shuffle", "Shuffle", .PlayAs { id: i.id.clone(), how: .Shuffled })
+        } else if i.is("Book") && s.may_download(i) {
+            button(mut v, "read", .Primary, "book", "Open", .OpenBook(i.id.clone()))
+        } else if s.is_on(i) && i.channel_id is .Some(c) {
+            button(mut v, "watch", .Primary, "play.fill", "Watch", .WatchChannel { id: c.clone(), name: (i.channel_name ?? "").clone() })
+        }
+        if (i.is_program() || i.is("Recording")) && s.me.policy.records() {
+            let all: Vec<Choice> = []
+            s.record_choices(mut all, i)
+            for n in 0..all.len() { button(mut v, "record-$n", .Plain, all[n].symbol, all[n].label, all[n].msg.clone()) }
+        }
+        if (i.local_trailer_count ?? 0) == 0 && !i.remote_trailers.is_empty() && i.remote_trailers[0].url is .Some(url) { button(mut v, "trailer", .Plain, "film", "Trailer", .Visit(url.clone())) }
+        if i.is_program() { return }
+        let seen = i.user_data.played
+        if !i.is_square() && !i.is("Person") && !i.is_channel() { icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { side: 36.0, size: 19.0, on: seen }, .SetPlayed { id: i.id.clone(), on: !seen }) }
+        let main = s.main_of(i)
+        let liked = main.user_data.is_favorite
+        icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { side: 36.0, size: 19.0, on: liked }, .SetFavorite { id: main.id.clone(), on: !liked })
+        if i.has_menu() { icon_button(mut v, "menu", "ellipsis", "More", IconLook { side: 36.0, size: 17.0 }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }) }
     }
-}
-
-/// The one that stands out.
-fn main_button(mut v: ui.View<Msg>, s: State, key: str, symbol: str, label: str, move msg: Msg) { if s.narrow() { wide_button(mut v, key, symbol, label, move msg) } else { button(mut v, key, .Primary, symbol, label, move msg) } }
-
-/// ... and what else can be done with it.
-fn marks_row(mut v: ui.View<Msg>, s: State) {
-    let i = s.page().item
-    if (i.is_program() || i.is("Recording")) && s.me.policy.records() {
-        let all: Vec<Choice> = []
-        s.record_choices(mut all, i)
-        for n in 0..all.len() { button(mut v, "record-$n", .Plain, all[n].symbol, all[n].label, all[n].msg.clone()) }
-    }
-    if (i.local_trailer_count ?? 0) == 0 && !i.remote_trailers.is_empty() && i.remote_trailers[0].url is .Some(url) { button(mut v, "trailer", .Plain, "film", "Trailer", .Visit(url.clone())) }
-    if i.is_program() { return }
-    let seen = i.user_data.played
-    if !i.is_square() && !i.is("Person") && !i.is_channel() { icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { side: 36.0, size: 19.0, on: seen }, .SetPlayed { id: i.id.clone(), on: !seen }) }
-    let main = s.main_of(i)
-    let liked = main.user_data.is_favorite
-    icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { side: 36.0, size: 19.0, on: liked }, .SetFavorite { id: main.id.clone(), on: !liked })
-    if i.has_menu() { icon_button(mut v, "menu", "ellipsis", "More", IconLook { side: 36.0, size: 17.0 }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }) }
 }
 
 /// The version, audio and subtitles to play with, where there is a choice.
 fn tracks(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
     if p.item.media_sources.is_empty() || p.source >= p.item.media_sources.len() { return }
-    if s.narrow() { v.col("tracks", ui.Box { w: .Fill, gap: 8.0 }) { mut v => track_menus(mut v, s) } } else { v.row("tracks", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v => track_menus(mut v, s) } }
-}
-
-fn track_menus(mut v: ui.View<Msg>, s: State) {
-    let p = s.page()
     let from = p.item.media_sources[p.source]
     let sound = from.streams("Audio")
     let words = from.streams("Subtitle")
-    if p.item.media_sources.len() > 1 { track_menu(mut v, s, "version", "rectangle.stack", source_name(from), .Source) }
-    if sound.len() > 1 { track_menu(mut v, s, "audio", "speaker.wave.2", stream_name(sound, p.audio ?? from.default_audio_stream_index ?? -1, "Audio"), .Audio) }
-    if !words.is_empty() { track_menu(mut v, s, "subtitles", "captions.bubble", stream_name(words, p.subtitle ?? from.default_subtitle_stream_index ?? -1, "Subtitles off"), .Subtitle) }
-    line(mut v, "file", file_facts(from), 12.0, ui.FACE_REGULAR, FAINT)
-}
-
-/// What one of these menus offers.
-fn track_choices(p: Page, m: Menu) -> Vec<Choice> {
-    if p.source >= p.item.media_sources.len() { return [] }
-    let from = p.item.media_sources[p.source]
-    if m == .Source { return [choice(source_name(p.item.media_sources[n]), size_text(p.item.media_sources[n].size ?? 0), n == p.source, .PickSource(n)) for n in 0..p.item.media_sources.len()] }
-    if m == .Audio {
-        let ix = p.audio ?? from.default_audio_stream_index ?? -1
-        return [choice(t.name(), "", t.index == ix, .PickAudio(t.index)) for t in from.streams("Audio")]
-    }
+    let ix = p.audio ?? from.default_audio_stream_index ?? -1
     let sub = p.subtitle ?? from.default_subtitle_stream_index ?? -1
-    let all: Vec<Choice> = [choice("Off", "", sub < 0, .PickSubtitle(-1))]
-    for t in from.streams("Subtitle") { all.push(choice(t.name(), "", t.index == sub, .PickSubtitle(t.index))) }
-    all
+    v.row("tracks", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        if p.item.media_sources.len() > 1 {
+            track_menu(mut v, s, "version", "rectangle.stack", source_name(from), .Source, [
+                choice(source_name(p.item.media_sources[n]), size_text(p.item.media_sources[n].size ?? 0), n == p.source, .PickSource(n)) for n in 0..p.item.media_sources.len()
+            ])
+        }
+        if sound.len() > 1 { track_menu(mut v, s, "audio", "speaker.wave.2", stream_name(sound, ix, "Audio"), .Audio, [choice(t.name(), "", t.index == ix, .PickAudio(t.index)) for t in sound]) }
+        if !words.is_empty() {
+            let all: Vec<Choice> = [choice("Off", "", sub < 0, .PickSubtitle(-1))]
+            for t in words { all.push(choice(t.name(), "", t.index == sub, .PickSubtitle(t.index))) }
+            track_menu(mut v, s, "subtitles", "captions.bubble", stream_name(words, sub, "Subtitles off"), .Subtitle, move all)
+        }
+        line(mut v, "file", file_facts(from), 12.0, ui.FACE_REGULAR, FAINT)
+    }
 }
 
-fn track_menu(mut v: ui.View<Msg>, s: State, key: str, symbol: str, label: str, m: Menu) {
+fn track_menu(mut v: ui.View<Msg>, s: State, key: str, symbol: str, label: str, m: Menu, move choices: Vec<Choice>) {
     v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
         chip(mut v, "chip", symbol, label, false, .Menu(m))
-        if s.hangs(m) { menu(mut v, track_choices(s.page(), m), 320.0, 340.0, Anchor { w: 60.0, h: 30.0 }) }
+        if s.page().menu == m { menu(mut v, move choices, 320.0, 340.0, Anchor { w: 60.0, h: 30.0 }) }
     }
 }
 
@@ -350,9 +310,8 @@ fn seasons(mut v: ui.View<Msg>, s: State) {
 }
 
 fn season_chip(mut v: ui.View<Msg>, season: Item, on: bool) {
-    let gap = gap_of(v.vp().w)
     let st = v.style(ui.Style { bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.08) }), hover_bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.15) }), corners: .Capsule, pad: ui.Insets.xy(12.0, 0.0) })
-    v.row("season", ui.Box { style: st, w: .Fixed { pt: 110.0 + gap }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+    v.row("season", ui.Box { style: st, w: .Fixed { pt: 118.0 + GAP - 8.0 }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
         v.on_click(.PickSeason(season.id.clone()))
         v.describe(if on { ui.SELECTED } else { 0 }, season.name)
         let words = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: .Some(ink(if on { BG } else { TEXT })) })
@@ -362,12 +321,11 @@ fn season_chip(mut v: ui.View<Msg>, season: Item, on: bool) {
 
 fn episode_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let all = s.page().episodes
-    let high = s.episode_h()
-    let (first, last) = s.rows(all.len(), high)
-    v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: all.len().to_f32() * high } }) { mut v =>
-        v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * high })
+    let (first, last) = s.rows(all.len(), EPISODE_H)
+    v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: all.len().to_f32() * EPISODE_H } }) { mut v =>
+        v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * EPISODE_H })
         for n in first..last {
-            v.col_ix(n, ui.Box { h: .Fixed { pt: high }, pad: ui.Insets.xy(pad_of(s.w) - 10.0, 0.0) }) { mut v => episode_row(mut v, s, mut want, all[n], all[n].is_same_episode(s.page().item)) }
+            v.col_ix(n, ui.Box { h: .Fixed { pt: EPISODE_H }, pad: ui.Insets.xy(PAD - 10.0, 0.0) }) { mut v => episode_row(mut v, s, mut want, all[n], all[n].is_same_episode(s.page().item)) }
         }
     }
 }
@@ -376,18 +334,17 @@ fn episode_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
 fn Item.is_same_episode(e: Item, i: Item) -> bool { e.id == i.id || (i.is("Episode") && e.index_number.is_some() && e.index_number == i.index_number && e.parent_index_number == i.parent_index_number) }
 
 fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bool) {
-    let wide = if s.narrow() { 130.0f32 } else { STILL_W }
-    let h = (wide * 9.0 / 16.0).round()
+    let h = (STILL_W * 9.0 / 16.0).round()
     let st = v.style(ui.Style { bg: .Some(if here { veil(0xffffff, 0.06) } else { ui.Color.clear() }), hover_bg: .Some(veil(0xffffff, 0.06)), radius: 12.0, pad: ui.Insets.all(8.0) })
-    v.row("episode", ui.Box { style: st, h: .Fixed { pt: s.episode_h() - 2.0 }, gap: gap_of(s.w), align: .Center }) { mut v =>
+    v.row("episode", ui.Box { style: st, h: .Fixed { pt: EPISODE_H - 2.0 }, gap: 18.0, align: .Center }) { mut v =>
         let id = v.scope_id()
         if v.hover_within(id) { want.pointed = e.id.clone() }
         v.on_click(.Open(e.id.clone()))
         v.describe(0, "${e.episode_code()} ${e.name}")
-        v.stack("top", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: h } }) { mut v =>
-            picture_box(mut v, s, mut want, "picture", e.still(), ui.Size { w: wide, h }, 8.0, "tv")
-            marks(mut v, e, wide, h)
-            if v.hover_within(id) && !s.touch { play_overlay(mut v, e) }
+        v.stack("top", ui.Box { w: .Fixed { pt: STILL_W }, h: .Fixed { pt: h } }) { mut v =>
+            picture_box(mut v, s, mut want, "picture", e.still(), ui.Size { w: STILL_W, h }, 8.0, "tv")
+            marks(mut v, e, STILL_W, h)
+            if v.hover_within(id) { play_overlay(mut v, e) }
         }
         // Three lines of the plot; the rest is on the episode's own page.
         let clip = v.style(ui.Style { clip_children: true })
@@ -397,7 +354,7 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
             let date = if e.premiere_date is .Some(d) { date_text(d) } else { "" }
             let length = runtime_text(e.seconds())
             line(mut v, "facts", if date.is_empty() || length.is_empty() { "$length$date" } else { "$length   $date" }, 12.0, ui.FACE_REGULAR, FAINT)
-            if e.overview is .Some(text) && !s.narrow() {
+            if e.overview is .Some(text) {
                 v.col("plot", ui.Box { style: clip, h: .Fixed { pt: 57.0 }, max_w: 760.0 }) { mut v => para(mut v, "text", text, 13.0, ui.FACE_REGULAR, MUTED) }
             }
         }

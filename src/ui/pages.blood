@@ -43,11 +43,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Wants) {
                 .Playing => playing_page(mut v, s, mut want)
             }
             deck_bar(mut v, s, mut want)
-            if !s.picks.is_empty() { pick_bar(mut v, s) } else if s.slim() { slim_bar(mut v, s) } else { top_bar(mut v, s, mut want) }
-            tab_bar(mut v, s)
+            if s.picks.is_empty() { top_bar(mut v, s, mut want) } else { pick_bar(mut v, s) }
             title_menu(mut v, s)
         }
-        sheets(mut v, s)
         question(mut v, s)
         if !menu { toasts(mut v, s) }
     }
@@ -83,7 +81,7 @@ fn page_keys(mut v: ui.View<Msg>, s: State) {
 fn sign_in(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     v.col("sign-in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
         if s.form.stage == .Account && !s.form.people.is_empty() { people_to_pick(mut v, s, mut want) }
-        v.col("form", ui.Box { w: .Fixed { pt: std.num.min<f32>(s.w - 32.0, 340.0) }, gap: 14.0 }) { mut v =>
+        v.col("form", ui.Box { w: .Fixed { pt: 340.0 }, gap: 14.0 }) { mut v =>
             v.col("head", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
                 app_mark(mut v, "mark", 62.0)
                 let f = s.form
@@ -245,7 +243,7 @@ fn top_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         if !rest.is_empty() {
             v.stack("rest", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
                 icon_button(mut v, "button", "chevron.down", "More Libraries", IconLook { side: 30.0, size: 12.0, on: inside, open: s.page().menu == .Libraries }, .Menu(.Libraries))
-                if s.hangs(.Libraries) { menu(mut v, rest, 240.0, 440.0, Anchor { w: 30.0, h: 30.0 }) }
+                if s.page().menu == .Libraries { menu(mut v, rest, 240.0, 440.0, Anchor { w: 30.0, h: 30.0 }) }
             }
         }
         gap_x(mut v, "gap")
@@ -256,18 +254,18 @@ fn top_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                 let part = s.fetched_part()
                 icon_button(mut v, "button", if part.is_some() { "arrow.down.circle" } else { "arrow.down.circle.fill" }, "Downloads", IconLook { side: 30.0, size: 15.0, left: true }, .Menu(.Downloads))
                 if part is .Some(x) { v.col("far", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 33.0 }, justify: .End, pad: ui.Insets.xy(5.0, 0.0) }) { mut v => progress_line(mut v, "bar", 20.0, x) }; v.decorative() }
-                if s.hangs(.Downloads) { downloads_list(mut v, s) }
+                if s.page().menu == .Downloads { downloads_list(mut v, s) }
             }
         }
         if s.may_party() {
             v.stack("party", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
                 icon_button(mut v, "button", if s.party.is_on() { "person.2.fill" } else { "person.2" }, "Watch Together", IconLook { side: 30.0, size: 14.0, on: s.party.is_on(), left: true }, .Menu(.Party))
-                if s.hangs(.Party) { menu(mut v, s.party_choices(), 340.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
+                if s.page().menu == .Party { menu(mut v, s.party_choices(), 340.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
             }
         }
         v.stack("peers", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
             icon_button(mut v, "button", "hifispeaker.and.appletv", "Play on…", IconLook { side: 30.0, size: 14.0, on: s.remote.is_on(), left: true }, .Menu(.Peers))
-            if s.hangs(.Peers) { menu(mut v, s.peer_choices(), 320.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
+            if s.page().menu == .Peers { menu(mut v, s.peer_choices(), 320.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
         }
         v.stack("user", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
             let name = if s.session is .Some(x) { x.user_name.clone() } else { "" }
@@ -277,7 +275,7 @@ fn top_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                 v.col("portrait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => picture_box(mut v, s, mut want, "picture", face, ui.Size { w: 22.0, h: 22.0 }, 11.0, "person.fill") }
                 v.decorative()
             }
-            if s.hangs(.User) { menu(mut v, s.user_choices(), 290.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
+            if s.page().menu == .User { menu(mut v, s.user_choices(), 290.0, 440.0, Anchor { w: 30.0, h: 30.0, left: true }) }
         }
     }
 }
@@ -293,21 +291,20 @@ fn downloads_panel(mut v: ui.View<Msg>, s: State) {
     let shown = std.num.min<u64>(all.len(), DOWNLOADS_SHOWN)
     let more = all.len() - shown
     let rows = (if more > 0 { shown + 1 } else { shown }).to_f32()
-    let wide = std.num.min<f32>(s.w - 16.0, DOWNLOADS_W)
     let panel = v.style(ui.Style { pad: ui.Insets.all(6.0), ..menu_style() })
-    v.col("panel", ui.Box { style: panel, w: .Fixed { pt: wide }, h: .Hug }) { mut v =>
+    v.col("panel", ui.Box { style: panel, w: .Fixed { pt: DOWNLOADS_W }, h: .Hug }) { mut v =>
         v.row("head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v =>
             fill_line(mut v, "title", "Downloads", 14.0, ui.FACE_SEMIBOLD, TEXT)
             button(mut v, "tidy", .Quiet, "", "Clear", .TidyDownloads)
         }
         v.scroll("rows", ui.Box { h: .Fixed { pt: std.num.min<f32>(rows * DOWNLOAD_H, std.num.min<f32>(s.h - 150.0, 420.0)) } }) { mut v =>
-            for n in 0..shown { let d = s.downloads[all[n]]; v.col("one-${d.id}", ui.Box { h: .Fixed { pt: DOWNLOAD_H } }) { mut v => download_row(mut v, d, wide, s.touch) } }
+            for n in 0..shown { let d = s.downloads[all[n]]; v.col("one-${d.id}", ui.Box { h: .Fixed { pt: DOWNLOAD_H } }) { mut v => download_row(mut v, d) } }
             if more > 0 { v.row("more", ui.Box { h: .Fixed { pt: DOWNLOAD_H }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => fill_line(mut v, "text", "and $more more", 13.0, ui.FACE_REGULAR, MUTED) } }
         }
     }
 }
 
-fn download_row(mut v: ui.View<Msg>, d: Download, wide: f32, touch: bool) {
+fn download_row(mut v: ui.View<Msg>, d: Download) {
     let done = d.how == .Done
     let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if done { ink(HOVER) } else { ui.Color.clear() }), radius: 7.0, pad: ui.Insets { left: 8.0, right: 4.0 } })
     v.row("row", ui.Box { style: st, h: .Fill, gap: 10.0, align: .Center }) { mut v =>
@@ -317,10 +314,10 @@ fn download_row(mut v: ui.View<Msg>, d: Download, wide: f32, touch: bool) {
         icon(mut v, "icon", if d.how == .Failed { "exclamationmark.triangle.fill" } else if done { "checkmark.circle.fill" } else { d.item.symbol() }, 15.0, if d.how == .Failed { BAD } else if done { ACCENT } else { MUTED })
         v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
             fill_line(mut v, "name", d.name, 13.0, ui.FACE_MEDIUM, TEXT)
-            if d.how == .Running && d.all > 0.0 { progress_line(mut v, "far", wide - 110.0, (d.done / d.all).to_f32()) }
+            if d.how == .Running && d.all > 0.0 { progress_line(mut v, "far", DOWNLOADS_W - 110.0, (d.done / d.all).to_f32()) }
             fill_line(mut v, "detail", d.detail(), 11.0, ui.FACE_REGULAR, if d.how == .Failed { BAD } else { MUTED })
         }
-        if done && !touch { icon_button(mut v, "show", "magnifyingglass", "Show in Finder", IconLook { side: 26.0, size: 12.0, left: true }, .OpenFile { path: d.path.clone(), in_finder: true }) }
+        if done { icon_button(mut v, "show", "magnifyingglass", "Show in Finder", IconLook { side: 26.0, size: 12.0, left: true }, .OpenFile { path: d.path.clone(), in_finder: true }) }
         if d.how == .Failed { icon_button(mut v, "again", "arrow.clockwise", "Try again", IconLook { side: 26.0, size: 12.0, left: true }, .AgainDownload(d.id)) }
         icon_button(mut v, "drop", "xmark", if done || d.how == .Failed { "Take off the list" } else { "Stop" }, IconLook { side: 26.0, size: 11.0, left: true }, .DropDownload(d.id))
     }
@@ -352,12 +349,11 @@ fn tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
 
 fn search_box(mut v: ui.View<Msg>, s: State) {
     let text = if s.page().kind == .Search { s.search.text.clone() } else { "" }
-    let (h, size): (f32, f32) = if s.touch { (38.0, 16.0) } else { (30.0, 13.0) }
-    v.stack("search", ui.Box { w: if s.slim() { .Fill } else { .Fixed { pt: 220.0 } }, h: .Fixed { pt: h } }) { mut v =>
-        let look = field_style(h, size, ui.FACE_REGULAR, ink(if text.is_empty() { FAINT } else { TEXT }))
+    v.stack("search", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+        let look = field_style(30.0, 13.0, ui.FACE_REGULAR, ink(if text.is_empty() { FAINT } else { TEXT }))
         let over = veil(0xffffff, 0.14)
         let st = v.style(ui.Style { pad: ui.Insets { left: 31.0, ..look.pad }, corners: .Capsule, bg: .Some(veil(0xffffff, 0.1)), hover_bg: .Some(over), pressed_bg: .Some(over), ..look })
-        v.field("field", "Search", text, ui.FieldSpec { h: .Fixed { pt: h }, style: st }, { move text => .Typed { field: .Search, text: move text } })
+        v.field("field", "Search", text, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }, { move text => .Typed { field: .Search, text: move text } })
         v.row("art", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 10.0 } }) { mut v => icon(mut v, "glass", "magnifyingglass", 12.0, MUTED) }
         v.decorative()
     }
@@ -436,16 +432,16 @@ fn toasts(mut v: ui.View<Msg>, s: State) {
     if s.toasts.is_empty() { return }
     // Above the controls of a film, and above the music bar.
     let foot: f32 = if s.session.is_none() { 0.0 } else if s.player.fills() { 76.0 } else { s.foot() }
-    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { bottom: pad_of(s.w) + foot, ..ui.Insets.all(pad_of(s.w)) } })
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { bottom: PAD + foot, ..ui.Insets.all(PAD) } })
     v.col("toasts", ui.Box { style: layer, w: .Fill, h: .Fill, gap: 8.0, align: .Center, justify: .End }) { mut v =>
         for t in s.toasts {
             let st = v.style(ui.Style {
                 overlay: true, bg: .Some(ink(RAISED)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 10.0, pad: ui.Insets { left: 14.0, top: 6.0, right: 6.0, bottom: 6.0 }
                 shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.35, fade_enter: true
             })
-            v.row("toast-${t.id}", ui.Box { style: st, w: if s.narrow() { .Fill } else { .Hug }, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.row("toast-${t.id}", ui.Box { style: st, w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 icon(mut v, "icon", if t.bad { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" }, 14.0, if t.bad { BAD } else { ACCENT_HOVER })
-                if s.narrow() { para(mut v, "text", t.text, 13.0, ui.FACE_MEDIUM, TEXT) } else { line(mut v, "text", t.text, 13.0, ui.FACE_MEDIUM, TEXT) }
+                line(mut v, "text", t.text, 13.0, ui.FACE_MEDIUM, TEXT)
                 icon_button(mut v, "close", "xmark", "Dismiss", IconLook { side: 26.0, size: 10.0, up: true }, .DismissToast(t.id))
             }
         }

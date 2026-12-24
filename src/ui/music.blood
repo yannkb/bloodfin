@@ -8,19 +8,15 @@ const QUEUE_ROW: f32 = 52.0
 pub fn State.has_deck(s: State) -> bool { s.remote.is_on() || (s.player.is_open() && s.player.item.is_music()) }
 
 /// How much of the window's bottom it takes.
-pub fn State.foot(s: State) -> f32 { s.tabs_h() + (if s.shows_deck() { DECK_H } else { 0.0 }) }
-
-/// Where there is no room for both, the page of what plays has the controls instead of the bar.
-fn State.shows_deck(s: State) -> bool { s.has_deck() && !(s.narrow() && !s.pages.is_empty() && s.page().kind == .Playing) }
+pub fn State.foot(s: State) -> f32 { if s.has_deck() { DECK_H } else { 0.0 } }
 
 fn deck_bar(mut v: ui.View<Msg>, s: State, mut want: Wants) {
-    if !s.shows_deck() { return }
+    if !s.has_deck() { return }
     let p = s.deck()
-    v.col("deck", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { bottom: s.tabs_h() } }) { mut v =>
-        if p.menu != .None && !s.touch { menu_backdrop(mut v, .Player(.CloseMenu)) }
+    v.col("deck", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+        if p.menu != .None { menu_backdrop(mut v, .Player(.CloseMenu)) }
         let st = v.style(ui.Style { overlay: true, bg: .Some(veil(PANEL, 0.82)), frost: 1.0, pad: ui.Insets.xy(14.0, 0.0) })
         v.row("bar", ui.Box { style: st, w: .Fill, h: .Fixed { pt: DECK_H }, gap: 12.0, align: .Center }) { mut v =>
-            if s.narrow() { small_deck(mut v, s, mut want); return }
             let side = std.num.clamp<f32>(s.w * 0.27, 200.0, 380.0)
             v.row("title", ui.Box { w: .Fixed { pt: side }, h: .Fill, gap: 10.0, align: .Center }) { mut v => deck_title(mut v, s, mut want) }
             let mid = s.w - 52.0 - 2.0 * side
@@ -91,36 +87,20 @@ fn deck_tools(mut v: ui.View<Msg>, s: State, w: f32) {
     icon_button(mut v, "queue", "list.bullet", "Queue", IconLook { on: side == "queue", ..up }, .ShowPlaying("queue"))
     if !s.remote.is_on() { menu_button(mut v, s, "more", "gearshape", "Settings", up, [.More, .Speed, .Device], 280.0) }
     volume(mut v, s, up, room > VOLUME_W + 10.0)
-    if s.remote.is_on() { icon_button(mut v, "close", "xmark", "Play here again", IconLook { size: 12.0, ..up }, .PlayOn("")) } else { icon_button(mut v, "close", "xmark", "Stop", IconLook { size: 12.0, ..up }, .Player(.Stop)) }
+    if s.remote.is_on() { icon_button(mut v, "close", "xmark", "Play on this Mac again", IconLook { size: 12.0, ..up }, .PlayOn("")) } else { icon_button(mut v, "close", "xmark", "Stop", IconLook { size: 12.0, ..up }, .Player(.Stop)) }
 }
 
 // ---------------------------------------------------------------- the page
 
 /// The record at the left, and at the right what follows, what is sung, or the other device's remote control.
 fn playing_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
-    if s.narrow() {
-        let w = s.w - 2.0 * pad_of(s.w)
-        v.col("playing", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: pad_of(s.w), top: BAR_H + 6.0, bottom: s.foot() } }) { mut v =>
-            v.col("left", ui.Box { w: .Fixed { pt: w }, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                record(mut v, s, mut want, w)
-                if s.deck().is_open() { v.col("middle", ui.Box { w: .Fixed { pt: w }, h: .Hug, align: .Center }) { mut v => deck_middle(mut v, s, w) } }
-                v.row("tools", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v => deck_tools(mut v, s, 0.0) }
-            }
-            playing_right(mut v, s, mut want)
-        }
-        return
-    }
     let left = std.num.clamp<f32>(s.w * 0.36, 230.0, 460.0)
-    v.row("playing", ui.Box { w: .Fill, h: .Fill, gap: 34.0, pad: ui.Insets { left: pad_of(s.w), top: BAR_H + 14.0, bottom: s.foot() } }) { mut v =>
+    v.row("playing", ui.Box { w: .Fill, h: .Fill, gap: 34.0, pad: ui.Insets { left: PAD, top: BAR_H + 14.0, bottom: s.foot() } }) { mut v =>
         v.col("left", ui.Box { w: .Fixed { pt: left }, h: .Fill, gap: 14.0, align: .Center, justify: .Center }) { mut v => record(mut v, s, mut want, left) }
-        playing_right(mut v, s, mut want)
-    }
-}
-
-fn playing_right(mut v: ui.View<Msg>, s: State, mut want: Wants) {
-    v.col("right", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
-        playing_head(mut v, s)
-        match s.page().side { "lyrics" => sung(mut v, s), "remote" => remote_keys(mut v, s), _ => queue_list(mut v, s, mut want) }
+        v.col("right", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+            playing_head(mut v, s)
+            match s.page().side { "lyrics" => sung(mut v, s), "remote" => remote_keys(mut v, s), _ => queue_list(mut v, s, mut want) }
+        }
     }
 }
 
@@ -133,7 +113,7 @@ fn record(mut v: ui.View<Msg>, s: State, mut want: Wants, w: f32) {
         centered(mut v, "hint", "Play something here, and it starts there.", 13.0, ui.FACE_REGULAR, FAINT)
         return
     }
-    let high = if s.narrow() { s.h * 0.27 } else { s.h - BAR_H - s.foot() - 200.0 }
+    let high = s.h - BAR_H - s.foot() - 200.0
     if i.is_music() {
         let side = std.num.max<f32>(std.num.min<f32>(w, high), 120.0)
         picture_box(mut v, s, mut want, "cover", i.cover(800), ui.Size { w: side, h: side }, 14.0, i.symbol())
@@ -160,13 +140,13 @@ fn record(mut v: ui.View<Msg>, s: State, mut want: Wants, w: f32) {
 /// What shows below it, and what can be done with the queue.
 fn playing_head(mut v: ui.View<Msg>, s: State) {
     let side = s.page().side
-    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets { right: pad_of(s.w) } }) { mut v =>
+    v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets { right: PAD } }) { mut v =>
         chip(mut v, "queue", "", "Queue", side == "queue", .TurnPlaying("queue"))
         if s.deck().item.is_music() { chip(mut v, "lyrics", "", "Lyrics", side == "lyrics", .TurnPlaying("lyrics")) }
         if s.remote.is_on() { chip(mut v, "remote", "", "Remote Control", side == "remote", .TurnPlaying("remote")) }
         gap_x(mut v, "gap")
         if side == "queue" && s.line_up().items.len() > 1 {
-            button(mut v, "keep", .Quiet, "", if s.narrow() { "Save…" } else { "Save as a Playlist…" }, s.keep_queue())
+            button(mut v, "keep", .Quiet, "", "Save as a Playlist…", s.keep_queue())
             if !s.remote.is_on() { button(mut v, "clear", .Quiet, "", "Clear", .ClearQueue) }
         }
     }
@@ -186,7 +166,7 @@ fn queue_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let q = s.line_up()
     let one: Vec<Item> = if q.items.is_empty() && s.deck().is_open() { [s.deck().item.clone()] } else { [] }
     let n = if one.is_empty() { q.items.len() } else { 1 }
-    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { right: pad_of(s.w) - 8.0, bottom: 20.0 } }) { mut v =>
+    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { right: PAD - 8.0, bottom: 20.0 } }) { mut v =>
         if n == 0 { line(mut v, "none", "The queue is empty.", 14.0, ui.FACE_REGULAR, MUTED); return }
         let (first, last) = s.rows(n, QUEUE_ROW)
         v.col("list", ui.Box { w: .Fill, h: .Fixed { pt: n.to_f32() * QUEUE_ROW } }) { mut v =>
@@ -204,7 +184,6 @@ fn queue_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, co
         let id = v.scope_id()
         let over = v.hover_within(id)
         if over { want.pointed = i.id.clone() }
-        over = over && !s.touch
         v.on_click(if here { .Player(.Toggle) } else { .Player(.Jump(n)) })
         v.describe(if here { ui.SELECTED } else { 0 }, "${i.name}, ${i.card_detail()}")
         let shape: Shape = if i.is_music() { .Square } else { .Still }
@@ -218,10 +197,6 @@ fn queue_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, co
         if here { icon(mut v, "plays", if s.deck().paused { "speaker.fill" } else { "speaker.wave.2.fill" }, 12.0, ACCENT_HOVER) }
         line(mut v, "length", clock_text(i.seconds()), 12.0, ui.FACE_TABULAR_MONO, MUTED)
         // The place of these is kept free, so nothing moves when the pointer comes.
-        if s.touch {
-            if !here && !s.remote.is_on() { icon_button(mut v, "drop", "xmark", "Take out", IconLook { side: 34.0, size: 12.0, left: true }, .DropFromQueue(n)) }
-            return
-        }
         v.row("tools", ui.Box { w: .Fixed { pt: 84.0 }, h: .Fixed { pt: 28.0 }, justify: .End }) { mut v =>
             if !over || s.remote.is_on() || count < 2 { return }
             let small = IconLook { side: 28.0, size: 11.0, left: true }
@@ -236,7 +211,7 @@ fn queue_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, co
 fn sung(mut v: ui.View<Msg>, s: State) {
     let p = s.deck()
     let now = p.lyric_at()
-    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { right: pad_of(s.w), top: 30.0, bottom: s.h * 0.5 } }) { mut v =>
+    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { right: PAD, top: 30.0, bottom: s.h * 0.5 } }) { mut v =>
         if p.lyrics.is_empty() { line(mut v, "none", "There are no lyrics for this song.", 14.0, ui.FACE_REGULAR, MUTED); return }
         for n in 0..p.lyrics.len() {
             let l = p.lyrics[n]
@@ -255,7 +230,7 @@ fn sung(mut v: ui.View<Msg>, s: State) {
 /// The keys of the other device's remote control, as many as it understands.
 fn remote_keys(mut v: ui.View<Msg>, s: State) {
     let r = s.remote
-    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets { top: 20.0, right: pad_of(s.w), bottom: 20.0 } }) { mut v =>
+    v.scroll("page-${s.page().key}", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets { top: 20.0, right: PAD, bottom: 20.0 } }) { mut v =>
         if r.can("Select") {
             v.row("up", ui.Box { w: .Hug, gap: 6.0 }) { mut v => remote_key(mut v, r, "Back", "arrow.uturn.backward", "Back"); remote_key(mut v, r, "MoveUp", "chevron.up", "Up"); remote_key(mut v, r, "GoHome", "house", "Home") }
             v.row("mid", ui.Box { w: .Hug, gap: 6.0 }) { mut v => remote_key(mut v, r, "MoveLeft", "chevron.left", "Left"); remote_key(mut v, r, "Select", "circle.inset.filled", "Select"); remote_key(mut v, r, "MoveRight", "chevron.right", "Right") }

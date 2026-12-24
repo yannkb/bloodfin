@@ -189,9 +189,9 @@ fn State.devices_rows(s: State, p: Panel) -> Vec<Row> {
         if name.is_empty() { name = word(d, "Name") }
         let buttons: Vec<Knob> = [knob("Rename", "pencil", ask_text("Rename the device", "", "Rename", "Name", name, call("POST", "/Devices/Options?id=${escaped(id)}", "Renamed.", "{\"CustomName\":\"{0}\"}")))]
         if !mine { buttons.push(knob("Remove", "trash", warn("Remove $name?", "It is signed out.", "Remove", call("DELETE", gone, "Removed.")))) }
-        out.push(.Line(Line { title: if mine { "$name (${s.here().replace("This", "this")})" } else { name }, detail: "${word(d, "LastUserName")} · ${word(d, "AppName")} ${word(d, "AppVersion")} · ${s.when(word(d, "DateLastActivity"))}", symbol: "laptopcomputer", buttons: move buttons }))
+        out.push(.Line(Line { title: if mine { "$name (this Mac)" } else { name }, detail: "${word(d, "LastUserName")} · ${word(d, "AppName")} ${word(d, "AppVersion")} · ${s.when(word(d, "DateLastActivity"))}", symbol: "laptopcomputer", buttons: move buttons }))
     }
-    if others.len() > 1 { out.push(.Buttons([knob("Remove All Others", "trash", warn("Remove all other devices?", "Everyone has to sign in again, except on ${s.here().replace("This", "this")}.", "Remove All", Msg.Call(Call { requests: move others, said: "Removed." })))])) }
+    if others.len() > 1 { out.push(.Buttons([knob("Remove All Others", "trash", warn("Remove all other devices?", "Everyone has to sign in again, except on this Mac.", "Remove All", Msg.Call(Call { requests: move others, said: "Removed." })))])) }
     out
 }
 

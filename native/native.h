@@ -82,8 +82,6 @@ uint64_t jf_video_open(uint64_t window); // a layer for `jf_mpv_layer` behind th
 void jf_video_close(void);
 void jf_layer_show(void *layer, void *surface); // from any thread
 void jf_window_player(uint64_t window, int32_t on, int32_t controls); // hides the title bar buttons with the player's controls
-void jf_touch(int32_t slides, int32_t opened); // whether a slider is under the finger; whether holding a title opened its menu
-int32_t jf_is_touched(void); // 1 where fingers take the place of a pointer
 int32_t jf_window_fullscreen(uint64_t window); // 0 in a window, 1 in full screen, 2 on the way in or out
 void jf_keep_awake(int32_t on); // the display with 1, only the Mac with 2 or 3, neither with 0
 double jf_free_space(const uint8_t *dir, size_t len); // in bytes, 0 when unknown

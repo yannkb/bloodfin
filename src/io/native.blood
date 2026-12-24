@@ -35,8 +35,6 @@ pub extern service Native {
 
     fn app_setup() = "jf_app_setup"
     fn right_click() -> i32 = "jf_right_click"
-    fn is_touched() -> i32 = "jf_is_touched"
-    fn touch(slides: i32, opened: i32) = "jf_touch"
     fn modifiers() -> i32 = "jf_modifiers"
     fn video_open(window: u64) -> u64 = "jf_video_open"
     fn video_close() = "jf_video_close"

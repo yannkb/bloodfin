@@ -7,8 +7,8 @@ const LIST_H: f32 = 68.0
 
 /// How the page's long list is laid out.
 pub fn Page.cells(p: Page, w: f32) -> Cells {
-    if p.kind == .Detail && !p.item.is("BoxSet") { return Cells { cols: 1, w: w - 2.0 * pad_of(w), row_h: TRACK_H } }
-    if p.filter.look.layout == .List { return Cells { cols: 1, w: w - 2.0 * pad_of(w), row_h: if p.filter.types == "Audio" { TRACK_H } else { LIST_H } } }
+    if p.kind == .Detail && !p.item.is("BoxSet") { return Cells { cols: 1, w: w - 2.0 * PAD, row_h: TRACK_H } }
+    if p.filter.look.layout == .List { return Cells { cols: 1, w: w - 2.0 * PAD, row_h: if p.filter.types == "Audio" { TRACK_H } else { LIST_H } } }
     cells_across(w, if p.kind == .Detail { .Poster } else { p.shape() })
 }
 
@@ -42,7 +42,7 @@ fn schedule(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.page()
     shelves(mut v, s, mut want, s.shelves_of(p), p.shelves)
     if trouble(mut v, s, !p.timers.is_empty() || !p.repeats.is_empty(), p.loading) { return }
-    v.row("rows", ui.Box { w: .Fixed { pt: s.w }, pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v => rows_view(mut v, s, mut want, s.schedule_rows(p), std.num.min<f32>(s.w - 2.0 * pad_of(s.w), PANEL_W)) }
+    v.row("rows", ui.Box { w: .Fixed { pt: s.w }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => rows_view(mut v, s, mut want, s.schedule_rows(p), std.num.min<f32>(s.w - 2.0 * PAD, PANEL_W)) }
 }
 
 // ---------------------------------------------------------------- above the list
@@ -52,22 +52,20 @@ fn grid_head(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
     let sides = if p.library.id.is_empty() { [] } else { sides_of(p.library) }
     v.col("head", ui.Box { w: .Fixed { pt: s.w }, gap: 12.0 }) { mut v =>
-        v.row("name", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v =>
+        v.row("name", ui.Box { h: .Fixed { pt: 34.0 }, gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
             line(mut v, "title", p.title, 24.0, ui.FACE_BOLD, TEXT)
             if is_list(p.side) && p.total > 0 { line(mut v, "count", "${p.total}", 14.0, ui.FACE_REGULAR, FAINT) }
             if p.listing && !p.items.is_empty() && p.restart { spinner(mut v, "spin", 13.0) }
             gap_x(mut v, "gap")
-            if is_list(p.side) && !s.narrow() { list_buttons(mut v, s) }
+            if is_list(p.side) { list_buttons(mut v, s) }
         }
         if sides.len() > 1 { strip(mut v, s, "sides", sides.len(), 104.0, 32.0) { mut v, n => side_chip(mut v, p.library.id, sides[n].0, sides[n].1, sides[n].0 == p.side) } }
-        if is_list(p.side) && s.narrow() { v.row("tools", ui.Box { h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v => list_buttons(mut v, s) } }
     }
 }
 
 fn side_chip(mut v: ui.View<Msg>, library: str, side: str, label: str, on: bool) {
-    let gap = gap_of(v.vp().w)
     let st = v.style(ui.Style { bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.08) }), hover_bg: .Some(if on { ink(TEXT) } else { veil(0xffffff, 0.15) }), corners: .Capsule, pad: ui.Insets.xy(10.0, 0.0) })
-    v.row("side", ui.Box { style: st, w: .Fixed { pt: 96.0 + gap }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
+    v.row("side", ui.Box { style: st, w: .Fixed { pt: 104.0 + GAP - 8.0 }, h: .Fixed { pt: 32.0 }, align: .Center }) { mut v =>
         v.on_click(.OpenSide { id: library.clone(), side: side.clone() })
         v.describe(if on { ui.SELECTED } else { 0 }, label)
         let words = v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), color: .Some(ink(if on { BG } else { TEXT })) })
@@ -95,38 +93,27 @@ fn list_buttons(mut v: ui.View<Msg>, s: State) {
         let n = f.only.len()
         v.stack("filter", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
             chip(mut v, "chip", "line.3.horizontal.decrease", if n == 0 { "Filter" } else { "Filter · $n" }, n > 0, .Menu(.Filter))
-            if s.hangs(.Filter) { menu_with(mut v, s.condition_choices(p), 260.0, s.h - 150.0, Anchor { w: 60.0, h: 30.0, left: true }, .Some(s.filter.clone())) }
+            if p.menu == .Filter { menu_with(mut v, s.condition_choices(p), 260.0, s.h - 150.0, Anchor { w: 60.0, h: 30.0, left: true }, .Some(s.filter.clone())) }
         }
     }
-    if !orders_for(p).is_empty() && f.order.is_empty() {
+    let orders = if p.library.id.is_empty() { orders_of(if f.types == "MusicAlbum" { "albums" } else if f.recursive { "movies" } else { "folders" }) } else { orders_of(p.side) }
+    if !orders.is_empty() && f.order.is_empty() {
         let up = f.look.sort.falls() == f.look.backwards
         v.stack("sort", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
             chip(mut v, "chip", if up { "arrow.up" } else { "arrow.down" }, f.look.sort.label(), false, .Menu(.Sort))
-            if s.hangs(.Sort) { menu(mut v, sort_choices(p), 210.0, s.h - 150.0, Anchor { w: 60.0, h: 30.0, left: true }) }
+            if p.menu == .Sort {
+                // Choosing the same one again turns it round.
+                let all = [choice(b.label(), if b == f.look.sort { if up { "↑" } else { "↓" } } else { "" }, b == f.look.sort, .Sort(b)) for b in orders]
+                menu(mut v, move all, 210.0, s.h - 150.0, Anchor { w: 60.0, h: 30.0, left: true })
+            }
         }
     }
     let shape = Page { filter: Filter { look: Look {}, ..f.clone() } }.shape()
     let layouts: Vec<Layout> = if shape == .Poster { [.Tall, .Wide, .List] } else { [.Tall, .List] }
-    if s.narrow() { gap_x(mut v, "gap") }
     for l in layouts {
-        // One button to change to the other has to do, and wide pictures aren't any wider here.
-        if s.narrow() && (l == .Wide || f.look.layout == l) { continue }
         let (symbol, help) = match l { .Tall => (if shape == .Poster { "rectangle.grid.3x2" } else { "square.grid.2x2" }, "Pictures"), .Wide => ("rectangle.grid.2x2", "Wide pictures"), .List => ("list.bullet", "List") }
         icon_button(mut v, "layout-$l", symbol, help, IconLook { side: 30.0, size: 14.0, on: f.look.layout == l, left: true }, .Arrange(l))
     }
-}
-
-/// What the page's list can be ordered by.
-fn orders_for(p: Page) -> Vec<SortBy> {
-    let f = p.filter
-    if p.library.id.is_empty() { orders_of(if f.types == "MusicAlbum" { "albums" } else if f.recursive { "movies" } else { "folders" }) } else { orders_of(p.side) }
-}
-
-/// ... as choices. Choosing the same one again turns it round.
-fn sort_choices(p: Page) -> Vec<Choice> {
-    let look = p.filter.look
-    let way = if look.sort.falls() == look.backwards { "↑" } else { "↓" }
-    [choice(b.label(), if b == look.sort { way } else { "" }, b == look.sort, .Sort(b)) for b in orders_for(p)]
 }
 
 /// Whether the list has photos, or folders and albums with some.
@@ -171,8 +158,6 @@ fn State.condition_choices(s: State, p: Page) -> Vec<Choice> {
 
 /// The letters at the right edge, to jump to where names begin with one.
 fn letters(mut v: ui.View<Msg>, s: State) {
-    // Sideways, a phone has no room for letters a finger could hit.
-    if s.slim() && s.w > s.h { return }
     let now = s.page().filter.letter
     let h = std.num.min<f32>((s.h - BAR_H - 60.0 - s.foot()) / LETTERS.len().to_f32(), 19.0)
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
@@ -210,10 +195,10 @@ fn item_grid(mut v: ui.View<Msg>, s: State, mut want: Wants, items: Vec<Item>) {
         v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * g.row_h })
         for r in first..last {
             if g.cols == 1 && g.row_h < 100.0 {
-                v.col_ix(r, ui.Box { h: .Fixed { pt: g.row_h }, pad: ui.Insets.xy(pad_of(s.w) - 8.0, 0.0) }) { mut v => item_row(mut v, s, mut want, items[r], r, g.row_h) }
+                v.col_ix(r, ui.Box { h: .Fixed { pt: g.row_h }, pad: ui.Insets.xy(PAD - 8.0, 0.0) }) { mut v => item_row(mut v, s, mut want, items[r], r, g.row_h) }
                 continue
             }
-            v.row_ix(r, ui.Box { h: .Fixed { pt: g.row_h }, gap: gap_of(s.w), pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v =>
+            v.row_ix(r, ui.Box { h: .Fixed { pt: g.row_h }, gap: GAP, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
                 for i in r * g.cols..std.num.min<u64>((r + 1) * g.cols, items.len()) {
                     v.col_ix(i, ui.Box { w: .Fixed { pt: g.w } }) { mut v => card(mut v, s, mut want, items[i], shape, g.w) }
                 }
@@ -227,14 +212,14 @@ fn item_grid(mut v: ui.View<Msg>, s: State, mut want: Wants, items: Vec<Item>) {
 fn list_end(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
     if p.list_error.is_empty() && p.is_a_draw() {
-        v.row("rest", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v =>
+        v.row("rest", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
             line(mut v, "why", "These are ${p.items.len()} of ${p.total}, picked at random.", 13.0, ui.FACE_REGULAR, MUTED)
             button(mut v, "again", .Quiet, "shuffle", "Others", .Sort(.Random))
         }
         return
     }
     if p.list_error.is_empty() { return }
-    v.row("rest", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v =>
+    v.row("rest", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         line(mut v, "why", "${if p.restart { "This list may have changed since." } else { "The rest couldn't be loaded." }} ${p.list_error}", 13.0, ui.FACE_REGULAR, MUTED)
         button(mut v, "again", .Quiet, "arrow.clockwise", "Try Again", .LoadRest)
     }
@@ -257,7 +242,6 @@ fn item_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, h: 
         let id = v.scope_id()
         let over = v.hover_within(id)
         if over { want.pointed = i.id.clone() }
-        over = over && !s.touch
         // A song goes on with those after it.
         v.on_click(if i.is("Audio") { .PlayHere(n) } else { .Open(i.id.clone()) })
         v.describe(0, "${i.name}, ${i.card_detail()}")
@@ -301,7 +285,7 @@ fn item_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, h: 
             v.text_box("length", if i.is_music() { clock_text(i.seconds()) } else { runtime_text(i.seconds()) }, .Fixed { pt: 58.0 }, .Fixed { pt: line_h(12.0) }, time)
         }
         // Its place is kept free, so nothing moves when the pointer comes.
-        v.stack("more", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v => if (over || s.touch) && i.has_menu() { icon_button(mut v, "menu", "ellipsis", "More", IconLook { side: 28.0, size: 13.0, left: true }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }) } }
+        v.stack("more", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v => if over && i.has_menu() { icon_button(mut v, "menu", "ellipsis", "More", IconLook { side: 28.0, size: 13.0, left: true }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }) } }
     }
 }
 
@@ -328,22 +312,19 @@ fn guide_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     }
 }
 
-/// The same hour of the days the server usually knows.
-fn State.day_choices(s: State) -> Vec<Choice> {
-    let from = s.page().guide.from
-    let all: Vec<Choice> = [choice("Now", "", false, .GuideTo(s.wall))]
-    for d in 0..14i64 { let at = from + ((s.wall + s.zone) / 86400 - (from + s.zone) / 86400 + d) * 86400; all.push(choice(s.day_text(at), "", at == from, .GuideTo(at))) }
-    all
-}
-
 /// Which time the guide shows.
 fn guide_when(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
     let g = p.guide
-    v.row("when", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v =>
+    v.row("when", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 34.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
         v.stack("day", ui.Box { w: .Fixed { pt: SIGN_W - 6.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
             chip(mut v, "chip", "calendar", s.day_text(g.from), false, .Menu(.Days))
-            if s.hangs(.Days) { menu(mut v, s.day_choices(), 210.0, s.h - 200.0, Anchor { w: 60.0, h: 30.0 }) }
+            if p.menu == .Days {
+                // The same hour of the days the server usually knows.
+                let all: Vec<Choice> = [choice("Now", "", false, .GuideTo(s.wall))]
+                for d in 0..14i64 { let at = g.from + ((s.wall + s.zone) / 86400 - (g.from + s.zone) / 86400 + d) * 86400; all.push(choice(s.day_text(at), "", at == g.from, .GuideTo(at))) }
+                menu(mut v, move all, 210.0, s.h - 200.0, Anchor { w: 60.0, h: 30.0 })
+            }
         }
         icon_button(mut v, "earlier", "chevron.left", "Earlier", IconLook { side: 28.0, size: 12.0 }, .GuideTo(g.from - GUIDE_SPAN / 2))
         icon_button(mut v, "later", "chevron.right", "Later", IconLook { side: 28.0, size: 12.0 }, .GuideTo(g.from + GUIDE_SPAN / 2))
@@ -354,19 +335,19 @@ fn guide_when(mut v: ui.View<Msg>, s: State) {
 fn guide_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.page()
     let g = p.guide
-    let w = s.w - 2.0 * pad_of(s.w) - SIGN_W
+    let w = s.w - 2.0 * PAD - SIGN_W
     let each = w / GUIDE_SPAN.to_f32()
     if trouble(mut v, s, !g.channels.is_empty(), p.listing, p.list_error) { return }
     if g.channels.is_empty() { empty_grid(mut v, s); return }
     v.stack("times", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 20.0 } }) { mut v =>
         for n in 0..(GUIDE_SPAN / GUIDE_STEP) {
-            let _ = v.paint_text(s.time_text(g.from + n * GUIDE_STEP), .{ at: ui.Rect.new(pad_of(s.w) + SIGN_W + n.to_f32() * GUIDE_STEP.to_f32() * each, 0.0, 70.0, 16.0), color: ink(MUTED), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+            let _ = v.paint_text(s.time_text(g.from + n * GUIDE_STEP), .{ at: ui.Rect.new(PAD + SIGN_W + n.to_f32() * GUIDE_STEP.to_f32() * each, 0.0, 70.0, 16.0), color: ink(MUTED), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
         }
     }
     let (first, last) = s.rows(g.channels.len(), GUIDE_ROW)
     v.col("list", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: g.channels.len().to_f32() * GUIDE_ROW } }) { mut v =>
         v.spacer("above", .Fill, .Fixed { pt: first.to_f32() * GUIDE_ROW })
-        for r in first..last { v.row_ix(r, ui.Box { h: .Fixed { pt: GUIDE_ROW }, pad: ui.Insets.xy(pad_of(s.w), 0.0) }) { mut v => guide_row(mut v, s, mut want, g.channels[r], w, each) } }
+        for r in first..last { v.row_ix(r, ui.Box { h: .Fixed { pt: GUIDE_ROW }, pad: ui.Insets.xy(PAD, 0.0) }) { mut v => guide_row(mut v, s, mut want, g.channels[r], w, each) } }
     }
     list_end(mut v, s)
 }
