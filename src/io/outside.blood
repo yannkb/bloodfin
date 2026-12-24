@@ -48,6 +48,10 @@ pub struct Outside {
     layer: u64 = 0
     /// Where mpv was told to put subtitles, in percent of the height; 0 before it was.
     sub_pos: u64 = 0
+    /// Whether a finger holds a slider.
+    sliding: bool = false
+    /// Whether subtitles have the size for a phone held upright.
+    upright: bool = false
     ready: bool = false
     /// What moves by itself, as last drawn.
     face: Face = Face {}
@@ -105,7 +109,10 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         changed = true
     }
 
-    if Native.right_click() == 1 { s.right_click(want.pointed) }
+    if Native.right_click() == 1 {
+        s.right_click(want.pointed)
+        if s.touch { Native.touch(0, if s.title_menu.is_some() && !want.pointed.is_empty() { 1 } else { 0 }) }
+    }
     if s.want_fullscreen {
         s.want_fullscreen = false
         r.with_window(ui.app.MAIN) { mut w => w.fullscreen() }
@@ -183,7 +190,10 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     if move leased is .Some(lease) {
         let slot = move lease
         let types = slot.session.scene.eph.caret.is_some()
-        if types != s.types { s.types = types; changed = true }
+        // Under a finger the page stays as it is, or the button would move away from it.
+        if types != s.types && (types || !s.touch || slot.session.scene.eph.press.is_none()) { s.types = types; changed = true }
+        let slides = s.touch && slot.session.scene.eph.drag.is_some()
+        if slides != o.sliding { o.sliding = slides; Native.touch(if slides { 1 } else { 0 }, 0) }
         // A test holds no keys.
         if !o.pretends {
             let held = Native.modifiers()
@@ -200,7 +210,8 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
             o.pointer_y = y
             s.pointer_x = x
             s.pointer_y = y
-            if s.player.fills() && x >= 0.0 {
+            // A finger on the film shows its controls or hides them, which `StageTap` sees to.
+            if s.player.fills() && x >= 0.0 && !s.touch {
                 // Redrawing for every move would be waste while the controls show anyway.
                 if !s.player.shows_controls(s.now) { changed = true }
                 s.control(.Moved)
@@ -430,6 +441,7 @@ fn Outside.open_player(mut o: Outside, s: State) -> bool needs { Native } {
     o.mpv = Mpv.open(all)
     o.frame = 0
     o.sub_pos = 0
+    o.upright = false
     o.stats = false
     o.mpv.is_open()
 }
@@ -674,9 +686,15 @@ fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) 
     if !o.mpv.is_open() { return }
     // Subtitles step up while the controls are there.
     let sub_pos: u64 = if controls { std.num.min<u64>((100.0 - CONTROLS_H / std.num.max<f32>(s.h, CONTROLS_H) * 100.0).to_u64(), s.prefs.subtitle_height) } else { s.prefs.subtitle_height }
+    if s.upright() { sub_pos = std.num.min<u64>(sub_pos, s.under_film()) }
     if sub_pos != o.sub_pos {
         o.sub_pos = sub_pos
         o.mpv.set("sub-pos", "$sub_pos")
+    }
+    if s.upright() != o.upright {
+        o.upright = s.upright()
+        // mpv goes by the window's height, of which the film has only a part there. 38 is its own size.
+        o.mpv.set("sub-font-size", if o.upright { "20" } else { "38" })
     }
     if s.player.stats != o.stats {
         o.stats = s.player.stats

@@ -61,9 +61,11 @@ static void finish_error(uint64_t ident, NSError *err) { finish(ident, (int32_t)
 /// Moves a file into the folder of `to`, to that name or else the next one that is free. Its path then, or nil.
 static NSString *settle(NSURL *at, NSString *to) {
     NSError *err;
+#if !TARGET_OS_IPHONE
     // Whatever opens it should know that it came from outside.
     [at setResourceValue:@{ (__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeOtherDownload, (__bridge NSString *)kLSQuarantineAgentNameKey: @"Bloodfin" }
                   forKey:NSURLQuarantinePropertiesKey error:nil];
+#endif
     NSString *end = to.pathExtension.length ? [@"." stringByAppendingString:to.pathExtension] : @"", *head = [to substringToIndex:to.length - end.length];
     for (int n = 1; n < 1000; n++) {
         NSString *path = n == 1 ? to : [NSString stringWithFormat:@"%@ %d%@", head, n, end];
