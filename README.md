@@ -112,3 +112,7 @@ throwaway server: playing changes the watch history of the account.
 of the loop, and native threads wake that loop with an event of the app.
 
 Tests sit next to what they test. Every file is in `namespace bloodfin`, whatever its folder.
+
+## Licence
+
+[MIT](LICENSE). mpv, which the app uses but does not contain, has its own: GPL, as Homebrew builds it.
