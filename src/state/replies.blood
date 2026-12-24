@@ -128,6 +128,10 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Grid { page }, UNREADABLE, problem(UNREADABLE)); return }
             s.on_grid(ix, r)
         }
+        .Faces(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
+            s.pages[ix].faces = r.items.clone()
+            s.pages[ix].dress_genres()
+        }
         .Item(page) => {
             let .Some(ix) = s.page_index(page) else { return }
             let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE, problem(UNREADABLE)); return }
@@ -316,6 +320,6 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         .Gathered(_) | .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) | .Listings(_) => s.toast(why)
         .PeerQueue => s.on_no_peer_queue(id)
         // Extras: the page works without them.
-        .Theme(_) | .Circles | .Advice(_) | .Found(_) | .Spoken(_) | .Repeats(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Ignored => {}
+        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Found(_) | .Spoken(_) | .Repeats(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Ignored => {}
     }
 }

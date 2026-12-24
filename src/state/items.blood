@@ -331,7 +331,7 @@ pub fn Item.scene(i: Item, n: u64) -> Option<Picture> {
 /// The wide picture for a card: a still for an episode, else the nearest thing to one.
 pub fn Item.still(i: Item) -> Option<Picture> {
     let primary = i.image_tags.get_view("Primary")
-    match i.kind { "Episode" | "CollectionFolder" | "UserView" | "Video" | "MusicVideo" | "Program" | "Trailer" | "Genre" | "Studio" | "Folder" | "PhotoAlbum" | "Photo" | "Recording" => if primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }, _ => {} }
+    match i.kind { "Episode" | "CollectionFolder" | "UserView" | "Video" | "MusicVideo" | "Program" | "Trailer" | "Studio" | "Folder" | "PhotoAlbum" | "Photo" | "Recording" => if primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }, _ => {} }
     if i.image_tags.get_view("Thumb") is .Some(tag) { return picture(i.id, "Thumb", tag, 640, 360) }
     if !i.backdrop_image_tags.is_empty() { return picture(i.id, "Backdrop/0", i.backdrop_image_tags[0], 640, 360) }
     if i.parent_thumb_item_id is .Some(p) && i.parent_thumb_image_tag is .Some(tag) { return picture(p, "Thumb", tag, 640, 360) }

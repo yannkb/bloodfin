@@ -180,6 +180,8 @@ pub struct Page {
     filter: Filter = Filter {}
     items: Vec<Item> = []
     total: u64 = 0
+    /// Titles whose pictures stand for the genres in `items`.
+    faces: Vec<Item> = []
     /// What there is to narrow the list down by.
     found: Found = Found {}
     spoken: Spoken = Spoken {}
@@ -240,6 +242,8 @@ pub enum Tag {
     Upcoming(u64)
     Advice(u64)
     Grid { page: u64 }
+    /// Titles whose pictures stand for the genres listed.
+    Faces(u64)
     /// What a list can be narrowed down by.
     Found(u64)
     Spoken(u64)

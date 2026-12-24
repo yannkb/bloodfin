@@ -147,6 +147,14 @@ pub fn Request.items(uid: str, f: Filter, start: u64, limit: u64) -> Request {
     Request.get(f.path, all)
 }
 
+/// The titles with a wide picture among those a list of genres is about, the best first.
+fn Request.faces(uid: str, f: Filter) -> Request {
+    Request.get("/Items", [
+        ("userId", uid.clone()), ("parentId", f.parent.clone()), ("includeItemTypes", f.types.clone()), ("recursive", "true"), ("imageTypes", "Backdrop"), ("sortBy", "CommunityRating,SortName"), ("sortOrder", "Descending")
+        ("fields", "Genres"), ("enableImageTypes", "Backdrop"), ("imageTypeLimit", "1"), ("enableUserData", "false"), ("limit", "1000"), ("enableTotalRecordCount", "false")
+    ])
+}
+
 /// What the titles of a library have, to choose conditions from.
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
 pub struct Found { genres: Vec<str> = [], tags: Vec<str> = [], official_ratings: Vec<str> = [], years: Vec<i64> = [] }

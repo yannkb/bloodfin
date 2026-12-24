@@ -332,3 +332,37 @@ test "the guide neither loses nor doubles channels" {
     // Without its programmes a guide says nothing, so it says why.
     assert answer(mut s, "/LiveTv/Programs", 500, "") && answer(mut s, "/LiveTv/Programs", 500, "") && s.toasts.len() == 1
 }
+
+fn genre_json(n: str) -> str { "{\"Id\":\"g$n\",\"Name\":\"$n\",\"Type\":\"Genre\",\"ImageTags\":{\"Primary\":\"four\"}}" }
+
+test "a genre shows a title's wide picture, each another one" {
+    let genres = list_json([genre_json("Action"), genre_json("Drama"), genre_json("War"), genre_json("Travel")], 4)
+    let titles = list_json([movie_json("a", ",\"Genres\":[\"Action\",\"Drama\",\"War\"],\"BackdropImageTags\":[\"x\"]"), movie_json("b", ",\"Genres\":[\"Drama\"],\"BackdropImageTags\":[\"y\"]")], 2)
+    // Whichever comes first.
+    for late in [false, true] {
+        let s = signed_in()
+        s.open_library(Item { id: "lib", name: "Films", kind: "CollectionFolder", collection_type: .Some("movies") }, "genres")
+        if late { assert answer(mut s, "/Genres?", 200, genres) }
+        assert answer(mut s, "imageTypes=Backdrop", 200, titles)
+        if !late { assert answer(mut s, "/Genres?", 200, genres) }
+        let shown = [(i.still() ?? Picture { path: "", w: 0, h: 0 }).path.clone() for i in s.page().items]
+        assert shown.len() == 4
+        assert shown[0].starts_with("/Items/a/Images/Backdrop/0") && shown[1].starts_with("/Items/b/Images/Backdrop/0")
+        // None is left for the third, and the fourth has no title with one.
+        assert shown[2].starts_with("/Items/a/Images/Backdrop/0") && shown[3].starts_with("/Items/gTravel/Images/Primary")
+        // A letter doesn't ask for them again.
+        act(mut s, .Letter("A"))
+        assert waiting(s, "/Genres?") == 1 && waiting(s, "imageTypes=Backdrop") == 0
+        assert answer(mut s, "/Genres?", 200, genres)
+        // Once those titles are gone, the server's own picture is back.
+        act(mut s, .Letter(""))
+        assert answer(mut s, "imageTypes=Backdrop", 200, list_json([], 0))
+        assert (s.page().items[0].still() ?? Picture { path: "", w: 0, h: 0 }).path.starts_with("/Items/gAction/Images/Primary")
+    }
+}
+
+test "genres of music ask for no wide pictures" {
+    let s = signed_in()
+    s.open_library(Item { id: "lib", name: "Music", kind: "CollectionFolder", collection_type: .Some("music") }, "genres")
+    assert waiting(s, "/Genres?") == 1 && waiting(s, "imageTypes=Backdrop") == 0
+}

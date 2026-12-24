@@ -61,6 +61,8 @@ fn State.open_grid(mut s: State, title: str, move filter: Filter) {
 fn State.load_grid(mut s: State, ix: u64, start: u64, again: bool = false) {
     let have = if again { s.pages[ix].items.len() } else { 0 }
     let f = s.pages[ix].filter.clone()
+    // Records have no wide pictures, and a letter changes nothing about them.
+    if start == 0 && f.path == "/Genres" && f.types != "MusicAlbum" && (f.letter.is_empty() || s.pages[ix].faces.is_empty()) { s.send(.Faces(s.pages[ix].key), Request.faces(s.uid(), f)) }
     let most = if f.is_random() { RANDOM_MOST } else { PAGE_SIZE }
     s.send(.Grid { page: s.pages[ix].key }, Request.items(s.uid(), f, start, std.num.max<u64>(have, most)))
     s.expect_list(ix, start == 0)
@@ -128,6 +130,30 @@ fn State.on_grid(mut s: State, ix: u64, r: Items) {
     s.pages[ix].restart = false
     // A part with nothing new is the end, whatever the total says: titles may have been removed meanwhile.
     s.pages[ix].total = if s.pages[ix].items.len() == before { before } else { r.total_record_count + gone }
+    s.pages[ix].dress_genres()
+}
+
+/// Gives each genre the wide picture of its best title, one that no genre before it has if there is any. The server's own
+/// is a square of four posters, which a wide card cuts through. It stays where no title has a wide picture.
+fn Page.dress_genres(mut p: Page) {
+    if p.filter.path != "/Genres" { return }
+    let used: Vec<str> = []
+    for g in mut p.items {
+        g.parent_backdrop_item_id = .None
+        g.parent_backdrop_image_tags = []
+        let best: Option<Item> = .None
+        for i in p.faces {
+            if i.backdrop_image_tags.is_empty() || !i.genres.contains(g.name) { continue }
+            let fresh = !used.contains(i.id)
+            if fresh || best.is_none() { best = .Some(i.clone()) }
+            if fresh { break }
+        }
+        if best is .Some(i) {
+            used.push(i.id.clone())
+            g.parent_backdrop_item_id = .Some(i.id.clone())
+            g.parent_backdrop_image_tags = i.backdrop_image_tags.clone()
+        }
+    }
 }
 
 /// Starts the page's list over, for example after its order changed.
