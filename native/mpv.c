@@ -12,6 +12,7 @@
 
 #include <TargetConditionals.h>
 #if TARGET_OS_IPHONE
+#include <CoreFoundation/CoreFoundation.h>
 #include <Libmpv/mpv/client.h>
 #else
 #include <CoreFoundation/CoreFoundation.h>
@@ -403,6 +404,12 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
     mpv_set_option_string(v->mpv, "vo", "gpu-next");
     mpv_set_option_string(v->mpv, "gpu-api", "vulkan");
     mpv_set_option_string(v->mpv, "gpu-context", "moltenvk");
+    // iOS tells no app which authorities it trusts, and without a list every https address is refused.
+    // This one is Mozilla's, from https://curl.se/docs/caextract.html.
+    CFURLRef list = CFBundleCopyResourceURL(CFBundleGetMainBundle(), CFSTR("cacert"), CFSTR("pem"), NULL);
+    char path[1024];
+    if (list && CFURLGetFileSystemRepresentation(list, true, (UInt8 *)path, sizeof path)) mpv_set_option_string(v->mpv, "tls-ca-file", path);
+    if (list) CFRelease(list);
     if (getenv("JF_MPV_LOG")) mpv_set_option_string(v->mpv, "log-file", getenv("JF_MPV_LOG"));
 #endif
     if (mpv_initialize(v->mpv) < 0) { destroy(v); return 0; }

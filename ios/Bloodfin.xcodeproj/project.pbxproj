@@ -18,10 +18,12 @@
 		0000BF00000000000000000C = {isa = PBXBuildFile; fileRef = 0000BF00000000000000000B; settings = {COMPILER_FLAGS = "-std=c23"; }; };
 		0000BF00000000000000000D = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Bloodfin.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		0000BF00000000000000000E = {isa = PBXGroup; children = (0000BF00000000000000000D); name = Products; sourceTree = "<group>"; };
-		0000BF00000000000000000F = {isa = PBXGroup; children = (0000BF000000000000000001, 0000BF000000000000000003, 0000BF000000000000000005, 0000BF000000000000000007, 0000BF000000000000000009, 0000BF00000000000000000B, 0000BF000000000000000012, 0000BF00000000000000000E); sourceTree = "<group>"; };
+		0000BF00000000000000000F = {isa = PBXGroup; children = (0000BF000000000000000001, 0000BF000000000000000003, 0000BF000000000000000005, 0000BF000000000000000007, 0000BF000000000000000009, 0000BF00000000000000000B, 0000BF000000000000000012, 0000BF00000000000000001E, 0000BF00000000000000000E); sourceTree = "<group>"; };
 		0000BF000000000000000012 = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets.xcassets"; sourceTree = "<group>"; };
 		0000BF000000000000000013 = {isa = PBXBuildFile; fileRef = 0000BF000000000000000012; };
-		0000BF000000000000000014 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (0000BF000000000000000013); runOnlyForDeploymentPostprocessing = 0; };
+		0000BF000000000000000014 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (0000BF000000000000000013, 0000BF00000000000000001F); runOnlyForDeploymentPostprocessing = 0; };
+		0000BF00000000000000001E = {isa = PBXFileReference; lastKnownFileType = text; path = "cacert.pem"; sourceTree = "<group>"; };
+		0000BF00000000000000001F = {isa = PBXBuildFile; fileRef = 0000BF00000000000000001E; };
 		0000BF000000000000000010 = {isa = PBXShellScriptBuildPhase; alwaysOutOfDate = 1; buildActionMask = 2147483647; files = (); inputPaths = (); outputPaths = ("$(SRCROOT)/build/ui/mac/metal_mac.m", "$(SRCROOT)/build/desktop/darwin/keychain_darwin.m", "$(SRCROOT)/build/libbloodfin-$(PLATFORM_NAME).a"); name = Blood; runOnlyForDeploymentPostprocessing = 0; shellPath = /bin/zsh; shellScript = "\"$SRCROOT/blood.sh\""; };
 		0000BF000000000000000011 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (0000BF000000000000000002, 0000BF000000000000000004, 0000BF000000000000000006, 0000BF000000000000000008, 0000BF00000000000000000A, 0000BF00000000000000000C); runOnlyForDeploymentPostprocessing = 0; };
 		0000BF000000000000000015 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
