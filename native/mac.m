@@ -322,11 +322,12 @@ void jf_edit_text(uint64_t window, const uint8_t *title, size_t title_len, const
     a.accessoryView = box;
     a.window.initialFirstResponder = t;
     [a beginSheetModalForWindow:w completionHandler:^(NSModalResponse r) {
-        if (r != NSAlertFirstButtonReturn) return;
-        edited = [t.string dataUsingEncoding:NSUTF8StringEncoding];
+        if (r == NSAlertFirstButtonReturn) edited = [t.string dataUsingEncoding:NSUTF8StringEncoding];
         jf_wake();
     }];
 }
+
+int32_t jf_has_sheet(uint64_t window) { return window_of(window).attachedSheet != nil; }
 
 int32_t jf_edited(uint64_t *len) {
     *len = edited.length;

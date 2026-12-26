@@ -1187,8 +1187,10 @@ pub fn decimal(x: f64) -> str {
 fn State.beside_url(s: State, index: i64) -> Option<str> {
     let .Some(t) = s.player.way.source.stream(index) else { return .None }
     if !s.player.way.transcoding && !t.is_external { return .None }
-    let .Some(path) = t.delivery_url else { return .None }
-    .Some(if path.starts_with("/") { "${s.base()}$path" } else { path.clone() })
+    let path = (t.delivery_url ?? "").clone()
+    if path.starts_with("/") { return .Some("${s.base()}$path") }
+    // mpv would open a file of this Mac too.
+    if path.starts_with("https://") || path.starts_with("http://") { .Some(path) } else { .None }
 }
 
 /// mpv's number for a subtitle file that was added.

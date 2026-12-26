@@ -348,8 +348,8 @@ pub enum Job {
     /// Tell the system's media controls what plays and where it stands.
     NowPlaying
     ClosePlayer
-    /// Ask for text of several lines in a sheet; it goes to the value at `path`.
-    Write { path: str, title: str, text: str }
+    /// Ask for text of several lines in a sheet; see `State.writing`.
+    Write { title: str, text: str }
     /// Have a file chosen and put it into the requests of the call.
     PickFile(Call)
     Copy(str)
@@ -576,6 +576,10 @@ pub struct State {
     folders: Folders = Folders {}
     /// What was typed to narrow down open choices.
     filter: str = ""
+    /// The value that the text in a sheet is for, the page it is on, and whether any sheet is open.
+    writing: str = ""
+    writing_on: u64 = 0
+    has_sheet: bool = false
 
     /// Visited pages; the last one shows. Empty until someone signs in.
     pages: Vec<Page> = []
@@ -690,8 +694,9 @@ fn Msg.is_choice(m: Msg) -> bool { match m { .Resized(_) | .Strip { .. } | .Scro
 
 fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
-        // Asking twice means it.
-        .Quit => {
+        // As in any app: what is written in a sheet would be lost.
+        .Quit => if s.has_sheet { s.toast("Finish or cancel the text first.") } else {
+            // Asking twice means it.
             let insists = s.question is .Some(q) && !q.then.is_empty() && q.then[0] is .QuitAnyway
             let cost = s.lost_by_quitting()
             if insists || cost.is_empty() { update(mut s, .QuitAnyway, mut cmds) }
@@ -885,7 +890,9 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Reorder(order) => s.reorder(order)
         .Write { path, title } => {
             let text = s.page().panel.str(path)
-            s.outbox.push(.Write { path: move path, title: move title, text: move text })
+            s.writing = move path
+            s.writing_on = s.page().key
+            s.outbox.push(.Write { title: move title, text: move text })
         }
         .Save => s.save(s.top())
         .Discard => s.discard()

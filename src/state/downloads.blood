@@ -150,6 +150,8 @@ fn State.tell_fetched(mut s: State) {
 fn State.drop_download(mut s: State, id: u64) {
     for d in s.downloads { if d.id == id && d.how != .Done { let _ = s.tags.remove(id); s.outbox.push(.Forget(id)) } }
     s.downloads = [d.clone() for d in s.downloads if d.id != id]
+    // Their list hangs from a button that goes with the last of them.
+    if s.downloads.is_empty() && !s.pages.is_empty() && s.page().menu == .Downloads { s.close_menus() }
     s.tell_fetched()
     s.next_download()
 }

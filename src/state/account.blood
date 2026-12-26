@@ -5,6 +5,8 @@ namespace bloodfin
 pub fn State.enter(mut s: State, move session: Session) {
     // An answer meant for the form, or for another server, must not end up here.
     s.forget_requests()
+    s.question = .None
+    s.blank = .None
     s.session = .Some(move session)
     s.form = Form {}
     s.me = User {}
@@ -163,6 +165,9 @@ fn State.leave(mut s: State, why: str) {
     s.session = .None
     s.me = User {}
     s.question = .None
+    s.blank = .None
+    s.toasts = []
+    s.unattended = 0
     s.title_menu = .None
     s.photos = Photos {}
     s.picks = []

@@ -89,6 +89,7 @@ double jf_free_space(const uint8_t *dir, size_t len); // in bytes, 0 when unknow
 void jf_open_file(const uint8_t *path, size_t len); // in whatever app opens such files
 // Asks for text of several lines in a panel of its own. The answer comes through `jf_edited`.
 void jf_edit_text(uint64_t window, const uint8_t *title, size_t title_len, const uint8_t *text, size_t text_len);
+int32_t jf_has_sheet(uint64_t window); // whether that panel, or another one, is still open
 int32_t jf_edited(uint64_t *len); // 1 once when the text was accepted; fetch it with `jf_edited_text`
 void jf_edited_text(uint8_t *dst, size_t cap);
 void jf_copy_text(const uint8_t *text, size_t len); // to the clipboard

@@ -11,6 +11,8 @@ fn State.page_index(s: State, key: u64) -> Option<u64> {
 }
 
 fn State.push_page(mut s: State, move p: Page) -> u64 {
+    // The menu it was chosen in isn't to be open once this page shows again.
+    s.close_menus()
     let key = s.new_id()
     p.key = key
     s.photos = Photos {}

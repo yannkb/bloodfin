@@ -380,6 +380,32 @@ test "an edited title sends what the server reads and nothing else" {
     assert all[0].body == "{\"Id\":\"i1\",\"Name\":\"New\",\"AirDays\":[],\"Genres\":[\"Drama\"],\"ProviderIds\":{\"Imdb\":\"tt1\"},\"LockData\":false}"
 }
 
+test "a long text goes to the page it was written for" {
+    let s = open_page("edit", "m", [("/Items/m?", TRACKS), ("/MetadataEditor", "{}")])
+    act(mut s, .Write { path: "item.Overview", title: "Overview" })
+    let page = s.page().key
+    // Someone opens another page from afar.
+    hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"DisplayContent\",\"Arguments\":{\"ItemId\":\"a1\",\"ItemName\":\"X\",\"ItemType\":\"Movie\"}}}")
+    assert s.page().kind == .Detail
+    s.on_written("Long ago")
+    assert s.page().key == page && s.page().panel.str("item.Overview") == "Long ago" && s.toasts.is_empty()
+    // Or signs out.
+    act(mut s, .Write { path: "item.Overview", title: "Overview" })
+    s.leave("")
+    s.on_written("Lost")
+    assert s.toasts.len() == 1
+}
+
+test "a text that is being written isn't lost by quitting" {
+    let s = open_page("edit", "m", [("/Items/m?", TRACKS), ("/MetadataEditor", "{}")])
+    s.has_sheet = true
+    for _ in 0..2 { act(mut s, .Quit) }
+    assert s.quit_by.is_none() && s.question.is_none() && s.toasts.len() == 1
+    s.has_sheet = false
+    act(mut s, .Quit)
+    assert s.quit_by.is_some()
+}
+
 test "each document that changed is saved, and only those" {
     let p = page_with("user", "user", "{\"Id\":\"u2\",\"Name\":\"Bo\",\"Policy\":{\"IsHidden\":false},\"Configuration\":{\"SubtitleMode\":\"Default\"}}")
     let s = signed_in()

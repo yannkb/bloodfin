@@ -293,8 +293,8 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         }
         .SignIn => {
             s.form.busy = false
+            s.form.error = if status != 401 { move why } else if s.form.stage == .Quick { "The server didn't let this Mac in. Try again." } else { "Wrong user name or password." }
             s.form.stage = .Account
-            s.form.error = if status == 401 { "Wrong user name or password." } else { move why }
         }
         .QuickStart => {
             s.form.busy = false

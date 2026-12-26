@@ -192,6 +192,61 @@ test "two answers to Quick Connect sign in once" {
     assert waiting(s, "/Users/AuthenticateWithQuickConnect") == 1
 }
 
+test "a Quick Connect sign-in that is refused isn't about a password" {
+    let s = State { form: Form { stage: .Account, url: "http://nas:8096" } }
+    act(mut s, .StartQuick)
+    assert answer(mut s, "/QuickConnect/Initiate", 200, "{\"Secret\":\"sec\",\"Code\":\"123456\"}")
+    act(mut s, .CheckQuick)
+    assert answer(mut s, "/QuickConnect/Connect", 200, "{\"Secret\":\"sec\",\"Code\":\"123456\",\"Authenticated\":true}")
+    assert answer(mut s, "/Users/AuthenticateWithQuickConnect", 401, "")
+    assert s.form.stage == .Account && s.form.error == "The server didn't let this Mac in. Try again."
+}
+
+test "nothing of one account is left when another comes in" {
+    // A question about a password that was found after all.
+    let s = State { form: Form { stage: .Account, url: "http://srv", server_name: "Srv", user: "ann" }, accounts: [boss()] }
+    act(mut s, .SignIn)
+    act(mut s, .ForgotPassword)
+    act(mut s, .ChooseBlank(0))
+    assert answer(mut s, "/Users/AuthenticateByName", 200, SESSION)
+    assert s.session.is_some() && s.question.is_none() && s.blank.is_none()
+    s.toast("The server is shutting down.")
+    s.unattended = 2
+    act(mut s, .SwitchTo(0))
+    assert s.uid() == "boss" && s.toasts.is_empty() && s.unattended == 0
+}
+
+test "a menu is closed on the page one comes back to" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Films", kind: "CollectionFolder", collection_type: .Some("movies") }]
+    act(mut s, .Menu(.User))
+    act(mut s, .Show { name: "profile", id: "" })
+    act(mut s, .Back)
+    assert s.page().kind == .Home && !s.has_menu()
+    act(mut s, .Menu(.Libraries))
+    act(mut s, .Open("lib"))
+    act(mut s, .Back)
+    assert s.page().kind == .Home && !s.has_menu()
+}
+
+test "settings that can't all be read are kept where they can" {
+    let all = std.json.encode(Prefs { device_id: "mac", volume: 40.0, intro: .Skip, last_words: [LastWord { id: "m" }] })
+    assert read_prefs(all).volume == 40.0
+    // A newer version may know more choices, and an older one wrote what is no number.
+    let p = read_prefs(all.replace("\"Skip\"", "\"Hum\"").replace("\"volume\":40", "\"volume\":null,\"was\":40"))
+    assert p.device_id == "mac" && p.last_words.len() == 1 && p.intro == .Ask && p.volume == 100.0
+    assert read_prefs("").device_id == "" && read_prefs("[1]").device_id == "" && read_prefs("{\"device_id\":").device_id == ""
+}
+
+test "no number of days ends the app" {
+    let s = signed_in()
+    s.wall = unix("2026-12-24T01:00:00Z")
+    for (days, since) in [(0u64, ""), (365, "2025-12-24"), (std.u64.MAX, "1970-01-01")] {
+        s.prefs.next_up_days = days
+        assert s.next_up("").path.contains(if since.is_empty() { "/Shows/NextUp" } else { "nextUpDateCutoff=$since" })
+    }
+}
+
 test "a refused token leads back to signing in" {
     let s = playing(0)
     assert answer(mut s, "/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\"}")

@@ -451,7 +451,7 @@ pub fn State.live_view(s: State) -> Option<Item> {
 
 /// The next episodes of the shows in progress, as the user wants them.
 fn State.next_up(s: State, parent: str) -> Request {
-    let since = if s.prefs.next_up_days == 0 { "" } else { iso_time(s.wall - s.prefs.next_up_days.to_i64() * 86400) }
+    let since = if s.prefs.next_up_days == 0 { "" } else { iso_time(std.num.max<i64>(s.wall - std.num.min<u64>(s.prefs.next_up_days, 36500).to_i64() * 86400, 0)) }
     // Episodes already started show under Continue Watching.
     Request.get("/Shows/NextUp", [
         ("userId", s.uid()), ("parentId", parent.clone()), ("limit", "24"), ("enableResumable", "false"), ("enableRewatching", if s.prefs.rewatching { "true" } else { "" }), ("nextUpDateCutoff", since), ("enableTotalRecordCount", "false")

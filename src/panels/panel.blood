@@ -996,6 +996,15 @@ fn State.edit(mut s: State, path: str, how: How, text: str) {
     s.fetch_docs(ix, false, false)
 }
 
+/// The text from the sheet, for the page that asked for it.
+pub fn State.on_written(mut s: State, text: str) {
+    let .Some(ix) = s.page_index(s.writing_on) else { s.toast("The page this text was for is gone."); return }
+    // Another device may have opened something over it.
+    while s.top() > ix { s.back() }
+    let path = s.writing.clone()
+    s.edit(path, .Text, text)
+}
+
 /// Puts the user's libraries into the order `order`, a JSON list of their ids.
 fn State.reorder(mut s: State, order: str) {
     let ix = s.top()

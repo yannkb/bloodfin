@@ -87,6 +87,20 @@ test "tracks inside the file are switched by mpv's own numbers, files beside it 
     assert sent(s, "/Sessions/Playing/Progress").contains("\"SubtitleStreamIndex\":3")
 }
 
+test "what the server names as an address leads to that server or the web" {
+    for (named, added) in [("/sub/0.srt", "http://srv/sub/0.srt"), ("https://subs.example.org/0.srt", "https://subs.example.org/0.srt"), ("file:///etc/hosts", ""), ("memory://1", "")] {
+        let s = playing(0)
+        s.player.way.source.media_streams[0].delivery_url = .Some(named.clone())
+        s.outbox = []
+        press(mut s, .Subtitle(0))
+        assert std.text.join([x.clone() for x in told(s) if x.starts_with("sub-add")], "") == (if added.is_empty() { "" } else { "sub-add $added select" })
+    }
+    // An address that goes on where the server's ends would be another server's.
+    let film = Item { id: "m", name: "M", kind: "Movie" }
+    let body = "{\"MediaSources\":[{\"Id\":\"v1\",\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"@example.org/x\"}]}"
+    assert read_way(std.bytes.of_str(body), "http://srv", "tok", film, Choices {}) is .Err(_)
+}
+
 test "a limit converts the stream from the same point" {
     let s = playing(0)
     plays_at(mut s, 100.0)

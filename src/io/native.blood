@@ -49,6 +49,7 @@ pub extern service Native {
     fn free_space(dir: [u8]) -> f64 = "jf_free_space"
     fn open_file(path: [u8]) = "jf_open_file"
     fn edit_text(window: u64, title: [u8], text: [u8]) = "jf_edit_text"
+    fn has_sheet(window: u64) -> i32 = "jf_has_sheet"
     fn edited(mut len: u64) -> i32 = "jf_edited"
     fn edited_text(mut dst: [u8]) = "jf_edited_text"
     fn copy_text(text: [u8]) = "jf_copy_text"
