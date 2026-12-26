@@ -68,7 +68,7 @@ fn scene_card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, w
 fn hero(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let i = s.page().item
     // Without a large picture the words start at the top. One that may still come has its place kept.
-    let wide = i.backdrop().is_some() || (!s.page().full && !i.is_square() && !i.is("Person"))
+    let wide = i.backdrop().is_some() || (!s.page().full && i.shape() != .Square && !i.is("Person"))
     let art_h = if wide { std.num.clamp<f32>(s.w * 9.0 / 16.0, 260.0, 520.0) } else { 0.0 }
     v.stack("hero", ui.Box { w: .Fixed { pt: s.w }, h: .Hug }) { mut v =>
         let clip = v.style(ui.Style { clip_children: true })
@@ -91,7 +91,7 @@ fn hero(mut v: ui.View<Msg>, s: State, mut want: Wants) {
             } else if i.is_channel() || i.is_program() {
                 let w = POSTER_W * 1.3
                 picture_box(mut v, s, mut want, "still", i.art(.Still), ui.Size { w, h: w * 9.0 / 16.0 }, 12.0, i.symbol())
-            } else if i.is_square() {
+            } else if i.shape() == .Square {
                 picture_box(mut v, s, mut want, "cover", i.cover(480), ui.Size { w: POSTER_W * 1.1, h: POSTER_W * 1.1 }, if i.is("MusicArtist") { POSTER_W * 0.55 } else { 12.0 }, i.symbol())
             } else {
                 picture_box(mut v, s, mut want, "poster", i.poster(), ui.Size { w: POSTER_W, h: POSTER_W * 1.5 }, 12.0, i.symbol())
@@ -124,9 +124,6 @@ fn hero_words(mut v: ui.View<Msg>, s: State) {
     tracks(mut v, s)
     if p.loading { spinner(mut v, "spin", 16.0) }
 }
-
-/// Whether its picture is square, as the cover of a record.
-fn Item.is_square(i: Item) -> bool { match i.kind { "MusicAlbum" | "MusicArtist" | "Playlist" | "Audio" | "AudioBook" | "PhotoAlbum" => true, _ => false } }
 
 /// Who a record is by, each leading to their page.
 fn makers(mut v: ui.View<Msg>, i: Item) {
@@ -239,7 +236,7 @@ fn actions(mut v: ui.View<Msg>, s: State) {
         if (i.local_trailer_count ?? 0) == 0 && !i.remote_trailers.is_empty() && i.remote_trailers[0].url is .Some(url) { button(mut v, "trailer", .Plain, "film", "Trailer", .Visit(url.clone())) }
         if i.is_program() { return }
         let seen = i.user_data.played
-        if !i.is_square() && !i.is("Person") && !i.is_channel() { icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { side: 36.0, size: 19.0, on: seen }, .SetPlayed { id: i.id.clone(), on: !seen }) }
+        if i.shape() != .Square && !i.is("Person") && !i.is_channel() { icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { side: 36.0, size: 19.0, on: seen }, .SetPlayed { id: i.id.clone(), on: !seen }) }
         let main = s.main_of(i)
         let liked = main.user_data.is_favorite
         icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { side: 36.0, size: 19.0, on: liked }, .SetFavorite { id: main.id.clone(), on: !liked })

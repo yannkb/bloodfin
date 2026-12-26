@@ -10,7 +10,6 @@ pub struct Stream {
     language: Option<str> = .None
     title: Option<str> = .None
     is_external: bool = false
-    is_text_subtitle_stream: bool = false
     delivery_method: Option<str> = .None
     delivery_url: Option<str> = .None
 }

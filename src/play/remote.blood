@@ -220,10 +220,6 @@ fn Remote.find_place(mut r: Remote, entry: str) {
         if found.is_none() || r.queue.items[n].playlist_item_id == .Some(entry.clone()) { found = .Some(n) }
     }
     if found is .Some(n) { r.queue.at = n }
-    let (n, at) = (r.queue.items.len(), r.queue.at)
-    let around = r.queue.repeat == .All && n > 1
-    r.player.next = if at + 1 < n { .Some(r.queue.items[at + 1].clone()) } else if around { .Some(r.queue.items[0].clone()) } else { .None }
-    r.player.previous = if at > 0 && at < n { .Some(r.queue.items[at - 1].clone()) } else { .None }
 }
 
 /// The titles of its queue, in the order it named them. An older answer is about a queue it no longer has.

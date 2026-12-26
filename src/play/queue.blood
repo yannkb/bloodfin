@@ -114,9 +114,7 @@ fn State.play_after(mut s: State, before: Vec<Item>, items: Vec<Item>, plain: Ve
 }
 
 /// Fetches everything in a list or a library and plays it.
-fn State.play_all(mut s: State, i: Item, shuffled: bool) {
-    s.gather(if shuffled { .Shuffled } else { .All }, Request.everything_in(s.uid(), i, shuffled, LIST_MOST))
-}
+fn State.play_all(mut s: State, i: Item) { s.gather(.All, Request.everything_in(s.uid(), i, false, LIST_MOST)) }
 
 /// Adds titles behind the current one, or at the end of the list.
 pub fn State.enqueue(mut s: State, items: Vec<Item>, next: bool) {

@@ -328,7 +328,7 @@ fn State.on_party_news(mut s: State, body: [u8]) {
         "GroupDoesNotExist" => { s.on_party_over("The group is over."); s.toast("This group no longer exists.") }
         "LibraryAccessDenied" => s.toast("You can't join: your account may not see what the group plays.")
         "UserJoined" => if decoded<SaidWord>(body) is .Some(x) {
-            if !among_names(s.party.members, x.data.data) { s.party.members.push(x.data.data.clone()) }
+            if !s.party.members.contains(x.data.data) { s.party.members.push(x.data.data.clone()) }
             s.say("${x.data.data} joined.")
         }
         "UserLeft" => if decoded<SaidWord>(body) is .Some(x) {
@@ -339,11 +339,6 @@ fn State.on_party_news(mut s: State, body: [u8]) {
         "PlayQueue" => if decoded<SaidQueue>(body) is .Some(x) { s.on_party_queue(x.data.data) }
         _ => {}
     }
-}
-
-fn among_names(all: Vec<str>, name: str) -> bool {
-    for x in all { if x == name { return true } }
-    false
 }
 
 fn State.on_party_queue(mut s: State, q: PartyQueue) {
@@ -371,7 +366,7 @@ fn State.on_party_queue(mut s: State, q: PartyQueue) {
 /// Takes over the group's list once all of its titles are known, and opens the one whose turn it is.
 fn State.open_party_title(mut s: State) {
     let missing: Vec<str> = []
-    for e in s.party.entries { if missing.len() < SENT_MOST && in_list(s.party.known, e.item_id).is_none() && !among_names(s.party.unknown, e.item_id) && !among_names(missing, e.item_id) { missing.push(e.item_id.clone()) } }
+    for e in s.party.entries { if missing.len() < SENT_MOST && in_list(s.party.known, e.item_id).is_none() && !s.party.unknown.contains(e.item_id) && !missing.contains(e.item_id) { missing.push(e.item_id.clone()) } }
     if !missing.is_empty() { let uid = s.uid(); s.send(.PartyTitles(missing.clone()), Request.titles(uid, missing)); return }
     if !s.party.follows { return }
     let list = [Item { playlist_item_id: .Some(e.playlist_item_id.clone()), ..in_list(s.party.known, e.item_id) ?? Item { id: e.item_id.clone(), name: "Unknown title", kind: "Video" } } for e in s.party.entries]

@@ -33,7 +33,7 @@ pub struct Previews { width: u32 = 0, height: u32 = 0, tile_width: u32 = 0, tile
 
 /// What a channel shows now.
 @derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
-pub struct Showing { id: str = "", name: str = "", episode_title: Option<str> = .None, start_date: Option<str> = .None, end_date: Option<str> = .None }
+pub struct Showing { name: str = "" }
 
 /// Anything a library holds: a film, an episode, an album, a person, a channel. Which fields it has depends on
 /// its kind, and on whether it came from a list or from its own page.
@@ -42,7 +42,6 @@ pub struct Item {
     id: str = ""
     name: str = ""
     @std.Json(rename: "Type") kind: str = ""
-    media_type: Option<str> = .None
     collection_type: Option<str> = .None
     original_title: Option<str> = .None
     overview: Option<str> = .None
@@ -56,7 +55,6 @@ pub struct Item {
     status: Option<str> = .None
     official_rating: Option<str> = .None
     community_rating: Option<f64> = .None
-    critic_rating: Option<f64> = .None
     run_time_ticks: Option<i64> = .None
     index_number: Option<i64> = .None
     index_number_end: Option<i64> = .None
@@ -64,9 +62,7 @@ pub struct Item {
     series_id: Option<str> = .None
     series_name: Option<str> = .None
     season_id: Option<str> = .None
-    season_name: Option<str> = .None
     child_count: Option<i64> = .None
-    recursive_item_count: Option<i64> = .None
     cumulative_run_time_ticks: Option<i64> = .None
     user_data: UserData = UserData {}
     image_tags: Map<str, str> = Map.new()
@@ -92,7 +88,6 @@ pub struct Item {
     external_urls: Vec<Link> = []
     can_delete: Option<bool> = .None
     can_download: Option<bool> = .None
-    date_created: Option<str> = .None
     container: Option<str> = .None
     path: Option<str> = .None
 
@@ -121,7 +116,6 @@ pub struct Item {
     series_timer_id: Option<str> = .None
     is_series: Option<bool> = .None
     is_live: Option<bool> = .None
-    is_repeat: Option<bool> = .None
 }
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
@@ -334,18 +328,20 @@ pub fn Item.still(i: Item) -> Option<Picture> {
     match i.kind { "Episode" | "CollectionFolder" | "UserView" | "Video" | "MusicVideo" | "Program" | "Trailer" | "Studio" | "Folder" | "PhotoAlbum" | "Photo" | "Recording" => if primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }, _ => {} }
     if i.image_tags.get_view("Thumb") is .Some(tag) { return picture(i.id, "Thumb", tag, 640, 360) }
     if !i.backdrop_image_tags.is_empty() { return picture(i.id, "Backdrop/0", i.backdrop_image_tags[0], 640, 360) }
-    if i.parent_thumb_item_id is .Some(p) && i.parent_thumb_image_tag is .Some(tag) { return picture(p, "Thumb", tag, 640, 360) }
-    if i.parent_backdrop_item_id is .Some(p) && !i.parent_backdrop_image_tags.is_empty() { return picture(p, "Backdrop/0", i.parent_backdrop_image_tags[0], 640, 360) }
+    if i.lent() is .Some(p) { return .Some(p.clone()) }
     if primary is .Some(tag) { return picture(i.id, "Primary", tag, 640, 360) }
     .None
 }
 
-/// The wide picture of an episode's show, which gives nothing away.
-pub fn Item.of_show(i: Item) -> Option<Picture> {
+/// The wide picture of what it belongs to, such as the show of an episode.
+fn Item.lent(i: Item) -> Option<Picture> {
     if i.parent_thumb_item_id is .Some(p) && i.parent_thumb_image_tag is .Some(tag) { return picture(p, "Thumb", tag, 640, 360) }
     if i.parent_backdrop_item_id is .Some(p) && !i.parent_backdrop_image_tags.is_empty() { return picture(p, "Backdrop/0", i.parent_backdrop_image_tags[0], 640, 360) }
-    i.still()
+    .None
 }
+
+/// The wide picture of an episode's show, which gives nothing away.
+pub fn Item.of_show(i: Item) -> Option<Picture> { if i.lent() is .Some(p) { .Some(p.clone()) } else { i.still() } }
 
 /// The large picture behind a page.
 pub fn Item.backdrop(i: Item) -> Option<Picture> {

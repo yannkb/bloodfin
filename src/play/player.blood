@@ -353,7 +353,7 @@ fn State.play(mut s: State, id: str, resume: bool) {
     let .Some(item) = s.find(id) else { return }
     s.starts = 0
     if !item.is_playable() {
-        if item.is_list() { s.play_all(item, false) }
+        if item.is_list() { s.play_all(item) }
         return
     }
     let how = s.chosen(id)

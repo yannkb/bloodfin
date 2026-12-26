@@ -31,16 +31,16 @@ fn libraries_rows(p: Panel) -> Vec<Row> {
         out.push(.Line(Line {
             title: word(f, "Name"), detail: move detail, symbol, picture: if id.is_empty() { .None } else { picture(id, "Primary", "", 320, 180) }
             part: if doing == "Active" { .Some(part / 100.0) } else { .None }, open: [show("library", word(f, "Name"))]
-            buttons: [knob("Scan", "arrow.triangle.2.circlepath", call("POST", refresh_path(word(f, "ItemId"), false, false), "The scan has started."))]
+            buttons: [knob("Scan", "arrow.triangle.2.circlepath", call("POST", refresh_path(word(f, "ItemId"), false), "The scan has started."))]
         }))
     }
     out
 }
 
 /// Asks the server to look at a title again: for what is missing, or for everything anew.
-fn refresh_path(id: str, all: bool, images: bool) -> str {
+fn refresh_path(id: str, all: bool) -> str {
     let mode = if all { "FullRefresh" } else { "Default" }
-    "/Items/$id/Refresh?recursive=true&metadataRefreshMode=$mode&imageRefreshMode=$mode&replaceAllMetadata=${if all { "true" } else { "false" }}&replaceAllImages=${if images { "true" } else { "false" }}"
+    "/Items/$id/Refresh?recursive=true&metadataRefreshMode=$mode&imageRefreshMode=$mode&replaceAllMetadata=${if all { "true" } else { "false" }}&replaceAllImages=false"
 }
 
 fn library_rows(p: Panel) -> Vec<Row> {
@@ -53,9 +53,9 @@ fn library_rows(p: Panel) -> Vec<Row> {
     let out: Vec<Row> = [
         Row.Fact { name: "Kind", value: move label }
         Row.Buttons([
-            main_knob("Scan", "arrow.triangle.2.circlepath", call("POST", refresh_path(id, false, false), "The scan has started."))
+            main_knob("Scan", "arrow.triangle.2.circlepath", call("POST", refresh_path(id, false), "The scan has started."))
             knob("Look for Missing Metadata", "", call("POST", "/Items/$id/Refresh?recursive=true&metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata=false&replaceAllImages=false", "The server is looking."))
-            knob("Replace All Metadata", "", warn("Replace all metadata?", "What was edited by hand is lost, unless it is locked.", "Replace", call("POST", refresh_path(id, true, false), "The server is starting over.")))
+            knob("Replace All Metadata", "", warn("Replace all metadata?", "What was edited by hand is lost, unless it is locked.", "Replace", call("POST", refresh_path(id, true), "The server is starting over.")))
         ])
         Row.Buttons([
             // A new name makes this page about nothing, so it closes.

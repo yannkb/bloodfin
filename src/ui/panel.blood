@@ -204,13 +204,13 @@ fn switch_view(mut v: ui.View<Msg>, label: str, on: bool, move flip: Msg) {
 
 // ---------------------------------------------------------------- values
 
-/// How many lines `text` takes in `w` points, about.
-fn lines_in(mut v: ui.View<Msg>, text: str, size: f32, w: f32) -> f32 { std.num.max<f32>((v.measure_text(text, ui.Font.sized(size, ui.FACE_REGULAR)) / std.num.max<f32>(w - 12.0, 60.0)).ceil(), 1.0) }
+/// How many lines a note takes in `w` points, about.
+fn lines_in(mut v: ui.View<Msg>, text: str, w: f32) -> f32 { std.num.max<f32>((v.measure_text(text, ui.Font.sized(12.0, ui.FACE_REGULAR)) / std.num.max<f32>(w - 12.0, 60.0)).ceil(), 1.0) }
 
 /// A value with what changes it. Answers how high the row is, about.
 fn edit_row(mut v: ui.View<Msg>, s: State, e: Edit, i: u64, w: f32, y: f32) -> f32 {
     let room: f32 = match e.input { .Switch { .. } => 60.0, .Pick { .. } => 260.0, .Long(_) => 80.0, _ => FIELD_W + 20.0 }
-    let h: f32 = 22.0 + 18.0 + (if e.note.is_empty() { 0.0 } else { lines_in(mut v, e.note, 12.0, w - 28.0 - room) * line_h(12.0) })
+    let h: f32 = 22.0 + 18.0 + (if e.note.is_empty() { 0.0 } else { lines_in(mut v, e.note, w - 28.0 - room) * line_h(12.0) })
     v.row_ix(i, ui.Box { min_h: 44.0, gap: 16.0, align: .Center, pad: ui.Insets.xy(14.0, 7.0) }) { mut v =>
         v.col("words", ui.Box { gap: 1.0 }) { mut v =>
             para(mut v, "label", e.label, 13.0, ui.FACE_REGULAR, TEXT)
@@ -318,7 +318,7 @@ fn loose(mut v: ui.View<Msg>, s: State, mut want: Wants, r: Row, i: u64, w: f32,
         }
         .Note(text) => {
             v.row_ix(i, ui.Box { pad: ui.Insets { left: 2.0, right: 2.0, top: 6.0, bottom: 8.0 } }) { mut v => para(mut v, "text", text, 12.0, ui.FACE_REGULAR, MUTED) }
-            y + 14.0 + lines_in(mut v, text, 12.0, w) * line_h(12.0)
+            y + 14.0 + lines_in(mut v, text, w) * line_h(12.0)
         }
         .Tiles(all) => {
             if all.is_empty() { return y }

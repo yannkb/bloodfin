@@ -50,9 +50,7 @@ pub struct Policy {
     enable_collection_management: bool = false
     enable_subtitle_management: bool = false
     enable_lyric_management: bool = false
-    enable_live_tv_access: bool = true
     enable_live_tv_management: bool = false
-    enable_remote_control_of_other_users: bool = false
     sync_play_access: str = "None"
 }
 
@@ -63,13 +61,7 @@ pub fn Policy.records(p: Policy) -> bool { p.is_administrator || p.enable_live_t
 
 /// What a user chose for all their devices.
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
-pub struct Wishes {
-    my_media_excludes: Vec<str> = []
-    latest_items_excludes: Vec<str> = []
-    hide_played_in_latest: bool = true
-    remember_audio_selections: bool = true
-    remember_subtitle_selections: bool = true
-}
+pub struct Wishes { latest_items_excludes: Vec<str> = [] }
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
 pub struct Login { user: User, access_token: str }
