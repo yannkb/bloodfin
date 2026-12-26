@@ -69,7 +69,7 @@ For a Mac with Apple silicon and macOS 15 or later.
 
 ## Build it yourself
 
-It needs macOS 15, Blood 0.0.19 and Homebrew's mpv (`brew install mpv`), which the app uses in place and
+It needs macOS 15, Blood 0.0.24 and Homebrew's mpv (`brew install mpv`), which the app uses in place and
 doesn't contain. Only built and tested on Apple silicon.
 
 ```sh

@@ -47,19 +47,14 @@ static MPRemoteCommandHandlerStatus press(int32_t key, double value) {
 
 static bool out_of_window; // from the start of entering full screen to the end of leaving it
 
-// The window has an empty toolbar, for a title bar as tall as our own bar. macOS would keep it on screen
-// in full screen, over our bar and the top of the film.
+// The toolkit takes the window's empty toolbar away in full screen by itself.
 static void follow_fullscreen(void) {
     NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
-    [c addObserverForName:NSWindowWillEnterFullScreenNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        out_of_window = true;
-        ((NSWindow *)n.object).toolbar.visible = NO;
-    }];
+    [c addObserverForName:NSWindowWillEnterFullScreenNotification object:nil queue:nil usingBlock:^(NSNotification *n) { out_of_window = true; }];
     // The second is the toolkit's own, for when macOS gives up on the way in.
     for (NSNotificationName name in @[ NSWindowDidExitFullScreenNotification, @"BloodUiWindowDidFailToEnterFullScreenNotification" ])
         [c addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
             out_of_window = false;
-            ((NSWindow *)n.object).toolbar.visible = YES; // any earlier, and macOS puts back what it was on entering
             jf_wake();
         }];
 }
