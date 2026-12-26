@@ -242,6 +242,8 @@ pub struct Player {
     asks: bool = false
     /// Where the stream last broke off and was picked up again by itself.
     broke_at: f64 = -1.0
+    /// Something about it couldn't be had, as the server was out of reach, and is asked for once that answers again.
+    missed: bool = false
     busy_since: Option<u64> = .None
     controls_until: u64 = 0
     report_at: u64 = 0
@@ -477,6 +479,7 @@ fn Item.keeps_place(i: Item) -> bool { !i.is("Audio") && !i.is("TvChannel") }
 
 /// Asks for what else is worth knowing about a title that starts to play.
 fn State.about(mut s: State, item: Item) {
+    s.player.missed = false
     if item.is("TvChannel") { return }
     if s.queue.is_list() { s.neighbours() } else if !s.in_party() { s.ask_around(item, item.id) }
     if item.is_music() {
@@ -1049,6 +1052,7 @@ fn State.on_report(mut s: State, status: i32) {
     if r.kind == .Start && heard { s.say_last_words() }
     // A stop makes the server think that nothing plays here, even when it was about another title.
     if r.kind == .Stop && heard && s.reports.is_empty() { s.report_soon() }
+    if heard && s.player.missed && s.player.is_open() { let i = s.player.item.clone(); s.about(i) }
 }
 
 /// The server took a report about a title, or perhaps did, and may say so from now on.

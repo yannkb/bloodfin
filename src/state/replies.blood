@@ -359,7 +359,8 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         .PeerQueue => s.on_no_peer_queue(id)
         // Opened again, the menu asks once more.
         .Found(page) | .Spoken(page) => if s.page_index(page) is .Some(ix) { s.pages[ix].asked_found = false }
+        .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) => if status < 0 || status == 503 { s.player.missed = true }
         // Extras: the page works without them.
-        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Ignored => {}
+        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Me | .Wishes | .People | .Greeting | .Ignored => {}
     }
 }

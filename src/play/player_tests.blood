@@ -131,6 +131,22 @@ fn episode_two() -> State {
     s
 }
 
+test "what couldn't be learnt about an episode while the server was away is asked for again" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([episode_json(2, 0)], 1))
+    act(mut s, .Play { id: "e2", resume: true })
+    assert answer(mut s, "/UserItems/e2/UserData", 200, left_json(0)) && answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert answer(mut s, "adjacentTo=e2", -1001, "") && answer(mut s, "/MediaSegments/e2", 503, "") && answer(mut s, "/Items/e2?", 404, "")
+    start_film(mut s, 1800.0)
+    assert answer(mut s, "/MediaSegments/e2", 500, "")
+    assert answer(mut s, "adjacentTo=e2", 200, list_json([episode_json(2, 0), episode_json(3, 0)], 2)) && s.player.next is .Some(n) && n.id == "e3"
+    // What it refuses it would refuse again.
+    plays_at(mut s, 100.0)
+    s.on_news(.Flag { name: "pause", value: true })
+    hear_reports(mut s)
+    assert waiting(s, "/MediaSegments/e2") == 0 && waiting(s, "adjacentTo=e2") == 0
+}
+
 test "the end of an episode starts the next" {
     let s = episode_two()
     assert answer(mut s, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Intro\",\"StartTicks\":0,\"EndTicks\":900000000},{\"Type\":\"Outro\",\"StartTicks\":17000000000,\"EndTicks\":18000000000}]}")
