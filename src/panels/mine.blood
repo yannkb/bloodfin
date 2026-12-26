@@ -61,8 +61,8 @@ const HOME_PARTS: [(str, str); 9] = [
 
 /// What the home screen shows in which order: the user's choice from any Jellyfin app, else this app's.
 pub fn State.home_parts(s: State) -> Vec<str> {
-    if s.home_choice.is_empty() { return ["resume", "resumeaudio", "nextup", "livetv", "latestmedia", "smalllibrarytiles"] }
-    s.home_choice.clone()
+    if s.home_choice is .Some(all) && !all.is_empty() { return all.clone() }
+    ["resume", "resumeaudio", "nextup", "livetv", "latestmedia", "smalllibrarytiles"]
 }
 
 /// The same from the user's preferences on the server, "" standing for a place left to the default.

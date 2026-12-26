@@ -40,8 +40,10 @@ fn State.load_home(mut s: State) {
     s.home.stale = false
     let top = s.top()
     s.pages[top].error = ""
+    if s.me.id.is_empty() { s.send(.Me, Request.me()) }
+    if s.home_choice.is_none() { s.send(.Wishes, Request.wishes(s.uid())) }
     s.send(.Views, Request.views(s.uid()))
-    let _ = s.ask_shelves(0, s.home_shelves(), false, true)
+    s.ask_shelves(0, s.home_shelves(), false, true)
 }
 
 fn State.go_search(mut s: State) {
@@ -254,27 +256,45 @@ fn list_of(i: Item) -> Option<Filter> {
     }
 }
 
+/// Fetches everything about the title of a page. Its shelves only follow when something may have joined or left them.
 fn State.load_detail(mut s: State, ix: u64) {
     let uid = s.uid()
     let key = s.pages[ix].key
     let item = s.pages[ix].item.clone()
+    let anew = s.pages[ix].outdated
     if s.pages[ix].has_list() { s.load_grid(ix, 0, true) }
     s.pages[ix].stale = false
+    s.pages[ix].outdated = false
     s.pages[ix].error = ""
     s.pages[ix].loading = !s.pages[ix].full
     s.send(.Item(key), if item.is_program() { Request.get("/LiveTv/Programs/${item.id}", [("userId", uid.clone())]) } else { Request.item(uid, item.id) })
     let main = s.pages[ix].main.id.clone()
     if !main.is_empty() { s.send(.Version { page: key, id: main.clone() }, Request.item(uid, main)) }
-    let _ = s.ask_shelves(key, s.title_shelves(item), false, false)
+    s.ask_shelves(key, s.title_shelves(item), false, anew)
     if item.is("Series") {
         s.send(.SeriesNext(key), Request.next_in(uid, item.id))
         s.send(.Seasons(key), Request.seasons(uid, item.id))
-        let season = s.pages[ix].season.clone()
-        if !season.is_empty() { s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(uid, item.id, season)) }
+        if !s.pages[ix].season.is_empty() { s.ask_episodes(ix, item.id) }
     } else if item.is("Episode") && item.series_id is .Some(series) && item.season_id is .Some(season) {
         s.pages[ix].season = season.clone()
-        s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(uid, series, season))
+        s.ask_episodes(ix, series)
     }
+}
+
+/// Asks for the episodes of the page's season. Those that are there stay meanwhile.
+fn State.ask_episodes(mut s: State, ix: u64, series: str) {
+    let (key, season) = (s.pages[ix].key, s.pages[ix].season.clone())
+    s.pages[ix].list_error = ""
+    s.send(.Episodes { page: key, season: season.clone() }, Request.episodes(s.uid(), series, season))
+}
+
+/// They couldn't be had. In their place the page of a show says why.
+fn State.fail_episodes(mut s: State, page: u64, season: str, why: str) {
+    let .Some(ix) = s.page_index(page) else { return }
+    if s.pages[ix].season != season { return }
+    s.pages[ix].loading = false
+    s.pages[ix].list_error = why.clone()
+    if ix == s.top() && (!s.pages[ix].episodes.is_empty() || !s.pages[ix].item.is("Series")) { s.toast(why) }
 }
 
 /// Each version of a title is one of its own for the server, with its own place. The page becomes that of the one
@@ -320,12 +340,11 @@ fn State.versions_of(s: State, id: str) -> Vec<str> {
 }
 
 fn State.show_season(mut s: State, ix: u64, season: str) {
-    let key = s.pages[ix].key
     s.pages[ix].season = season.clone()
     s.pages[ix].episodes = []
     s.pages[ix].loading = true
-    let request = Request.episodes(s.uid(), s.pages[ix].item.id, season)
-    s.send(.Episodes { page: key, season: season.clone() }, move request)
+    let show = s.pages[ix].item.id.clone()
+    s.ask_episodes(ix, show)
 }
 
 /// Opens the page about what plays at one of its sides. The same button closes it.
@@ -405,7 +424,8 @@ fn State.reload(mut s: State) {
     match s.page().kind {
         .Grid => if is_list(s.page().side) { s.restart_grid() } else { s.load_page(s.top()) }
         .Search => s.ask_search()
-        .Home | .Detail | .Panel => s.refresh()
+        .Detail => s.refresh_lists()
+        .Home | .Panel => s.refresh()
         .Playing => {}
     }
 }
@@ -413,22 +433,24 @@ fn State.reload(mut s: State) {
 /// Asks for what the search box says. Only the newest question matters.
 fn State.ask_search(mut s: State) {
     s.search.ask_at = .None
+    s.forget { _, t => t is .Search { .. } }
+    s.search.fresh = []
+    for p in mut s.pages { if p.kind == .Search { p.error = "" } }
     let text = s.search.text.trim()
     if text.is_empty() {
         s.search.shelves = []
         s.search.answered = ""
         return
     }
-    s.forget { t => t is .Search { .. } }
-    for p in mut s.pages { if p.kind == .Search { p.error = "" } }
-    s.search.fresh = []
     for path in ["/Items", "/Artists", "/Persons"] { s.send(.Search { text: text.clone(), path: path.clone() }, Request.search(s.uid(), text, path)) }
 }
 
 fn State.on_search(mut s: State, text: str, path: str, move found: Vec<Item>) {
-    // Titles make the old results go. Artists and people join in, whenever they come.
+    // Titles make the old results go. Artists and people join in, whenever they come, but not those of another question.
     if path != "/Items" {
-        if s.search.answered == text { put_shelf(mut s.search.shelves, path, move found) } else { put_shelf(mut s.search.fresh, path, move found) }
+        let waits = s.search.answered != text
+        s.tags.for_each { _, t => if t is .Search { path: other, .. } && other == "/Items" { waits = true } }
+        if waits { put_shelf(mut s.search.fresh, path, move found) } else { put_shelf(mut s.search.shelves, path, move found) }
         return
     }
     let all = std.mem.take(mut s.search.fresh)
@@ -472,17 +494,41 @@ fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
     }
 }
 
+/// Sends a mark, once the one before it about the same is answered: side by side they might reach the server the other way round.
+fn State.send_mark(mut s: State, move before: Vec<str>, on: bool, move request: Request) {
+    let waits = false
+    s.tags.for_each { _, t => if t is .Marked { path, .. } && path == request.path { waits = true } }
+    if waits { s.held.push(Held { request: move request, before: move before, on }) } else { s.send(.Marked { path: request.path.clone(), before: move before, on }, move request) }
+}
+
+/// The request to `path` is answered. Sends the next one to it.
+fn State.next_mark(mut s: State, path: str) {
+    for n in 0..s.held.len() {
+        if s.held[n].request.path != path { continue }
+        let h = s.held[n].clone()
+        let _ = try s.held.remove(n)
+        s.send_mark(h.before.clone(), h.on, h.request.clone())
+        return
+    }
+}
+
+/// A mark is answered. Once all are, what shows is fetched again: before that it would take back those to come.
+fn State.after_mark(mut s: State) {
+    let more = false
+    s.tags.for_each { _, t => if t is .Marked { .. } { more = true } }
+    if !more { s.refresh() }
+}
+
 fn State.mark_played(mut s: State, id: str, on: bool) {
     s.each_copy(id) { mut d =>
         d.played = on
         d.playback_position_ticks = 0
-        if on { d.unplayed_item_count = .None }
     }
     // Marking a series covers its episodes.
     for p in mut s.pages { if p.item.id == id && p.item.is("Series") { for i in mut p.episodes { i.user_data.played = on } } }
 }
 
-/// Takes a title out of everything that shows it. A page about it closes.
+/// Takes a title out of everything that shows it. Pages about it close.
 fn State.drop_item(mut s: State, id: str) {
     for p in mut s.pages {
         let n = p.items.len()
@@ -496,7 +542,12 @@ fn State.drop_item(mut s: State, id: str) {
     for x in mut s.search.shelves { x.items = without(x.items, id) }
     s.photos.items = without(s.photos.items, id)
     if s.photos.at >= s.photos.items.len() { s.photos.at = 0 }
-    while s.pages.len() > 1 && s.page().kind == .Detail && s.page().item.id == id { s.pages.truncate(s.pages.len() - 1) }
+    let n = s.pages.len()
+    while n > 0 {
+        n -= 1
+        if s.pages[n].kind == .Detail && s.pages[n].item.id == id { let _ = try s.pages.remove(n) }
+    }
+    if s.pages.is_empty() { s.go_home() }
 }
 
 fn without(items: Vec<Item>, id: str) -> Vec<Item> { [i.clone() for i in items if i.id != id] }

@@ -27,6 +27,22 @@ test "conditions that contradict each other don't go together" {
     assert f.has("isHd", "false") && !f.has("isHd", "true")
     f.toggle("isHd", "false")
     assert f.only.len() == 2
+    // Something watched isn't in progress to the server, something unwatched may be.
+    let g = Filter {}
+    for (value, left) in [("IsPlayed", "IsPlayed"), ("IsResumable", "IsResumable"), ("IsUnplayed", "IsResumable IsUnplayed"), ("IsPlayed", "IsPlayed")] {
+        g.toggle("filters", value)
+        assert std.text.join([v.clone() for (_, v) in g.only], " ") == left
+    }
+}
+
+test "a chosen condition replaces what the list has by itself" {
+    let all = side_filter(Item { id: "lib", kind: "CollectionFolder", collection_type: .Some("tvshows") }, "episodes")
+    assert asks(all).contains("isMissing=false")
+    all.toggle("isMissing", "true")
+    assert asks(all).contains("isMissing=true") && !asks(all).contains("isMissing=false")
+    // One that hasn't been on yet has no file either.
+    all.only = [("isUnaired", "true")]
+    assert asks(all).contains("isUnaired=true") && !asks(all).contains("isMissing")
 }
 
 test "orders start with what one wants to see first" {
@@ -365,4 +381,64 @@ test "genres of music ask for no wide pictures" {
     let s = signed_in()
     s.open_library(Item { id: "lib", name: "Music", kind: "CollectionFolder", collection_type: .Some("music") }, "genres")
     assert waiting(s, "/Genres?") == 1 && waiting(s, "imageTypes=Backdrop") == 0
+}
+
+test "an episode is listed under the day it is on, wherever this Mac is" {
+    for (zone, first, second) in [(-36000i64, "Today", "Tomorrow"), (0, "Today", "Tomorrow"), (46800, "Yesterday", "Today")] {
+        let s = signed_in()
+        s.wall = unix("2026-12-23T20:00:00Z")
+        s.zone = zone
+        s.open_library(Item { id: "lib", name: "Shows", kind: "CollectionFolder", collection_type: .Some("tvshows") }, "upcoming")
+        // The server knows the day, at midnight, and not the time.
+        let all: Vec<str> = [episode_json(1, 0).replace("\"UserData\"", "\"PremiereDate\":\"2026-12-23T00:00:00.0000000Z\",\"UserData\""), episode_json(2, 0).replace("\"UserData\"", "\"PremiereDate\":\"2026-12-24T00:00:00.0000000Z\",\"UserData\"")]
+        assert answer(mut s, "/Shows/Upcoming", 200, list_json(all, 2))
+        assert [g.title.clone() for g in s.page().groups] == [first.clone(), second.clone()]
+    }
+}
+
+test "the first song of a record with two discs says which it is on" {
+    let s = signed_in()
+    let song = Item { id: "a", kind: "Audio", index_number: .Some(1), parent_index_number: .Some(1) }
+    let two: Vec<Item> = [song.clone(), Item { id: "b", parent_index_number: .Some(2), ..song.clone() }]
+    let _ = s.push_page(Page { kind: .Detail, item: Item { id: "r", kind: "MusicAlbum" }, items: two.clone() })
+    assert [s.row_number(two[n], n) for n in 0u64..2] == ["1·1", "2·1"]
+    let ix = s.top()
+    s.pages[ix].items = [song.clone()]
+    assert s.row_number(song, 0) == "1"
+}
+
+test "what is on now says on which channel" {
+    let s = signed_in()
+    s.views = [Item { id: "tv", name: "TV", kind: "UserView", collection_type: .Some("livetv") }]
+    for w in s.home_shelves() { if w.key == "onnow" { assert w.request.path.contains("fields=ChannelInfo") } }
+    assert [w.key.clone() for w in s.home_shelves()].contains("onnow")
+}
+
+test "lists of lists ask how much is in each" {
+    for (kind, side) in [("music", "playlists"), ("movies", "collections"), ("homevideos", "photoalbums"), ("homevideos", "folders")] { assert side_asks(kind, side).contains("fields=ChildCount") }
+    // Others don't say it, and it costs the server a look into each.
+    for (kind, side) in [("movies", "movies"), ("tvshows", "series"), ("music", "albums"), ("music", "songs")] { assert !side_asks(kind, side).contains("ChildCount") }
+}
+
+fn side_asks(kind: str, side: str) -> str { asks(side_filter(Item { id: "lib", kind: "CollectionFolder", collection_type: .Some(kind.clone()) }, side)) }
+
+test "what may be replaced is asked only where the server does it" {
+    let s = signed_in()
+    let full = "metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata"
+    // It passes over the other two when it only looks for what is new.
+    for (mode, blanks, asks) in [(0u64, 1u64, "metadataRefreshMode=Default&imageRefreshMode=Default&replaceAllMetadata=false"), (1, 3, "$full=false&replaceAllImages=true&regenerateTrickplay=true"), (2, 3, "$full=true&replaceAllImages=true&regenerateTrickplay=true")] {
+        act(mut s, refresh_question([film("m")]))
+        for n in 1u64..3 { s.on_blank(n, "true") }
+        if s.question is .Some(q) && q.blanks[0].kind is .Pick(of) { let at = of[mode].0.clone(); s.on_blank(0, at) }
+        let .Some(q) = s.question else { assert false; return }
+        assert count_shown(q) == blanks
+        act(mut s, .Answer)
+        assert sent(s, "/Items/m/Refresh") == "POST http://srv/Items/m/Refresh?$asks "
+    }
+}
+
+fn count_shown(q: Question) -> u64 {
+    let n: u64 = 0
+    for k in 0..q.blanks.len() { if q.shows(k) { n += 1 } }
+    n
 }

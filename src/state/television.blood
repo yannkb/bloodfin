@@ -135,13 +135,14 @@ fn State.load_timers(mut s: State, ix: u64) {
     s.send(.Repeats(key), Request.get("/LiveTv/SeriesTimers", [("sortBy", "SortName")]))
 }
 
-fn State.on_timers(mut s: State, page: u64, repeats: bool, body: [u8]) {
-    let .Some(ix) = s.page_index(page) else { return }
+/// False when the answer can't be read.
+fn State.on_timers(mut s: State, page: u64, repeats: bool, body: [u8]) -> bool {
+    let .Some(ix) = s.page_index(page) else { return true }
+    let .Some(r) = decoded<Timers>(body) else { return false }
     s.pages[ix].loading = false
-    let .Some(r) = decoded<Timers>(body) else { return }
-    if repeats { s.pages[ix].repeats = r.items.clone(); return }
     // One of a series that is left out shows as cancelled, so it can be put back.
-    s.pages[ix].timers = r.items.clone()
+    if repeats { s.pages[ix].repeats = r.items.clone() } else { s.pages[ix].timers = r.items.clone() }
+    true
 }
 
 /// What is to be recorded, by day, and the series.
@@ -218,8 +219,10 @@ const WEEKDAYS: [str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday"
 const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 /// `Today`, `Tomorrow` or `Friday, 25 Dec`.
-pub fn State.day_text(s: State, at: i64) -> str {
-    let day = (at + s.zone) / 86400
+pub fn State.day_text(s: State, at: i64) -> str { s.day_name((at + s.zone) / 86400) }
+
+/// The same for a day, counted since 1970.
+fn State.day_name(s: State, day: i64) -> str {
     let today = (s.wall + s.zone) / 86400
     if day == today { return "Today" }
     if day == today + 1 { return "Tomorrow" }

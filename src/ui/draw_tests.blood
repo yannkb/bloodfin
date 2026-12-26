@@ -89,3 +89,46 @@ test "a line without words has a name too" {
         assert n == 2
     }
 }
+
+/// Whether one of the texts of a frame has `part` in it.
+fn says(all: Vec<str>, part: str) -> bool { all.any(|x| x.contains(part)) }
+
+test "the page of a show says what it can and what it can't show" {
+    provide { ui.WindowHost } {
+        let s = at_a_show()
+        assert answer(mut s, "/Items/s?", 200, show_json(4)) && answer(mut s, "/Seasons", 200, TWO_SEASONS)
+        assert says(drawn(s.clone(), 1000.0, 900.0), "4 unwatched")
+        let fails = s.clone()
+        assert answer(mut fails, "seasonId=s1", -1001, "")
+        let all = drawn(move fails, 1000.0, 900.0)
+        assert says(all, "The episodes couldn't be loaded. The server took too long to answer.") && all.contains("Try Again")
+        // The plot without the marks of the page it comes from.
+        assert answer(mut s, "seasonId=s1", 200, list_json([episode_json(1, 0).replace("\"UserData\"", "\"Overview\":\"A <i>storm</i> comes.\",\"UserData\"")], 1))
+        let some = drawn(s.clone(), 1000.0, 900.0)
+        assert some.contains("A storm comes.") && !some.contains("Try Again")
+        // Marked as watched it has none left, although the number is kept for whoever takes that back.
+        act(mut s, .SetPlayed { id: "s", on: true })
+        assert !says(drawn(move s, 1000.0, 900.0), "4 unwatched")
+    }
+}
+
+test "a photo album that was found shows" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.search = Search { text: "har", answered: "har", shelves: [Shelf { key: "/Items", items: [Item { id: "a", name: "Harbour", kind: "PhotoAlbum" }] }] }
+        let _ = s.push_page(Page { kind: .Search })
+        assert drawn(move s, 1000.0, 700.0).contains("Harbour")
+    }
+}
+
+test "the show of an episode has a name to click on" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        let _ = s.push_page(Page { kind: .Detail, full: true, item: Item { id: "e", name: "Pilot", kind: "Episode", series_id: .Some("s"), series_name: .Some("Harbour Lights") } })
+        // Once as the text and once for VoiceOver.
+        let all = drawn(move s, 1000.0, 700.0)
+        let n: u64 = 0
+        for x in all { if x == "Harbour Lights" { n += 1 } }
+        assert n == 2
+    }
+}

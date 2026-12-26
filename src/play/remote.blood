@@ -303,7 +303,7 @@ fn State.command_there(mut s: State, name: str, args: Vec<(str, str)>) {
 
 /// Looks soon at what came of it. What is asked for already may be from before it.
 fn State.look_soon(mut s: State) {
-    s.forget { t => t is .Peers }
+    s.forget { _, t => t is .Peers }
     s.remote.ask_at = .Some(s.now + SECOND / 3)
 }
 

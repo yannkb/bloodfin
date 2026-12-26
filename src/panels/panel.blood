@@ -592,7 +592,7 @@ pub struct Question {
     leaves: bool = false
 }
 
-/// `only` shows it while the first blank holds that.
+/// `only` shows it while what the first blank holds has that in it, such as `{1}`.
 pub struct Blank { label: str, hint: str = "", value: str = "", kind: BlankKind = .Text, only: str = "" }
 
 pub enum BlankKind {
@@ -605,6 +605,9 @@ pub enum BlankKind {
 
 /// The folders in one on the server.
 pub struct Folders { at: str = "", list: Vec<str> = [], loading: bool = false, error: str = "" }
+
+/// Whether a blank matters, after what the first one holds.
+pub fn Question.shows(q: Question, n: u64) -> bool { q.blanks[n].only.is_empty() || q.blanks[0].value.contains(q.blanks[n].only) }
 
 fn ask(title: str, text: str, label: str, move then: Msg) -> Msg { Msg.Ask(Question { title: title.clone(), text: text.clone(), label: label.clone(), then: [move then] }) }
 

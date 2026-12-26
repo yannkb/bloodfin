@@ -230,7 +230,7 @@ fn State.row_number(s: State, i: Item, n: u64) -> str {
     let p = s.page()
     if p.kind != .Detail || !p.item.is("MusicAlbum") { return "" }
     let track = i.index_number ?? (n + 1).to_i64()
-    if (i.parent_index_number ?? 1) > 1 || (n > 0 && (p.items[p.items.len() - 1].parent_index_number ?? 1) > 1) { "${i.parent_index_number ?? 1}·$track" } else { "$track" }
+    if (i.parent_index_number ?? 1) > 1 || (!p.items.is_empty() && (p.items[p.items.len() - 1].parent_index_number ?? 1) > 1) { "${i.parent_index_number ?? 1}·$track" } else { "$track" }
 }
 
 /// One title of a list on a line: its picture or number, its names, what is known about it, and its menu.

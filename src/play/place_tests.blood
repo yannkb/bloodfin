@@ -81,7 +81,7 @@ test "a heart and a collection mean the film, a playlist the version" {
     // Refused, the heart goes out again, though the page shows another version.
     act(mut s, .SetFavorite { id: "m", on: true })
     assert acts_on(s, s.page().item) == "heart m false, playlist b, collection m"
-    assert answer(mut s, "/UserFavoriteItems/m", 500, "")
+    assert answer(mut s, "/UserFavoriteItems/m", 500, "") && answer(mut s, "/UserFavoriteItems/b", 500, "")
     assert answer(mut s, "/Items/b?", 200, two_json("b", "b", 0)) && answer(mut s, "/Items/m?", 200, two_json("m", "b", 0))
     assert s.page().item.id == "b" && acts_on(s, s.page().item) == "heart m true, playlist b, collection m"
     // Split, they are two films.
@@ -461,6 +461,25 @@ test "a marked film is over for the server as well" {
         // Someone who goes on elsewhere is left alone.
         assert answer(mut s, "/UserItems/m/UserData", 200, user_data_json(30000000000, on)) && waiting(s, "/Sessions/Playing/Stopped") == 0 && s.prefs.last_words.is_empty()
     }
+}
+
+test "of two marks of a film the second is what the server hears in the end" {
+    for on in [true, false] {
+        let s = unheard()
+        s.outbox = []
+        for x in [!on, on] { act(mut s, .SetPlayed { id: "m", on: x }) }
+        // The stop from before both is heard meanwhile.
+        assert s.is_marking(s.prefs.last_words[0].body)
+        assert answer(mut s, "/UserPlayedItems/m", 200, "{}") && s.is_marking(s.prefs.last_words[0].body)
+        assert answer(mut s, "/UserPlayedItems/m", 200, "{}") && !s.is_marking(s.prefs.last_words[0].body)
+        assert s.prefs.last_words[0].own == [Spot { ticks: 0, played: on }] && is_at_start(s, "m")
+    }
+    // The second one, which waits, knows of a stop that came after the first.
+    let s = unheard()
+    act(mut s, .SetPlayed { id: "m", on: true })
+    s.prefs.last_words.push(LastWord { body: "newer", ..s.prefs.last_words[0].clone() })
+    act(mut s, .SetPlayed { id: "m", on: false })
+    assert waiting(s, "/UserPlayedItems/m") == 1 && s.is_marking("newer")
 }
 
 test "what waits behind a slow report doesn't undo a mark" {

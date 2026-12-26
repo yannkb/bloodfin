@@ -459,7 +459,7 @@ fn question(mut v: ui.View<Msg>, s: State) {
                 para(mut v, "title", q.title, 16.0, ui.FACE_SEMIBOLD, TEXT)
                 if !q.text.is_empty() { para(mut v, "text", folded(short(q.text, 600), 52), 13.0, ui.FACE_REGULAR, MUTED) }
             }
-            for n in 0..q.blanks.len() { if q.blanks[n].only.is_empty() || q.blanks[n].only == q.blanks[0].value { blank_view(mut v, s, q.blanks[n], n) } }
+            for n in 0..q.blanks.len() { if q.shows(n) { blank_view(mut v, s, q.blanks[n], n) } }
             v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
                 button(mut v, "no", .Plain, "", "Cancel", .Dismiss)
                 if q.bad { bad_button(mut v, "yes", q.label, .Answer) } else { button(mut v, "yes", .Primary, "", q.label, .Answer) }

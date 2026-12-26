@@ -15,14 +15,33 @@ fn State.send(mut s: State, move tag: Tag, move request: Request) {
     s.outbox.push(.Http { id, url: move url, request: move request, token: move token })
 }
 
-/// Calls off the requests under way that `is_one` picks.
-fn State.forget(mut s: State, is_one: |Tag| -> bool) {
+/// Calls off the requests under way that `is_one` picks, by number and purpose.
+fn State.forget(mut s: State, is_one: |u64, Tag| -> bool) {
     let old: Vec<u64> = []
-    s.tags.for_each { id, tag => if is_one(tag) { old.push(id) } }
+    s.tags.for_each { id, tag => if is_one(id, tag) { old.push(id) } }
     for id in old {
         let _ = s.tags.remove(id)
         s.outbox.push(.Cancel(id))
     }
+}
+
+/// What it asks, for questions that may be asked once more before the answer is here.
+fn Tag.question(t: Tag) -> str {
+    match t {
+        .Views => "views", .Me => "me", .Wishes => "wishes", .Peers => "peers", .Circles => "circles", .PinMade => "pin"
+        .Shelf { page, key } => "shelf $page $key"
+        .Upcoming(page) => "upcoming $page", .Advice(page) => "advice $page", .Timers(page) => "timers $page", .Repeats(page) => "repeats $page"
+        .Item(page) => "item $page", .Version { page, id } => "version $page $id", .Seasons(page) => "seasons $page", .Episodes { page, season } => "episodes $page $season", .SeriesNext(page) => "next $page"
+        _ => ""
+    }
+}
+
+/// Whether the same was asked again after request `id`.
+fn State.is_asked_anew(s: State, id: u64, tag: Tag) -> bool {
+    let what = tag.question()
+    let anew = false
+    if !what.is_empty() { s.tags.for_each { n, t => if n > id && t.question() == what { anew = true } } }
+    anew
 }
 
 /// What went wrong, for a status that is not a success: an HTTP one, a negative `NSURLError` or `UNREADABLE`.
@@ -72,9 +91,14 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         if !asks { s.send(.Me, Request.me()) }
     }
     if status < 200 || status >= 300 {
-        s.on_failure(id, move tag, status, reason(status, body))
+        if tag is .Marked { path, .. } { s.next_mark(path) }
+        // Whoever asked the same again gets an answer to that.
+        if !s.is_asked_anew(id, tag) { s.on_failure(id, move tag, status, reason(status, body)) }
         return
     }
+    // The answer to an older question would put back what was.
+    let what = tag.question()
+    if !what.is_empty() { s.forget { n, t => n < id && t.question() == what } }
     match move tag {
         .Server(url) => {
             s.form.busy = false
@@ -108,8 +132,8 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             s.form.quick = q.clone()
             s.form.stage = .Quick
         }
-        // A slow server can have two checks to answer. Only the first yes signs in.
-        .QuickCheck => if decoded<QuickConnect>(body) is .Some(q) && q.authenticated && s.form.stage == .Quick && !s.form.busy {
+        // A slow server can have two checks to answer. Only the first yes signs in, and only about the code that shows.
+        .QuickCheck(secret) => if decoded<QuickConnect>(body) is .Some(q) && q.authenticated && s.form.stage == .Quick && s.form.quick.secret == secret && !s.form.busy {
             s.form.busy = true
             let request = Request.quick_login(s.form.quick.secret)
             s.send(.SignIn, move request)
@@ -120,7 +144,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             s.home.loaded = true
             // Another page may show by now, or only the tabs were asked for. The home page then asks again.
             if s.page().kind != .Home { s.home.stale = true; return }
-            let _ = s.ask_shelves(0, s.home_shelves(), true, true)
+            s.ask_shelves(0, s.home_shelves(), true, true)
         }
         .Shelf { page, key } => if !s.on_shelf(page, key, body) { s.on_failure(id, .Shelf { page, key }, UNREADABLE, problem(UNREADABLE)) }
         .Upcoming(page) => s.on_upcoming(page, body)
@@ -129,8 +153,8 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Spoken(page) => if s.page_index(page) is .Some(ix) && decoded<Spoken>(body) is .Some(f) { s.pages[ix].spoken = f.clone() }
         .Channels(page) => if !s.on_channels(id, page, body) { s.on_failure(id, .Channels(page), UNREADABLE, problem(UNREADABLE)) }
         .Listings(page) => s.on_listings(id, page, body)
-        .Timers(page) => s.on_timers(page, false, body)
-        .Repeats(page) => s.on_timers(page, true, body)
+        .Timers(page) => if !s.on_timers(page, false, body) { s.on_failure(id, .Timers(page), UNREADABLE, problem(UNREADABLE)) }
+        .Repeats(page) => if !s.on_timers(page, true, body) { s.on_failure(id, .Repeats(page), UNREADABLE, problem(UNREADABLE)) }
         .Defaults { series } => s.on_defaults(series, body)
         .Grid { page } => {
             let .Some(ix) = s.page_index(page) else { return }
@@ -153,7 +177,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let seen = item.user_data
             s.each_copy(item.id) { mut d => d = seen }
             // Some are known only now, such as whether it has extras.
-            let _ = s.ask_shelves(page, s.title_shelves(item), false, false)
+            s.ask_shelves(page, s.title_shelves(item), false, false)
             s.ask_theme(ix)
         }
         // Another may have been chosen since.
@@ -177,6 +201,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             if s.pages[ix].season != season { return }
             let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Episodes { page, season }, UNREADABLE, problem(UNREADABLE)); return }
             s.pages[ix].loading = false
+            s.pages[ix].list_error = ""
             s.pages[ix].episodes = r.items.clone()
         }
         .SeriesNext(page) => {
@@ -193,11 +218,11 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Search { text, path }, UNREADABLE, problem(UNREADABLE)); return }
             s.on_search(text, path, r.items.clone())
         }
-        .Marked { before, on } => { s.back_to_start(before, on); s.refresh() }
+        .Marked { path, before, on } => { s.back_to_start(before, on); s.next_mark(path); s.after_mark() }
         .Me => if decoded<User>(body) is .Some(u) { s.me = u.clone() }
         .Wishes => if decoded<std.json.Value>(body) is .Some(v) {
-            s.home_choice = home_choice(v)
-            for late in [false, true] { let _ = s.ask_shelves(0, s.home_shelves(), late, false) }
+            s.home_choice = .Some(home_choice(v))
+            for late in [false, true] { s.ask_shelves(0, s.home_shelves(), late, false) }
         }
         .People => if decoded<Vec<User>>(body) is .Some(all) { s.form.people = all.clone() }
         .Greeting => if decoded<std.json.Value>(body) is .Some(v) { s.form.message = word(v, "LoginDisclaimer") }
@@ -275,7 +300,7 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
             s.form.busy = false
             s.form.error = if status == 401 || status == 403 { "Quick Connect is turned off on this server." } else { move why }
         }
-        .QuickCheck => if status == 404 && s.form.stage == .Quick {
+        .QuickCheck(secret) => if status == 404 && s.form.stage == .Quick && s.form.quick.secret == secret {
             s.form.stage = .Account
             s.form.error = "The code expired."
         }
@@ -285,15 +310,16 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         }
         .Shelf { page, key } => s.fail_shelf(page, key, status, why)
         .Upcoming(page) => s.fail_page(.Grid, page, why)
-        .Timers(page) => s.fail_page(.Grid, page, why)
+        .Timers(page) | .Repeats(page) => s.fail_page(.Grid, page, why)
         .Grid { page } | .Channels(page) => s.fail_list(id, page, why)
         .Item(page) => s.fail_page(.Detail, page, why)
-        .Episodes { page, .. } => s.fail_page(.Detail, page, why)
+        .Episodes { page, season } => s.fail_episodes(page, season, why)
         .Search { path, .. } => if path == "/Items" { s.fail_page(.Search, 0, why) }
         // What shows it as marked has to be fetched again.
         .Marked { .. } => {
             s.toast(why)
-            s.refresh_lists()
+            for p in mut s.pages { p.outdated = true }
+            s.after_mark()
             // The server may have heard a stop meanwhile, which was kept for the mark.
             s.say_last_words()
         }
@@ -327,9 +353,13 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         // The rest may still arrive.
         .Farewell(left) | .Tuning { left, .. } => s.go_on_farewell(left)
         .Awake => s.on_awake(id, status)
-        .Gathered(_) | .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) | .Listings(_) => s.toast(why)
+        // Something else was started since.
+        .Gathered(how) => if !how.starts() || s.starts == id { s.toast(why) }
+        .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) | .Listings(_) => s.toast(why)
         .PeerQueue => s.on_no_peer_queue(id)
+        // Opened again, the menu asks once more.
+        .Found(page) | .Spoken(page) => if s.page_index(page) is .Some(ix) { s.pages[ix].asked_found = false }
         // Extras: the page works without them.
-        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Found(_) | .Spoken(_) | .Repeats(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Ignored => {}
+        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) | .Me | .Wishes | .People | .Greeting | .Ignored => {}
     }
 }

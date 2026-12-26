@@ -403,10 +403,10 @@ fn shelves(mut v: ui.View<Msg>, s: State, mut want: Wants, all: Vec<Wanted>, hav
 }
 
 /// What a search looks for, in the order it shows.
-const FOUND: [(str, str, Shape); 17] = [
+const FOUND: [(str, str, Shape); 18] = [
     ("Movie", "Movies", .Poster), ("Series", "Shows", .Poster), ("Episode", "Episodes", .Still), ("BoxSet", "Collections", .Poster), ("Person", "People", .Person), ("MusicArtist", "Artists", .Square), ("MusicAlbum", "Albums", .Square)
     ("Audio", "Songs", .Square), ("MusicVideo", "Music Videos", .Still), ("Video", "Videos", .Still), ("Trailer", "Trailers", .Still), ("Playlist", "Playlists", .Square), ("Book", "Books", .Poster), ("AudioBook", "Audiobooks", .Square)
-    ("TvChannel", "Channels", .Still), ("Program", "On Television", .Still), ("Photo", "Photos", .Square),
+    ("TvChannel", "Channels", .Still), ("Program", "On Television", .Still), ("PhotoAlbum", "Photo Albums", .Square), ("Photo", "Photos", .Square),
 ]
 
 fn search_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {

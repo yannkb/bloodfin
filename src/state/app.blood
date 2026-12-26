@@ -169,8 +169,6 @@ pub struct Page {
     /// Its shelves, by their keys, and those the server put together, such as suggestions by reason.
     shelves: Vec<Shelf> = []
     groups: Vec<Shelf> = []
-    /// Shelves on their way.
-    waiting: u64 = 0
 
     // Grid, and the list on a page about one title
     title: str = ""
@@ -235,7 +233,8 @@ pub enum Tag {
     Server(str)
     SignIn
     QuickStart
-    QuickCheck
+    /// Whether the code that goes with this secret was let in.
+    QuickCheck(str)
     Views
     /// A shelf of a page, or of the home page with 0.
     Shelf { page: u64, key: str }
@@ -261,8 +260,8 @@ pub enum Tag {
     SeriesNext(u64)
     /// What was found for a text at one of the places to look.
     Search { text: str, path: str }
-    /// Played or favourite was set. `before` are the last words that are older; see `back_to_start`.
-    Marked { before: Vec<str>, on: bool }
+    /// Played or favourite was set, by the request to `path`. `before` are the last words that are older; see `back_to_start`.
+    Marked { path: str, before: Vec<str>, on: bool }
     Playback(u64)
     /// Where this one, a title or a version of it, was left.
     Place { key: u64, id: str }
@@ -331,6 +330,9 @@ pub enum Tag {
     /// Whether the server has started.
     Awake
 }
+
+/// A mark that waits; see `State.send_mark`.
+pub struct Held { request: Request, before: Vec<str>, on: bool }
 
 /// One request for the outside world.
 pub enum Job {
@@ -560,8 +562,8 @@ pub struct State {
     /// Everyone signed in on this Mac; `session` is one of them.
     accounts: Vec<Session> = []
     me: User = User {}
-    /// The parts of the home screen in the order the user gave them, empty when they gave none.
-    home_choice: Vec<str> = []
+    /// The parts of the home screen in the order the user gave them, empty when they gave none. None until the server has said.
+    home_choice: Option<Vec<str>> = .None
     form: Form = Form {}
     /// What the user has to answer before anything else.
     question: Option<Question> = .None
@@ -614,8 +616,9 @@ pub struct State {
     /// The newest request whose answer starts to play or show something. An older one comes too late: the user has
     /// started something else since.
     starts: u64 = 0
-    /// Requests under way.
+    /// Requests under way, and marks to be sent once the one before them about the same title is answered.
     tags: Map<u64, Tag> = Map.new()
+    held: Vec<Held> = []
     last_id: u64 = 0
     outbox: Vec<Job> = []
 }
@@ -666,8 +669,7 @@ pub fn State.next_tick(s: State) -> Option<u64> {
     if s.quit_by is .Some(q) { at = .Some(std.num.min<u64>(at ?? q, q)) }
     if !s.pages.is_empty() && !s.player.fills() && s.page().panel.again_at is .Some(a) { at = .Some(std.num.min<u64>(at ?? a, a)) }
     for t in s.toasts { at = .Some(std.num.min<u64>(at ?? t.until, t.until)) }
-    let slides = if s.player.fills() { Option<u64>.None } else { s.photos.next_tick(s.now) }
-    for next in [s.player.next_tick(s.now), s.remote.next_tick(s.now), s.wire.next_tick(s.player.fills()), s.party_tick_at(), slides] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
+    for next in [s.player.next_tick(s.now), s.remote.next_tick(s.now), s.wire.next_tick(s.player.fills()), s.party_tick_at(), s.photo_tick_at()] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
     if s.is_fetching() { let soon = s.now + SECOND / 2; at = .Some(std.num.min<u64>(at ?? soon, soon)) }
     at
 }
@@ -727,8 +729,8 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.send(.QuickStart, Request.quick_start())
         }
         .CheckQuick => if s.form.stage == .Quick && !s.form.busy {
-            let request = Request.quick_check(s.form.quick.secret)
-            s.send(.QuickCheck, move request)
+            let secret = s.form.quick.secret.clone()
+            s.send(.QuickCheck(secret.clone()), Request.quick_check(secret))
         }
         .UsePassword => {
             s.form.stage = .Account
@@ -823,7 +825,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .GuideTo(at) => s.turn_guide(at)
         .WatchChannel { id, name } => if s.in_party() { s.say(NO_CHANNELS) } else { s.close_menus(); s.starts = 0; s.queue = Queue {}; let known = s.find(id) ?? Item { id: id.clone(), name: name.clone(), kind: "TvChannel" }; s.begin_anew(move known, Choices {}, .None) }
         .Record { id, series } => s.record(id, series)
-        .PickSeason(id) => if s.page().season != id { let ix = s.top(); s.pages[ix].season_chosen = true; s.show_season(ix, id) }
+        .PickSeason(id) => if s.page().season != id || !s.page().list_error.is_empty() { let ix = s.top(); s.pages[ix].season_chosen = true; s.show_season(ix, id) }
         .PickSource(n) => {
             let ix = s.top()
             s.pages[ix].source = n
@@ -847,13 +849,13 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.mark_played(id, on)
             // From here on that counts, for all episodes of a series too.
             s.forget_marks()
-            s.send(.Marked { before: move before, on }, Request.set_played(s.uid(), id, on))
+            s.send_mark(move before, on, Request.set_played(s.uid(), id, on))
         }
         .SetFavorite { id, on } => {
             // Whichever version a page or a list shows, its heart says the same.
             for one in s.versions_of(id) {
                 s.each_copy(one) { mut d => d.is_favorite = on }
-                s.send(if one == id { .Marked { before: [], on } } else { .Ignored }, Request.set_favorite(s.uid(), one, on))
+                s.send_mark([], on, Request.set_favorite(s.uid(), one, on))
             }
         }
         .DismissToast(id) => for t in mut s.toasts { if t.id == id { t.until = 0 } }
@@ -929,7 +931,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .PlayAs { id, how } => s.play_as(id, how)
         .TitleMenu { id, x, y } => s.open_title_menu(id, x, y)
         .NoTitleMenu => s.title_menu = .None
-        .AddTo { ids, playlist } => { s.add_to(ids, playlist); s.picks = [] }
+        .AddTo { ids, playlist } => s.add_to(ids, playlist)
         .Pick(id) => if s.find(id) is .Some(i) { s.close_menus(); s.add_pick(i) }
         .PickAll => s.pick_all()
         .PickNone => s.picks = []

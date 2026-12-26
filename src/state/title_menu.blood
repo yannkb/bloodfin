@@ -88,7 +88,7 @@ fn State.on_gathered(mut s: State, move all: Vec<Item>, how: Purpose) {
 fn State.add_to(mut s: State, ids: str, playlist: bool) {
     s.close_menus()
     s.send(.Lists { ids: ids.clone(), playlist }, Request.get("/Items", [
-        ("userId", s.uid()), ("recursive", "true"), ("includeItemTypes", if playlist { "Playlist" } else { "BoxSet" }), ("sortBy", "SortName"), ("enableTotalRecordCount", "false"), ("fields", "CanDelete")
+        ("userId", s.uid()), ("recursive", "true"), ("includeItemTypes", if playlist { "Playlist" } else { "BoxSet" }), ("sortBy", "SortName"), ("enableTotalRecordCount", "false")
     ]))
 }
 
@@ -101,7 +101,7 @@ fn State.on_lists(mut s: State, ids: str, playlist: bool, body: [u8]) {
     let first = if of.len() > 1 { of[1].0.clone() } else { made.clone() }
     s.ask(Question {
         title: if playlist { "Add to a playlist" } else { "Add to a collection" }, label: "Add"
-        blanks: [Blank { label: if playlist { "Playlist" } else { "Collection" }, value: first, kind: .Pick(of) }, Blank { label: "Name", only: made }]
+        blanks: [Blank { label: if playlist { "Playlist" } else { "Collection" }, value: first, kind: .Pick(of) }, Blank { label: "Name", only: "{1}" }]
         then: [call("POST", "{0}", "Added.")]
     })
 }
@@ -257,12 +257,14 @@ fn end_series(name: str, move then: Msg) -> Msg { warn("Stop recording this seri
 fn refresh_question(all: Vec<Item>) -> Msg {
     let modes: Vec<(str, str)> = [
         ("metadataRefreshMode=Default&imageRefreshMode=Default&replaceAllMetadata=false", "Look for new and changed files")
-        ("metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata=false", "Fill in what is missing"), ("metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata=true", "Replace all of its description"),
+        // Only these do something about the other two.
+        ("metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata=false&replaceAllImages={1}&regenerateTrickplay={2}", "Fill in what is missing")
+        ("metadataRefreshMode=FullRefresh&imageRefreshMode=FullRefresh&replaceAllMetadata=true&replaceAllImages={1}&regenerateTrickplay={2}", "Replace all of its description"),
     ]
     let first = modes[1].0.clone()
     Msg.Ask(Question {
         title: if all.len() == 1 { "Refresh “${all[0].name}”" } else { "Refresh ${all.len()} titles" }, text: "The server does this in the background. What is locked stays.", label: "Refresh"
-        blanks: [Blank { label: "What to do", value: first, kind: .Pick(modes) }, Blank { label: "Pictures", value: "false", kind: .Pick([("false", "Keep them"), ("true", "Replace all of them")]) }, Blank { label: "Previews of the timeline", value: "false", kind: .Pick([("false", "Keep them"), ("true", "Make them again")]) }]
-        then: [.Each { method: "POST", paths: ["/Items/${i.id}/Refresh?{0}&replaceAllImages={1}&regenerateTrickplay={2}" for i in all], said: if all.len() == 1 { "The server is refreshing it." } else { "The server is refreshing them." } }]
+        blanks: [Blank { label: "What to do", value: first, kind: .Pick(modes) }, Blank { label: "Pictures", value: "false", kind: .Pick([("false", "Keep them"), ("true", "Replace all of them")]), only: "{1}" }, Blank { label: "Previews of the timeline", value: "false", kind: .Pick([("false", "Keep them"), ("true", "Make them again")]), only: "{2}" }]
+        then: [.Each { method: "POST", paths: ["/Items/${i.id}/Refresh?{0}" for i in all], said: if all.len() == 1 { "The server is refreshing it." } else { "The server is refreshing them." } }]
     })
 }

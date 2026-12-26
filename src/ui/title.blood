@@ -15,7 +15,7 @@ fn detail_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         }
         if i.is("Series") && !p.seasons.is_empty() { seasons(mut v, s) }
         if i.is("Episode") && !p.episodes.is_empty() { subtitle(mut v, "more", "More from This Season") }
-        if !p.episodes.is_empty() { episode_list(mut v, s, mut want) }
+        if !p.episodes.is_empty() { episode_list(mut v, s, mut want) } else if i.is("Series") && !p.list_error.is_empty() { no_episodes(mut v, s) }
         if p.has_list() && !p.items.is_empty() {
             if i.is_channel() { subtitle(mut v, "coming", "What's On") }
             item_grid(mut v, s, mut want, p.items)
@@ -105,11 +105,7 @@ fn hero_words(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
     let i = p.item
     if i.is("Episode") && i.series_name is .Some(name) {
-        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: 4.0 })
-        v.row("series", ui.Box { style: st, w: .Hug, align: .Center }) { mut v =>
-            v.on_click(.OpenNamed { id: (i.series_id ?? "").clone(), name: name.clone(), kind: "Series" })
-            line(mut v, "name", name, 15.0, ui.FACE_SEMIBOLD, ACCENT_HOVER)
-        }
+        link(mut v, "series", name, 15.0, .OpenNamed { id: (i.series_id ?? "").clone(), name: name.clone(), kind: "Series" })
     }
     para(mut v, "title", i.name, 32.0, ui.FACE_BOLD, TEXT)
     if i.is_program() && i.episode_title is .Some(name) { para(mut v, "episode", name, 16.0, ui.FACE_SEMIBOLD, MUTED) }
@@ -191,7 +187,7 @@ fn facts(mut v: ui.View<Msg>, s: State, i: Item) {
     let length = runtime_text(if i.is_list() && i.seconds() <= 0.0 { (i.cumulative_run_time_ticks ?? 0).to_f64() / TICKS } else { i.seconds() })
     if !length.is_empty() && !i.is("Series") && !i.is("Book") && !i.is_program() { parts.push(move length) }
     let left = i.user_data.unplayed_item_count ?? 0
-    if left > 0 { parts.push("$left unwatched") }
+    if left > 0 && !i.user_data.played { parts.push("$left unwatched") }
     let ends = i.is_playable() && i.seconds() > 0.0 && !i.is_channel()
     if parts.is_empty() && i.official_rating.is_none() && i.community_rating.is_none() && !ends { return }
     v.row("facts", ui.Box { gap: 12.0, align: .Center, h: .Fixed { pt: 22.0 } }) { mut v =>
@@ -330,6 +326,15 @@ fn episode_list(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     }
 }
 
+/// Says that those of the season couldn't be had.
+fn no_episodes(mut v: ui.View<Msg>, s: State) {
+    let p = s.page()
+    v.row("no-episodes", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: 44.0 }, gap: 10.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
+        line(mut v, "why", "The episodes couldn't be loaded. ${p.list_error}", 13.0, ui.FACE_REGULAR, MUTED)
+        button(mut v, "again", .Quiet, "arrow.clockwise", "Try Again", .PickSeason(p.season.clone()))
+    }
+}
+
 /// Whether it is this one, or another version of it.
 fn Item.is_same_episode(e: Item, i: Item) -> bool { e.id == i.id || (i.is("Episode") && e.index_number.is_some() && e.index_number == i.index_number && e.parent_index_number == i.parent_index_number) }
 
@@ -355,7 +360,7 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
             let length = runtime_text(e.seconds())
             line(mut v, "facts", if date.is_empty() || length.is_empty() { "$length$date" } else { "$length   $date" }, 12.0, ui.FACE_REGULAR, FAINT)
             if e.overview is .Some(text) {
-                v.col("plot", ui.Box { style: clip, h: .Fixed { pt: 57.0 }, max_w: 760.0 }) { mut v => para(mut v, "text", text, 13.0, ui.FACE_REGULAR, MUTED) }
+                v.col("plot", ui.Box { style: clip, h: .Fixed { pt: 57.0 }, max_w: 760.0 }) { mut v => para(mut v, "text", without_tags(text), 13.0, ui.FACE_REGULAR, MUTED) }
             }
         }
         let seen = e.user_data.played

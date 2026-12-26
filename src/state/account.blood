@@ -8,12 +8,9 @@ pub fn State.enter(mut s: State, move session: Session) {
     s.session = .Some(move session)
     s.form = Form {}
     s.me = User {}
-    s.home_choice = []
+    s.home_choice = .None
     s.forget_marks()
-    let uid = s.uid()
     s.wire = Wire { open_at: .Some(s.now) }
-    s.send(.Me, Request.me())
-    s.send(.Wishes, Request.wishes(uid))
     s.go_home()
 }
 
@@ -145,6 +142,7 @@ fn State.forget_requests(mut s: State) {
     let old: Vec<u64> = []
     s.tags.for_each { id, t => if !t.is_elsewhere() { old.push(id) } }
     for id in old { let _ = s.tags.remove(id) }
+    s.held = []
 }
 
 /// Whether it isn't about the account in use.

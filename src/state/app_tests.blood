@@ -24,6 +24,15 @@ fn answer(mut s: State, part: str, status: i32, body: str) -> bool {
     true
 }
 
+/// The same for the newest one: answers may arrive in another order than they were asked for.
+fn answer_newest(mut s: State, part: str, status: i32, body: str) -> bool {
+    let found: u64 = 0
+    for j in s.outbox { if j is .Http { id, url, .. } && s.tags.contains(id) && url.contains(part) { found = id } }
+    if found == 0 { return false }
+    s.on_reply(found, status, std.bytes.of_str(body))
+    true
+}
+
 /// The last request with `part` in its URL, answered or not, as `METHOD URL BODY`.
 fn sent(s: State, part: str) -> str {
     let out = ""
@@ -472,6 +481,13 @@ test "what the user started last is what plays" {
     act(mut s, .PlayAs { id: "list", how: .All })
     assert answer(mut s, "/Playlists/list/Items", 200, list_json([movie_json("4", "")], 1)) && s.player.item.id == "b"
     assert answer(mut s, "/Playlists/list/Items", 200, list_json([movie_json("5", "")], 1)) && s.player.item.id == "5"
+    // That it couldn't be had doesn't matter either once something else plays.
+    s.toasts = []
+    act(mut s, .PlayAs { id: "list", how: .All })
+    act(mut s, .Play { id: "a", resume: true })
+    assert answer(mut s, "/Playlists/list/Items", 500, "") && s.toasts.is_empty()
+    act(mut s, .PlayAs { id: "list", how: .All })
+    assert answer(mut s, "/Playlists/list/Items", 500, "") && s.toasts.len() == 1
 }
 
 test "the search shows what became of the titles found" {
@@ -681,7 +697,7 @@ test "an answer that can't be read is a failure like any other" {
     act(mut s, .Reload)
     act(mut s, .PickSeason("s1"))
     assert s.page().error.is_empty() && answer(mut s, "seasonId=s1", 200, "<html>")
-    assert !s.page().loading && !s.page().error.is_empty()
+    assert !s.page().loading && !s.page().list_error.is_empty()
 }
 
 test "a series shown again asks what comes next" {
@@ -732,4 +748,198 @@ test "what the first version kept is still read" {
     let .Some(p) = decoded<Prefs>(std.bytes.of_str(old)) else { assert false; return }
     assert p.device_id == "d" && p.volume == 63.0 && p.muted && p.subtitle_scale == 1.25 && p.bitrate == 8000000 && !p.autoplay && p.width == 1500.0
     assert p.forward == 30.0 && p.read_ahead && p.own_layer
+}
+
+/// The page of the show `s`, opened from the home page.
+fn at_a_show() -> State {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
+    act(mut s, .Open("s"))
+    s
+}
+
+const TWO_SEASONS: str = "{\"Items\":[{\"Id\":\"s1\",\"Name\":\"Season 1\",\"Type\":\"Season\",\"IndexNumber\":1},{\"Id\":\"s2\",\"Name\":\"Season 2\",\"Type\":\"Season\",\"IndexNumber\":2}],\"TotalRecordCount\":2}"
+
+test "of two answers to the same question the newer counts" {
+    let s = at_a_show()
+    act(mut s, .Reload)
+    assert waiting(s, "/Items/s?") == 2 && answer_newest(mut s, "/Items/s?", 200, show_json(4))
+    // The older one would put back what was.
+    assert !answer(mut s, "/Items/s?", 200, show_json(5)) && s.page().item.user_data.unplayed_item_count == .Some(4)
+    // In their order both count: with much news and a slow server nothing would ever show otherwise.
+    for _ in 0..2 { act(mut s, .Reload) }
+    assert answer(mut s, "/Items/s?", 200, show_json(3)) && s.page().item.user_data.unplayed_item_count == .Some(3)
+    assert answer(mut s, "/Items/s?", 200, show_json(2)) && s.page().item.user_data.unplayed_item_count == .Some(2)
+    // A failure isn't worth a word while the same is asked anew.
+    s.toasts = []
+    for _ in 0..2 { act(mut s, .Reload) }
+    assert answer(mut s, "/Items/s?", -1001, "") && s.page().error.is_empty() && s.toasts.is_empty()
+    assert answer(mut s, "/Items/s?", -1001, "") && !s.page().error.is_empty() && s.toasts.len() == 1
+}
+
+test "a page of shelves is empty once the last of them is" {
+    let s = signed_in()
+    s.views = [Item { id: "tv", name: "TV", kind: "UserView", collection_type: .Some("livetv") }]
+    act(mut s, .OpenSide { id: "tv", side: "recordings" })
+    act(mut s, .Reload)
+    let n = waiting(s, "/LiveTv/Recordings")
+    assert n > 4 && n % 2 == 0
+    // The newer half is here first, so the older one doesn't matter any more.
+    for k in 0..n / 2 { assert s.page().loading && answer_newest(mut s, "/LiveTv/Recordings", 200, list_json([], 0)) }
+    assert !s.page().loading && waiting(s, "/LiveTv/Recordings") == 0
+}
+
+test "an empty search box calls off what is being looked for" {
+    let s = signed_in()
+    act(mut s, .Typed { field: .Search, text: "ma" })
+    s.now += SECOND
+    s.tick()
+    assert waiting(s, "searchTerm") == 3
+    act(mut s, .Typed { field: .Search, text: " " })
+    s.now += SECOND
+    s.tick()
+    assert waiting(s, "searchTerm") == 0 && s.search.answered.is_empty()
+}
+
+test "artists found before the titles stay when the same is searched anew" {
+    let s = signed_in()
+    act(mut s, .Typed { field: .Search, text: "ma" })
+    s.now += SECOND
+    s.tick()
+    let titles = list_json([movie_json("1", "")], 1)
+    let artists = list_json(["{\"Id\":\"ar\",\"Name\":\"Mats\",\"Type\":\"MusicArtist\"}"], 1)
+    assert answer(mut s, "/Items?userId=u&searchTerm=ma&", 200, titles) && answer(mut s, "/Artists?", 200, artists)
+    act(mut s, .Reload)
+    assert answer(mut s, "/Artists?", 200, artists) && s.search.found("MusicArtist").len() == 1
+    assert answer(mut s, "/Items?userId=u&searchTerm=ma&", 200, titles) && s.search.found("MusicArtist").len() == 1 && s.search.found("Movie").len() == 1
+    // Without its titles the next search leaves all of this as it is.
+    act(mut s, .Typed { field: .Search, text: "mat" })
+    s.now += SECOND
+    s.tick()
+    assert answer(mut s, "/Items?userId=u&searchTerm=mat&", 500, "") && answer(mut s, "/Artists?", 200, list_json(["{\"Id\":\"as\",\"Name\":\"Matt\",\"Type\":\"MusicArtist\"}"], 1))
+    assert [i.name.clone() for i in s.search.found("MusicArtist")] == ["Mats"]
+}
+
+test "the answer about a code that was given up says nothing about the next" {
+    let s = State { form: Form { stage: .Account, url: "http://nas:8096" } }
+    act(mut s, .StartQuick)
+    assert answer(mut s, "/QuickConnect/Initiate", 200, "{\"Secret\":\"one\",\"Code\":\"111111\"}")
+    act(mut s, .CheckQuick)
+    act(mut s, .CheckQuick)
+    act(mut s, .UsePassword)
+    act(mut s, .StartQuick)
+    assert answer(mut s, "/QuickConnect/Initiate", 200, "{\"Secret\":\"two\",\"Code\":\"222222\"}")
+    assert answer(mut s, "secret=one", 200, "{\"Secret\":\"one\",\"Code\":\"111111\",\"Authenticated\":true}") && waiting(s, "/Users/AuthenticateWithQuickConnect") == 0
+    assert answer(mut s, "secret=one", 404, "") && s.form.stage == .Quick && s.form.error.is_empty()
+}
+
+test "who is signed in is asked again when that failed" {
+    let s = signed_in()
+    assert answer(mut s, "/Users/Me", -1001, "") && answer(mut s, "/DisplayPreferences/usersettings", -1001, "")
+    act(mut s, .Reload)
+    assert answer(mut s, "/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\",\"Policy\":{\"IsAdministrator\":true}}") && s.me.policy.is_administrator
+    assert answer(mut s, "/DisplayPreferences/usersettings", 200, "{\"CustomPrefs\":{\"homesection0\":\"nextup\"}}") && s.home_parts()[0] == "nextup"
+    // Once is enough.
+    act(mut s, .Reload)
+    assert waiting(s, "/Users/Me") == 0 && waiting(s, "/DisplayPreferences/usersettings") == 0
+}
+
+test "marks of the same title reach the server one after the other" {
+    let s = in_a_list()
+    act(mut s, .SetFavorite { id: "m", on: true })
+    act(mut s, .SetFavorite { id: "m", on: false })
+    // Side by side the second could arrive first, and the heart would stay.
+    assert waiting(s, "UserFavoriteItems") == 1 && sent(s, "UserFavoriteItems").starts_with("POST")
+    // Another matter doesn't have to wait.
+    act(mut s, .SetPlayed { id: "m", on: true })
+    assert waiting(s, "UserPlayedItems") == 1
+    assert answer(mut s, "UserFavoriteItems", 200, "{}") && waiting(s, "UserFavoriteItems") == 1 && sent(s, "UserFavoriteItems").starts_with("DELETE")
+    // It doesn't matter how the first one ended.
+    act(mut s, .SetFavorite { id: "m", on: true })
+    assert answer(mut s, "UserFavoriteItems", -1005, "") && waiting(s, "UserFavoriteItems") == 1 && sent(s, "UserFavoriteItems").starts_with("POST")
+    // Whoever leaves takes them along.
+    act(mut s, .SetFavorite { id: "m", on: false })
+    act(mut s, .SignOut)
+    assert !answer(mut s, "UserFavoriteItems", 200, "{}") && waiting(s, "UserFavoriteItems") == 0 && s.held.is_empty()
+}
+
+test "what shows is fetched once all marks have arrived" {
+    let s = at_a_show()
+    assert answer(mut s, "/Seasons", 200, TWO_SEASONS)
+    assert answer(mut s, "seasonId=s1", 200, list_json([episode_json(1, 0), episode_json(2, 0)], 2))
+    for id in ["e1", "e2"] { act(mut s, .SetPlayed { id: id.clone(), on: true }) }
+    s.outbox = [j.clone() for j in s.outbox if j is .Http { url, .. } && url.contains("UserPlayedItems")]
+    // Now it would say that the second one hasn't been watched.
+    assert answer(mut s, "UserPlayedItems/e1", 200, "{}") && waiting(s, "seasonId=s1") == 0
+    assert answer(mut s, "UserPlayedItems/e2", 200, "{}") && waiting(s, "seasonId=s1") == 1
+    // Nor is it fetched before that when the server refuses one.
+    assert answer(mut s, "seasonId=s1", 200, list_json([episode_json(1, 0), episode_json(2, 0)], 2))
+    for id in ["e1", "e2"] { act(mut s, .SetPlayed { id: id.clone(), on: false }) }
+    assert answer(mut s, "UserPlayedItems/e1", 500, "") && waiting(s, "seasonId=s1") == 0
+    assert answer(mut s, "UserPlayedItems/e2", 200, "{}") && waiting(s, "seasonId=s1") == 1
+}
+
+test "a season that couldn't be had can be asked for again" {
+    let s = at_a_show()
+    assert answer(mut s, "/Items/s?", 200, show_json(4)) && answer(mut s, "/Seasons", 200, TWO_SEASONS)
+    act(mut s, .PickSeason("s2"))
+    // The one before it doesn't matter any more.
+    assert answer(mut s, "seasonId=s1", 500, "") && s.page().loading && s.toasts.is_empty() && s.page().list_error.is_empty()
+    assert answer(mut s, "seasonId=s2", 500, "") && !s.page().loading && !s.page().list_error.is_empty()
+    act(mut s, .PickSeason("s2"))
+    assert s.page().list_error.is_empty() && answer(mut s, "seasonId=s2", 200, list_json([episode_json(1, 0)], 1)) && s.page().episodes.len() == 1
+    // With its episodes there, a click on it does nothing.
+    act(mut s, .PickSeason("s2"))
+    assert waiting(s, "seasonId=s2") == 0
+    // An older answer still does after a newer one failed.
+    for _ in 0..2 { act(mut s, .Reload) }
+    assert answer_newest(mut s, "seasonId=s2", 500, "") && !s.page().list_error.is_empty()
+    assert answer(mut s, "seasonId=s2", 200, list_json([episode_json(1, 0)], 1)) && s.page().list_error.is_empty()
+}
+
+test "what a list can be narrowed down by is asked again when that failed" {
+    let s = in_a_list()
+    act(mut s, .Menu(.Filter))
+    assert answer(mut s, "/Items/Filters?", 500, "") && answer(mut s, "/Items/Filters2?", 200, "{}")
+    for _ in 0..2 { act(mut s, .Menu(.Filter)) }
+    assert answer(mut s, "/Items/Filters?", 200, "{\"Genres\":[\"Drama\"]}") && s.page().found.genres == ["Drama"] && answer(mut s, "/Items/Filters2?", 200, "{}")
+    for _ in 0..2 { act(mut s, .Menu(.Filter)) }
+    assert waiting(s, "/Items/Filters") == 0
+}
+
+test "a title's shelves are fetched again with the page, and when a mark in them was refused" {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "latest-v", items: [Item { id: "m", name: "Film", kind: "Movie" }] }]
+    act(mut s, .Open("m"))
+    assert answer(mut s, "/Items/m/Similar", 200, list_json([movie_json("n", "")], 1))
+    act(mut s, .Reload)
+    assert answer(mut s, "/Items/m/Similar", 200, list_json([movie_json("n", "")], 1))
+    act(mut s, .SetFavorite { id: "n", on: true })
+    assert answer(mut s, "UserFavoriteItems/n", 500, "") && waiting(s, "/Items/m/Similar") == 1
+    assert answer(mut s, "/Items/m/Similar", 200, list_json([movie_json("n", "")], 1)) && !s.page().shelves[0].items[0].user_data.is_favorite
+    // What the marks themselves put right needs no request.
+    act(mut s, .SetFavorite { id: "n", on: true })
+    assert answer(mut s, "UserFavoriteItems/n", 200, "{}") && waiting(s, "/Items/m/Similar") == 0
+}
+
+test "all pages about a deleted title go" {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "latest-v", items: [film("m"), film("n")] }]
+    for id in ["m", "n"] { act(mut s, .Open(id.clone())) }
+    act(mut s, .Delete("m"))
+    assert answer_newest(mut s, "/Items/m", 204, "")
+    assert [p.item.id.clone() for p in s.pages] == ["", "n"]
+    // Something always shows.
+    s.pages = [s.pages[1].clone()]
+    s.drop_item("n")
+    assert s.pages.len() == 1 && s.page().kind == .Home
+}
+
+test "a show that wasn't watched after all still says how many episodes are left" {
+    let s = signed_in()
+    s.views = [Item { id: "lib", name: "Shows", kind: "CollectionFolder", collection_type: .Some("tvshows") }]
+    act(mut s, .Open("lib"))
+    assert answer(mut s, "/Items?", 200, list_json([show_json(5)], 1))
+    for on in [true, false] { act(mut s, .SetPlayed { id: "s", on }) }
+    assert !s.page().items[0].user_data.played && s.page().items[0].user_data.unplayed_item_count == .Some(5)
 }

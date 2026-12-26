@@ -953,7 +953,7 @@ fn State.unheard_of(s: State, id: str) -> Vec<str> {
 
 /// Whether the user marked what a last word is about, and the server hasn't answered yet.
 fn State.is_marking(s: State, body: str) -> bool {
-    let out = false
+    let out = s.held.any(|h| h.before.contains(body))
     s.tags.for_each { _, t => match t { .Marked { before, .. } | .Each { before, .. } => if before.contains(body) { out = true }, _ => {} } }
     out
 }
@@ -983,7 +983,10 @@ fn State.back_to_start(mut s: State, before: Vec<str>, seen: bool) {
         w.own.push(Spot { ticks: 0, played: seen })
         for x in w.own { if !w.spots.contains(x) { w.spots.push(x) } }
         w.own = [Spot { ticks: 0, played: seen }]
-        w.body = Request.report(.Stop, Report { position_ticks: 0, ..r.clone() }).body
+        let body = Request.report(.Stop, Report { position_ticks: 0, ..r.clone() }).body
+        // The next mark of the same title is newer than that, too.
+        for h in mut s.held { if h.before.contains(w.body) { h.before.push(body.clone()) } }
+        w.body = move body
         any = true
         // What plays again by now has a newer place.
         if !(s.player.started && s.player.kept_as == w.id) { s.marks.insert(w.id.clone(), Mark { left: 0.0, spots: w.spots.clone() }) }

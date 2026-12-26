@@ -133,13 +133,16 @@ pub fn Item.photo(i: Item, side: u32) -> Option<Picture> {
     .Some(Picture { path: with_query("/Items/${i.id}/Images/Primary", all), w: side, h: side, whole: true })
 }
 
+/// Whether a slideshow goes on: it waits behind a menu or a question, and while someone looks closely.
+fn State.slides_run(s: State) -> bool { s.photos.runs && !s.photos.close && s.title_menu.is_none() && s.question.is_none() }
+
 /// True when something in sight changed.
 fn State.tick_photos(mut s: State) -> bool {
     if !s.photos.is_open() || s.player.fills() { return false }
     let shows = s.photos.until > s.now || s.title_menu.is_some()
     let changed = shows != s.photos.buttons
     s.photos.buttons = shows
-    if s.photos.runs && s.photos.turn_at <= s.now && s.title_menu.is_none() && s.question.is_none() && !s.photos.close {
+    if s.slides_run() && s.photos.turn_at <= s.now {
         let next = (s.photos.at + 1) % s.photos.items.len()
         let there = if s.photos.items[next].photo(PHOTO_SIDE) is .Some(p) { s.pictures.contains(p.path) } else { true }
         if there || s.now >= s.photos.turn_at + PHOTO_PATIENCE { s.turn_photo(next); changed = true }
@@ -147,11 +150,12 @@ fn State.tick_photos(mut s: State) -> bool {
     changed
 }
 
-fn Photos.next_tick(p: Photos, now: u64) -> Option<u64> {
-    if !p.is_open() { return .None }
+fn State.photo_tick_at(s: State) -> Option<u64> {
+    let p = s.photos
+    if !p.is_open() || s.player.fills() { return .None }
     // They stay on under a menu, and go with it.
-    let at: Option<u64> = if p.buttons && p.until > now { .Some(p.until) } else { .None }
+    let at: Option<u64> = if p.buttons && p.until > s.now { .Some(p.until) } else { .None }
     // Past its time it waits for the next picture.
-    if p.runs { let turn = if p.turn_at > now { p.turn_at } else { now + SECOND / 4 }; at = .Some(std.num.min<u64>(at ?? turn, turn)) }
+    if s.slides_run() { let turn = if p.turn_at > s.now { p.turn_at } else { s.now + SECOND / 4 }; at = .Some(std.num.min<u64>(at ?? turn, turn)) }
     at
 }

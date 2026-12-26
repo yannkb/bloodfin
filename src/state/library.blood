@@ -107,8 +107,17 @@ fn Filter.is_random(f: Filter) -> bool { f.order.is_empty() && f.look.sort == .R
 /// Whether it is about all there is where it looks.
 fn Filter.is_whole(f: Filter) -> bool { f.only.is_empty() && f.letter.is_empty() && f.fixed.is_empty() }
 
+/// Whether it lists what says how many titles it has. The server only counts them when asked to.
+fn Filter.counts(f: Filter) -> bool { f.types.contains("Playlist") || f.types.contains("BoxSet") || f.types.contains("PhotoAlbum") }
+
 /// Whether what it lists plays as it is, and not what is in it.
 fn Filter.is_single(f: Filter) -> bool { among(["Movie", "Audio", "Episode", "Video", "MusicVideo"], f.types) }
+
+/// Whether the user's conditions take the place of one it always has. An episode that hasn't been on yet has no file either.
+fn Filter.overrules(f: Filter, name: str) -> bool {
+    for (n, _) in f.only { if n == name || (name == "isMissing" && n == "isUnaired") { return true } }
+    false
+}
 
 /// How many of these it wouldn't list any more, since the user marked them. The server counts without them.
 fn Filter.gone(f: Filter, items: Vec<Item>) -> u64 {
@@ -139,8 +148,9 @@ pub fn Request.items(uid: str, f: Filter, start: u64, limit: u64) -> Request {
         all.push(("sortBy", f.look.sort.order(f.types)))
         all.push(("sortOrder", if f.look.sort.falls() != f.look.backwards { "Descending" } else { "Ascending" }))
     } else if f.order != "-" { all.push(("sortBy", f.order.clone())) }
-    for (name, value) in f.fixed { all.push((name.clone(), value.clone())) }
+    for (name, value) in f.fixed { if !f.overrules(name) { all.push((name.clone(), value.clone())) } }
     for (name, value) in f.conditions() { all.push((name.clone(), value.clone())) }
+    if f.counts() { all.push(("fields", "ChildCount")) }
     if f.letter == "#" { all.push(("nameLessThan", "A")) } else { all.push(("nameStartsWith", f.letter.clone())) }
     all.push(("startIndex", "$start"))
     all.push(("limit", "$limit"))
@@ -201,8 +211,9 @@ pub fn Page.conditions(p: Page) -> Vec<(str, Vec<Condition>)> {
 fn Filter.toggle(mut f: Filter, name: str, value: str) {
     let on = !f.has(name, value)
     let single = name.starts_with("is") || name.starts_with("has") || name == "parentIndexNumber"
-    let against = match value { "IsUnplayed" => "IsPlayed", "IsPlayed" => "IsUnplayed", _ => "" }
-    f.only = [(n.clone(), v.clone()) for (n, v) in f.only if !(n == name && (v == value || single || v == against))]
+    // Something watched that is started again isn't watched any more, to the server.
+    let against: Vec<str> = match value { "IsUnplayed" | "IsResumable" => ["IsPlayed"], "IsPlayed" => ["IsUnplayed", "IsResumable"], _ => [] }
+    f.only = [(n.clone(), v.clone()) for (n, v) in f.only if !(n == name && (v == value || single || against.contains(v)))]
     if on { f.only.push((name.clone(), value.clone())) }
 }
 
@@ -313,7 +324,7 @@ fn State.load_page(mut s: State, ix: u64) {
     s.pages[ix].error = ""
     s.pages[ix].loading = true
     let key = s.pages[ix].key
-    s.pages[ix].waiting = s.ask_shelves(key, s.shelves_of(s.pages[ix]), false, true)
+    s.ask_shelves(key, s.shelves_of(s.pages[ix]), false, true)
     let (uid, parent) = (s.uid(), s.pages[ix].library.id.clone())
     if side == "upcoming" { s.send(.Upcoming(key), Request.get("/Shows/Upcoming", [("userId", uid.clone()), ("parentId", parent.clone()), ("limit", "60")])) }
     if side == "suggestions" && s.pages[ix].library.collection_type == .Some("movies") {
@@ -418,7 +429,7 @@ fn State.home_shelves(s: State) -> Vec<Wanted> {
             "resumebook" => out.push(wanted("resumebook", "Continue Reading", .Poster, Request.resume(uid, "Book", "")))
             "nextup" => out.push(wanted("nextup", "Next Up", .Still, s.next_up("")))
             "smalllibrarytiles" => out.push(wanted("libraries", "Libraries", .Still, Request { path: "" }))
-            "livetv" => if s.live_view() is .Some(v) { out.push(Wanted { late: true, open: [.OpenSide { id: v.id.clone(), side: "programs" }], ..wanted("onnow", "On Now", .Still, Request.get("/LiveTv/Programs/Recommended", [("userId", uid.clone()), ("isAiring", "true"), ("limit", "24"), ("enableTotalRecordCount", "false")])) }) }
+            "livetv" => if s.live_view() is .Some(v) { out.push(Wanted { late: true, open: [.OpenSide { id: v.id.clone(), side: "programs" }], ..wanted("onnow", "On Now", .Still, Request.get("/LiveTv/Programs/Recommended", [("userId", uid.clone()), ("isAiring", "true"), ("limit", "24"), ("fields", "ChannelInfo"), ("enableTotalRecordCount", "false")])) }) }
             "activerecordings" => if s.live_view().is_some() { out.push(Wanted { late: true, ..wanted("active", "Recordings Under Way", .Still, Request.get("/LiveTv/Recordings", [("userId", uid.clone()), ("isInProgress", "true"), ("limit", "12")])) }) }
             "latestmedia" => for v in s.views {
                 let kind = v.collection_type ?? ""
@@ -490,9 +501,8 @@ fn State.title_shelves(s: State, i: Item) -> Vec<Wanted> {
 }
 
 /// Asks for shelves of a page, or of the home page with 0: for those it has no place for yet, or for all `again`.
-/// `late` picks those that take knowing the libraries. Answers how many are on their way.
-fn State.ask_shelves(mut s: State, page: u64, all: Vec<Wanted>, late: bool, again: bool) -> u64 {
-    let n: u64 = 0
+/// `late` picks those that take knowing the libraries.
+fn State.ask_shelves(mut s: State, page: u64, all: Vec<Wanted>, late: bool, again: bool) {
     let ix = s.page_index(page) ?? 0
     for w in all {
         if w.request.path.is_empty() || w.late != late { continue }
@@ -501,9 +511,14 @@ fn State.ask_shelves(mut s: State, page: u64, all: Vec<Wanted>, late: bool, agai
         // It gets a place at once, or it would be asked for twice.
         if !known { if page == 0 { put_shelf(mut s.home.shelves, w.key, []) } else { put_shelf(mut s.pages[ix].shelves, w.key, []) } }
         s.send(.Shelf { page, key: w.key.clone() }, w.request.clone())
-        n += 1
     }
-    n
+}
+
+/// Whether shelves of a page are on their way.
+fn State.awaits_shelves(s: State, page: u64) -> bool {
+    let some = false
+    s.tags.for_each { _, t => if t is .Shelf { page: p, .. } && p == page { some = true } }
+    some
 }
 
 pub fn Page.shelf(p: Page, key: str) -> Option<u64> { shelf_in(p.shelves, key) }
@@ -532,9 +547,8 @@ fn State.on_shelf(mut s: State, page: u64, key: str, body: [u8]) -> bool {
         s.home.loaded = true
         put_shelf(mut s.home.shelves, key, move some)
     } else if s.page_index(page) is .Some(ix) {
-        s.pages[ix].waiting -= std.num.min<u64>(s.pages[ix].waiting, 1)
         // Empty ones say nothing about the page while others are on their way.
-        if s.pages[ix].kind == .Grid && (s.pages[ix].waiting == 0 || !some.is_empty()) { s.pages[ix].loading = false }
+        if s.pages[ix].kind == .Grid && (!some.is_empty() || !s.awaits_shelves(page)) { s.pages[ix].loading = false }
         put_shelf(mut s.pages[ix].shelves, key, move some)
     }
     true
@@ -552,13 +566,12 @@ fn State.fail_shelf(mut s: State, page: u64, key: str, status: i32, why: str) {
     }
     let .Some(ix) = s.page_index(page) else { return }
     drop_empty(mut s.pages[ix].shelves, key)
-    s.pages[ix].waiting -= std.num.min<u64>(s.pages[ix].waiting, 1)
     if s.pages[ix].kind != .Grid {
         // A page about a title works without them, but not as usual when the line is down.
         if status < 0 { s.toast(why) }
         return
     }
-    if missed || s.pages[ix].waiting == 0 { s.fail_page(.Grid, page, why) }
+    if missed || !s.awaits_shelves(page) { s.fail_page(.Grid, page, why) }
     if missed { s.toast(why) }
 }
 
@@ -587,7 +600,8 @@ fn State.on_upcoming(mut s: State, page: u64, body: [u8]) {
     s.pages[ix].loading = false
     let out: Vec<Shelf> = []
     for i in titles_in(body) ?? [] {
-        let day = s.day_text(unix(i.premiere_date ?? ""))
+        // A day, and no moment that could be another day here.
+        let day = s.day_name(unix(i.premiere_date ?? "") / 86400)
         if out.is_empty() || out[out.len() - 1].title != day { out.push(Shelf { key: "day-${out.len()}", title: day, items: [] }) }
         let last = out.len() - 1
         out[last].items.push(i.clone())

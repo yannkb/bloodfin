@@ -33,7 +33,8 @@ fn State.pick_up_to(mut s: State, id: str) {
     let last = s.picks[s.picks.len() - 1].id.clone()
     let all = s.list_with(id)
     let (from, to): (Option<u64>, Option<u64>) = (.None, .None)
-    for n in 0..all.len() { if all[n].id == last { from = .Some(n) }; if all[n].id == id { to = .Some(n) } }
+    // A playlist may have one twice; what counts is where it comes first.
+    for k in 0..all.len() { let n = all.len() - 1 - k; if all[n].id == last { from = .Some(n) }; if all[n].id == id { to = .Some(n) } }
     if from is .Some(a) && to is .Some(b) {
         for n in std.num.min<u64>(a, b)..std.num.max<u64>(a, b) + 1 { if all[n].can_pick() { s.add_pick(all[n]) } }
     } else if s.find(id) is .Some(i) { s.add_pick(i) }

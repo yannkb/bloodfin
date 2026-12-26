@@ -99,7 +99,7 @@ test "a menu over a photo lets the app sleep" {
     s.now += 10 * SECOND
     s.tick()
     // The buttons stay as long as the menu does.
-    assert s.photos.buttons && s.photos.next_tick(s.now).is_none()
+    assert s.photos.buttons && s.photo_tick_at().is_none()
     act(mut s, .NoTitleMenu)
     s.tick()
     assert !s.photos.buttons
@@ -132,4 +132,43 @@ test "only a part of a long list of photos was here" {
     assert s.photos.items.len() == 2
     assert answer(mut s, "/Items?", 200, "{\"Items\":[{\"Id\":\"z\",\"Type\":\"Photo\"},{\"Id\":\"a\",\"Type\":\"Photo\"},{\"Id\":\"b\",\"Type\":\"Photo\"}],\"TotalRecordCount\":3}")
     assert s.photos.items.len() == 3 && s.photos.at == 2
+}
+
+test "the titles stay chosen until something was done with them" {
+    let s = listing([clip("a"), clip("b")])
+    for id in ["a", "b"] { act(mut s, .Pick(id.clone())) }
+    act(mut s, .AddTo { ids: "a,b", playlist: true })
+    assert answer(mut s, "includeItemTypes=Playlist", -1001, "") && picked(s) == "ab"
+    act(mut s, .AddTo { ids: "a,b", playlist: true })
+    assert answer(mut s, "includeItemTypes=Playlist", 200, list_json(["{\"Id\":\"p\",\"Name\":\"Mix\",\"Type\":\"Playlist\"}"], 1))
+    act(mut s, .Dismiss)
+    assert picked(s) == "ab"
+    act(mut s, .AddTo { ids: "a,b", playlist: true })
+    assert answer(mut s, "includeItemTypes=Playlist", 200, list_json(["{\"Id\":\"p\",\"Name\":\"Mix\",\"Type\":\"Playlist\"}"], 1))
+    act(mut s, .Answer)
+    assert s.picks.is_empty() && sent(s, "/Playlists/p/Items").starts_with("POST")
+}
+
+test "a title that is in a playlist twice is chosen up to where it comes first" {
+    let s = listing([clip("a"), clip("b"), clip("c"), clip("a"), clip("d")])
+    act(mut s, .Pick("a"))
+    s.shift_down = true
+    act(mut s, .Open("b"))
+    s.shift_down = false
+    assert picked(s) == "ab"
+}
+
+test "a slideshow that is held lets the app sleep" {
+    let s = listing([photo("a"), photo("b")])
+    act(mut s, .SlidesFrom("a"))
+    act(mut s, .Photo(.Closer))
+    s.now += 10 * SECOND
+    s.tick()
+    assert s.photos.runs && s.photos.at == 0 && s.photo_tick_at().is_none()
+    act(mut s, .Photo(.Closer))
+    assert s.photo_tick_at().is_some()
+    act(mut s, .TitleMenu { id: "a", x: 10.0, y: 10.0 })
+    s.now += 10 * SECOND
+    s.tick()
+    assert s.photo_tick_at().is_none()
 }
