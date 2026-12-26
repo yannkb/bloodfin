@@ -241,6 +241,7 @@ fn State.leave_party(mut s: State) {
 /// Ends the playback here. The others go on, and no longer wait for this app.
 fn State.halt_party(mut s: State) {
     if !s.in_party() { return }
+    s.stop_nudging()
     s.party.follows = false
     s.party.due = .None
     s.party.awaits = false
@@ -382,7 +383,7 @@ fn State.open_party_title(mut s: State) {
     s.party.awaits = true
     s.party.held_up = false
     s.party.behind = 0.0
-    s.party.nudged = false
+    s.stop_nudging()
     let gone = if s.party.moves { (s.now - s.party.said).to_f64() / SECOND.to_f64() } else { 0.0 }
     let at = if s.party.step == .None { s.party.starts + gone } else { s.party.expected(s.now) }
     let how = if s.party.wished == first.id { s.party.how.clone() } else { Choices {} }

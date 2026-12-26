@@ -123,6 +123,24 @@ test "small gaps are made up for by speed and large ones by a jump" {
     assert was_told(s, "seek ${decimal(s.party.expected(s.now))} absolute")
 }
 
+test "the next title doesn't start at the speed that made up for a gap" {
+    let s = group_plays()
+    for n in 1..5 { goes(mut s, 0.25, 100.0 + n.to_f64() * 0.25) }
+    for n in 1..9 { goes(mut s, 0.25, 100.9 + n.to_f64() * 0.25) }
+    s.on_news(.Number { name: "speed", value: 1.05 })
+    assert s.party.nudged
+    s.outbox = []
+    s.now += SECOND
+    group_list(mut s, "NextItem", 1, 0.0)
+    assert s.player.item.id == "n" && !s.party.nudged && was_told(s, "speed=1")
+    // Nor does what the user watches alone after that.
+    let t = group_plays()
+    t.party.nudged = true
+    t.outbox = []
+    press(mut t, .Stop)
+    assert !t.party.nudged && was_told(t, "speed=1")
+}
+
 test "the others wait for one whose stream stalls" {
     let s = group_plays()
     s.outbox = []
