@@ -1,8 +1,11 @@
 /// Draws states without a screen. What can't be drawn ends the app, and so the test.
 namespace bloodfin
 
-/// Draws `s` in a window of `w` by `h` points, twice: the first frame knows no sizes yet.
-fn draws(move s: State, w: f32, h: f32) needs { ui.WindowHost } {
+fn bytes_of(w: ui.Scene<Msg>, at: u32, len: u32) -> str { std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()[at.to_u64()..at.to_u64() + len.to_u64()]) }
+
+/// Draws `s` in a window of `w` by `h` points, twice: the first frame knows no sizes yet. Gives the texts in it, and what
+/// VoiceOver is told.
+fn drawn(move s: State, w: f32, h: f32) -> Vec<str> needs { ui.WindowHost } {
     s.prefs.width = w
     s.prefs.height = h
     s.w = w
@@ -17,6 +20,17 @@ fn draws(move s: State, w: f32, h: f32) needs { ui.WindowHost } {
         r.invalidate(ui.app.MAIN)
     }
     assert frames == 2
+    let out: Vec<str> = []
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lease) {
+            let slot = move lease
+            for n in 0..slot.session.scene.node_count() { if slot.session.scene.slab.v.decl.text_len[n] > 0 { out.push(bytes_of(slot.session.scene, slot.session.scene.slab.v.decl.text_at[n], slot.session.scene.slab.v.decl.text_len[n])) } }
+            for m in slot.session.scene.slab.v.decl.marks { if m.value_len > 0 { out.push(bytes_of(slot.session.scene, m.value_at, m.value_len)) } }
+            r.restore_slot(ix, move slot)
+        }
+    }
+    out
 }
 
 /// An audiobook that plays, with the pointer where its second chapter, called `name`, is on the timeline.
@@ -29,8 +43,49 @@ fn at_a_chapter(name: str) -> State {
 
 test "a long chapter name fits over the short timeline of the bar" {
     provide { ui.WindowHost } {
-        draws(at_a_chapter("Two"), 760.0, 520.0)
-        draws(at_a_chapter("The Lighthouse Keeper Who Counted Every Wave Until Morning"), 1000.0, 700.0)
-        draws(at_a_chapter("The Lighthouse Keeper Who Counted Every Wave Until Morning"), 760.0, 520.0)
+        for (name, w) in [("Two", 760.0f32), ("The Lighthouse Keeper Who Counted Every Wave Until Morning", 1000.0), ("The Lighthouse Keeper Who Counted Every Wave Until Morning", 760.0)] { let _ = drawn(at_a_chapter(name), w, 520.0) }
+    }
+}
+
+test "a channel on another device can't be wound" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.remote = Remote { id: "tv", name: "Salon", player: Player { key: 1, item: Item { id: "c", name: "News", kind: "TvChannel" }, started: true, loaded: true, ready: true } }
+        let all = drawn(s.clone(), 1000.0, 700.0)
+        assert all.contains("Pause (Space)") && !all.contains("Back 10 s") && !all.contains("Forward 30 s")
+        s.remote.player.item = Item { id: "m", name: "Film", kind: "Movie", run_time_ticks: .Some(60000000000) }
+        assert drawn(move s, 1000.0, 700.0).contains("Back 10 s")
+    }
+}
+
+test "each episode in the menu of the queue has its own name" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.player = Player { key: 1, item: Item { id: "e1", name: "Pilot", kind: "Episode", series_name: .Some("Show") }, started: true, loaded: true, ready: true, menu: .Queue, controls_until: std.u64.MAX }
+        s.queue = Queue { items: [Item { id: "e$n", name: "Part $n", kind: "Episode", series_name: .Some("Show"), parent_index_number: .Some(1), index_number: .Some(n) } for n in 1i64..4] }
+        let all = drawn(move s, 1000.0, 700.0)
+        for n in 1..4 { assert all.any(|x| x.starts_with("Show") && x.contains("Part $n")) }
+    }
+}
+
+test "the heart beside what plays is that of the film, whichever version of it plays" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.pages.push(Page { kind: .Detail, key: s.new_id(), item: Item { id: "b", name: "Song", kind: "Audio" }, main: Item { id: "m", name: "Song", kind: "Audio", user_data: UserData { is_favorite: true } } })
+        s.player = Player { key: 1, item: Item { id: "b", name: "Song", kind: "Audio" }, started: true, loaded: true, ready: true }
+        act(mut s, .ShowPlaying("queue"))
+        assert drawn(move s, 1000.0, 700.0).contains("Remove from favorites")
+    }
+}
+
+test "a line without words has a name too" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.player = Player { key: 1, item: Item { id: "a", name: "Song", kind: "Audio" }, started: true, loaded: true, ready: true, lyrics: [Lyric { start: .Some(10000000) }, Lyric { text: "La", start: .Some(20000000) }] }
+        act(mut s, .ShowPlaying("lyrics"))
+        let n: u64 = 0
+        for x in drawn(move s, 1000.0, 700.0) { if x == "♪" { n += 1 } }
+        // As a text and as a name.
+        assert n == 2
     }
 }

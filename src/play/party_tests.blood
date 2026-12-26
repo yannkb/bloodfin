@@ -139,6 +139,12 @@ test "the next title doesn't start at the speed that made up for a gap" {
     t.outbox = []
     press(mut t, .Stop)
     assert !t.party.nudged && was_told(t, "speed=1")
+    // Nor the one that is tried again after a failure.
+    let u = group_plays()
+    u.party.nudged = true
+    u.outbox = []
+    u.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    assert !u.player.error.is_empty() && !u.party.nudged && was_told(u, "speed=1")
 }
 
 test "the others wait for one whose stream stalls" {

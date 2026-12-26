@@ -570,6 +570,80 @@ test "a part the user never wants to see is skipped once" {
     assert s.skip_label().is_empty()
 }
 
+const INTRO: str = "{\"Items\":[{\"Type\":\"Intro\",\"StartTicks\":300000000,\"EndTicks\":900000000}]}"
+
+test "an intro is skipped each time the episode starts over" {
+    let s = episode_two()
+    s.change_prefs { mut p => p.intro = .Skip }
+    assert answer(mut s, "/MediaSegments/e2", 200, INTRO)
+    start_film(mut s, 1800.0)
+    press(mut s, .Repeat(.One))
+    for _ in 0..2 {
+        s.outbox = []
+        plays_at(mut s, 31.0)
+        assert was_told(s, "seek 90.000 absolute")
+        plays_at(mut s, 1799.9)
+        ends(mut s)
+        assert s.player.item.id == "e2" && answer(mut s, "/Items/e2/PlaybackInfo", 200, FILE)
+        start_film(mut s, 1800.0)
+    }
+    // Also when the user starts it anew.
+    s.outbox = []
+    plays_at(mut s, 31.0)
+    act(mut s, .Play { id: "e2", resume: false })
+    assert answer(mut s, "/Items/e2/PlaybackInfo", 200, FILE)
+    start_film(mut s, 1800.0)
+    s.outbox = []
+    plays_at(mut s, 31.0)
+    assert was_told(s, "seek 90.000 absolute")
+}
+
+test "a part is skipped to its end when nobody knows how long the episode is" {
+    let s = episode_two()
+    s.change_prefs { mut p => p.intro = .Skip }
+    assert answer(mut s, "/MediaSegments/e2", 200, INTRO)
+    s.player.item.run_time_ticks = .None
+    start_film(mut s, 0.0)
+    s.outbox = []
+    plays_at(mut s, 31.0)
+    assert s.player.item.id == "e2" && was_told(s, "seek 90.000 absolute")
+}
+
+test "a film that is still being opened can be paused" {
+    let s = signed_in()
+    let json = list_json([movie_json("m", "")], 1)
+    assert answer(mut s, "/UserItems/Resume", 200, json)
+    act(mut s, .Play { id: "m", resume: false })
+    press(mut s, .Toggle)
+    assert s.player.paused
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    let paused = false
+    for j in s.outbox { if j is .Load(l) { paused = l.paused } }
+    assert paused
+    press(mut s, .Toggle)
+    assert was_told(s, "pause=no")
+}
+
+test "sound comes from the Mac while the chosen output is gone, and from that again once it is back" {
+    let s = playing(0)
+    let (own, both) = ("[{\"name\":\"auto\",\"description\":\"Autoselect device\"}]", "[{\"name\":\"auto\",\"description\":\"Autoselect device\"},{\"name\":\"coreaudio/hdmi\",\"description\":\"Television\"}]")
+    s.on_news(.Text { name: "audio-device-list", value: both.clone() })
+    press(mut s, .Device(1))
+    s.outbox = []
+    s.on_news(.Text { name: "audio-device-list", value: both.clone() })
+    assert told(s).is_empty()
+    s.on_news(.Text { name: "audio-device-list", value: own.clone() })
+    s.on_news(.Text { name: "audio-device-list", value: own.clone() })
+    assert told(s) == ["audio-device=auto"] && s.device_name() == "Follow the Mac" && s.prefs.audio_device == "coreaudio/hdmi"
+    s.outbox = []
+    s.on_news(.Text { name: "audio-device-list", value: both.clone() })
+    assert told(s) == ["audio-device=coreaudio/hdmi"] && s.device_name() == "Television"
+    // Another one chosen meanwhile counts at once.
+    s.on_news(.Text { name: "audio-device-list", value: "[{\"name\":\"auto\",\"description\":\"Autoselect device\"},{\"name\":\"coreaudio/desk\",\"description\":\"Speakers\"}]" })
+    press(mut s, .Device(1))
+    assert s.output() == "coreaudio/desk" && s.device_name() == "Speakers"
+}
+
 /// A film of 100 minutes with chapters at 0, 10 and 50 minutes, and previews every 10 seconds.
 const FILM: str = "{\"Id\":\"m\",\"Name\":\"Movie m\",\"Type\":\"Movie\",\"RunTimeTicks\":60000000000,\"Chapters\":[{\"StartPositionTicks\":0,\"Name\":\"Dawn\"},{\"StartPositionTicks\":6000000000},{\"StartPositionTicks\":30000000000,\"Name\":\"Dusk\"}],\"Trickplay\":{\"v1\":{\"320\":{\"Width\":320,\"Height\":180,\"TileWidth\":10,\"TileHeight\":10,\"ThumbnailCount\":600,\"Interval\":10000},\"640\":{\"Width\":640,\"Height\":360,\"TileWidth\":10,\"TileHeight\":10,\"ThumbnailCount\":600,\"Interval\":10000}}}}"
 
@@ -643,6 +717,77 @@ test "a second subtitle shows beside the first" {
     assert told(s) == ["secondary-sid=2"]
     s.on_news(.Text { name: "track-list", value: "[{\"id\":2,\"type\":\"sub\",\"external\":true,\"external-filename\":\"http://srv/sub/0.srt\"}]" })
     assert told(s).len() == 1
+}
+
+test "the second subtitle goes off and on with the first, and is never the same" {
+    let s = playing(0)
+    press(mut s, .Second(0))
+    s.on_news(.Text { name: "track-list", value: "[{\"id\":2,\"type\":\"sub\",\"external\":true,\"external-filename\":\"http://srv/sub/0.srt\"}]" })
+    s.outbox = []
+    press(mut s, .Subtitle(-1))
+    assert told(s) == ["secondary-sid=no", "sid=no"]
+    // It stays off with it when the stream is opened anew.
+    s.outbox = []
+    s.on_news(.Loaded)
+    for x in told(s) { assert !x.starts_with("secondary-sid") && !x.starts_with("sub-add") }
+    s.outbox = []
+    press(mut s, .SubtitleToggle)
+    assert told(s) == ["sid=1", "secondary-sid=2"]
+    s.outbox = []
+    press(mut s, .Subtitle(0))
+    assert told(s) == ["secondary-sid=no", "sid=no", "sid=2"] && s.player.second == -1
+}
+
+test "sound goes where the Mac sends it until the user says otherwise" {
+    let s = playing(0)
+    s.devices = [Device { name: "auto", description: "Autoselect device" }, Device { name: "coreaudio/hdmi", description: "Television" }]
+    assert s.device_name() == "Follow the Mac"
+    press(mut s, .Device(1))
+    assert s.device_name() == "Television"
+}
+
+test "what other apps are told stands still while nothing goes on" {
+    let s = playing(0)
+    assert s.player.pace() == 1.0
+    press(mut s, .Speed(1.5))
+    assert s.player.pace() == 1.5
+    s.on_news(.Flag { name: "pause", value: true })
+    assert s.player.pace() == 0.0
+    s.on_news(.Flag { name: "pause", value: false })
+    s.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    assert !s.player.error.is_empty() && s.player.pace() == 0.0
+    // One that fails before it shows anything stands still as well, and they are told.
+    let f = in_a_list()
+    act(mut f, .Play { id: "m", resume: false })
+    assert !f.outbox.any(|j| j is .NowPlaying)
+    assert answer(mut f, "/Items/m/PlaybackInfo", 500, "") && !f.player.error.is_empty()
+    assert f.player.pace() == 0.0 && f.outbox.any(|j| j is .NowPlaying)
+    // It asks whether anyone is still there.
+    let t = playing(0)
+    t.player.asks = true
+    assert t.player.pace() == 0.0
+}
+
+test "a song that takes long to come shows it, and the moment between two songs doesn't" {
+    let s = signed_in()
+    s.play_list([Item { id: "a", name: "One", kind: "Audio", run_time_ticks: .Some(2000000000) }], 0, false, .None)
+    s.tick()
+    assert !s.player.started && !s.player.shows_spinner(s.now)
+    let wakes = s.player.next_tick(s.now)
+    s.now += 2 * SECOND
+    s.tick()
+    assert s.player.shows_spinner(s.now) && wakes is .Some(at) && at < s.now
+}
+
+test "the point under the pointer stays on the bar of a song, and goes with the controls of a film" {
+    let s = playing(0)
+    for (kind, stays) in [("Audio", true), ("Movie", false)] {
+        s.player.item.kind = kind.clone()
+        press(mut s, .Point(.Some(0.5)))
+        s.now += 60 * SECOND
+        s.tick()
+        assert s.player.point.is_some() == stays
+    }
 }
 
 test "subtitles go off and back on to the same ones" {

@@ -105,7 +105,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         changed = true
     }
 
-    if Native.right_click() == 1 { s.right_click(want.pointed) }
+    if Native.right_click() == 1 { s.right_click(want.pointed); changed = true }
     if s.want_fullscreen {
         s.want_fullscreen = false
         r.with_window(ui.app.MAIN) { mut w => w.fullscreen() }
@@ -175,7 +175,8 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
             s.h = info.h
             changed = true
         }
-        o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32())
+        // A song has no picture to make room for.
+        if s.player.fills() { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
     }
 
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return changed }
@@ -228,7 +229,7 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
         }
         if !s.pages.is_empty() && s.page().kind == .Playing && s.page().side == "lyrics" {
             let now = s.deck().lyric_at()
-            if now != o.sung { o.sung = now; o.slides = true }
+            if now != o.sung { o.sung = now; o.slides = now.is_some() }
             if o.slides && now is .Some(n) {
                 let id = s.page_id()
                 let (line, all) = (slot.session.scene.rect_of(id.index(n)), slot.session.scene.rect_of(id))
@@ -406,11 +407,10 @@ fn Outside.show_preview(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
             Native.sheet_start(n, std.bytes.of_str("${s.base()}${p.path}"), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, s.token())}"))
             return false
         }
+        // The one before it may stay until this has come.
+        if !o.unpacked.contains(p.path) { return false }
         let pixels = std.bytes.Bytes.zeroed((p.w * p.h * 4).to_u64())
-        if Native.sheet_crop(sheet, p.x, p.y, p.w, p.h, mut pixels) == 0 {
-            // On its way, or let go of since. The one before it may stay until then.
-            return false
-        }
+        if Native.sheet_crop(sheet, p.x, p.y, p.w, p.h, mut pixels) == 0 { return false }
         r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(pixels, p.w.to_u64(), p.h.to_u64()) }
     }
     let old = o.preview
@@ -421,10 +421,21 @@ fn Outside.show_preview(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
     true
 }
 
-fn Outside.open_player(mut o: Outside, s: State) -> bool needs { Native } {
+/// Whether the chosen sound output is there. mpv has names like `coreaudio/BuiltInSpeakerDevice`.
+fn has_output(s: State) -> bool needs { Native } {
+    let name = s.prefs.audio_device
+    let at = name.find("/") ?? return true
+    Native.has_output(std.bytes.of_str(name[at + 1..name.len()])) != 0
+}
+
+fn Outside.open_player(mut o: Outside, mut s: State) -> bool needs { Native } {
     if o.mpv.is_open() { return true }
     let all = [o_.clone() for o_ in o.mpv_options]
     for (name, value) in s.prefs.options() { all.push("$name=$value") }
+    s.output_gone = !has_output(s)
+    all.push("audio-device=${s.output()}")
+    // Someone may have chosen it already.
+    all.push("speed=${decimal(s.player.speed)}")
     // libmpv looks for no folder of its own, and without one the read-ahead stays in memory.
     if !o.dir.is_empty() { all.push("demuxer-cache-dir=${o.dir}") }
     o.mpv = Mpv.open(all)
@@ -435,23 +446,24 @@ fn Outside.open_player(mut o: Outside, s: State) -> bool needs { Native } {
 }
 
 /// Makes a place for the picture: behind the window's content, or as a part of it when that can't be.
-fn Outside.make_screen(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
+fn Outside.make_screen(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
     if o.layer == 0 && s.prefs.own_layer {
         o.layer = Native.video_open(r.window_handle(ui.app.MAIN))
         if o.layer != 0 { o.mpv.show_in(o.layer) }
     }
     s.player.layered = o.layer != 0
-    if o.layer == 0 && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => { let _ = reserve_video_slot(mut w, slot) } } }
+    // What follows leaves the picture that shows alone.
+    if o.layer == 0 && !(l.follow && o.frame != 0) && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => { let _ = reserve_video_slot(mut w, slot) } } }
     if r.window(ui.app.MAIN) is .Some(info) { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
 }
 
 /// Opens a stream now, or has it follow the current one.
 fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
-    if !o.open_player(s) {
+    if !o.open_player(mut s) {
         s.fail_playback(s.player.key, "The video engine didn't start.")
         return
     }
-    if l.video { o.make_screen(mut s, mut r) }
+    if l.video { o.make_screen(mut s, mut r, l) }
     // Twenty minutes ahead in one go, on the disk instead of in memory: a weak connection has time to recover,
     // and the server's disk can rest. mpv only ever adds to the file, and drops it when the film ends.
     let room = o.disk_room()
@@ -479,7 +491,7 @@ fn Outside.sing(mut o: Outside, s: State) needs { Native } {
     }
     if !o.singer.is_open() {
         let all = [x.clone() for x in o.mpv_options]
-        for x in ["vid=no", "volume=${decimal(s.prefs.volume * THEME_VOLUME)}", "audio-device=${if s.prefs.audio_device.is_empty() { "auto" } else { s.prefs.audio_device }}"] { all.push(x.clone()) }
+        for x in ["vid=no", "volume=${decimal(s.prefs.volume * THEME_VOLUME)}", "audio-device=${if has_output(s) && !s.prefs.audio_device.is_empty() { s.prefs.audio_device.clone() } else { "auto" }}"] { all.push(x.clone()) }
         o.singer = Mpv.open_quiet(all)
     }
     o.singer.command(["loadfile", "${s.base()}${with_query("/Audio/${o.song}/stream", [("static", "true"), ("ApiKey", s.token())])}"])
@@ -535,8 +547,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
                 o.cover = s.new_id()
                 if i.poster() is .Some(p) { Native.picture_start(o.cover, std.bytes.of_str("${s.base()}${p.path}"), [], 0, 0, 0) }
             }
-            let rate = if s.player.paused { 0.0 } else { s.player.speed }
-            Native.now_playing(std.bytes.of_str(i.card_title()), std.bytes.of_str(i.card_detail()), s.player.total(), s.player.position, rate, if i.is_music() { 0 } else { 1 })
+            Native.now_playing(std.bytes.of_str(i.card_title()), std.bytes.of_str(i.card_detail()), s.player.total(), s.player.position, s.player.pace(), if i.is_music() { 0 } else { 1 })
         }
         .ClosePlayer => {
             o.mpv.close()
@@ -550,6 +561,8 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             o.announced = ""
             o.cover = 0
             Native.now_playing_clear()
+            // One still to come would take the place of one that is needed by then.
+            o.sheets.for_each { _, id => Native.http_cancel(id) }
             Native.sheets_drop()
             o.sheets = Map.new()
             o.unpacked = []

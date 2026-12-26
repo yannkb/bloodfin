@@ -43,6 +43,7 @@ fn deck_title(mut v: ui.View<Msg>, s: State, mut want: Wants) {
             if !p.error.is_empty() { fill_line(mut v, "error", p.error, 12.0, ui.FACE_REGULAR, BAD) } else if p.is_open() && !by.is_empty() { fill_line(mut v, "detail", by, 12.0, ui.FACE_REGULAR, MUTED) }
             if s.remote.is_on() { fill_line(mut v, "where", "on ${s.remote.name}", 11.0, ui.FACE_MEDIUM, ACCENT_HOVER) }
         }
+        if p.shows_spinner(s.now) { spinner(mut v, "spin", 16.0) }
     }
 }
 
@@ -54,7 +55,7 @@ fn deck_middle(mut v: ui.View<Msg>, s: State, w: f32) {
     let songs = p.item.is("Audio")
     v.row("buttons", ui.Box { w: .Hug, h: .Fixed { pt: 38.0 }, gap: 6.0, align: .Center }) { mut v =>
         if songs { icon_button(mut v, "shuffle", "shuffle", if s.is_shuffled() { "In their own order" } else { "Shuffle" }, IconLook { on: s.is_shuffled(), ..up }, .Player(.Shuffle(!s.is_shuffled()))) }
-        else { icon_button(mut v, "rewind", jump_symbol(true, s.prefs.back), "Back ${s.prefs.back.to_u64()} s", IconLook { size: 16.0, ..up }, .Player(.Back)) }
+        else if !p.is_live() { icon_button(mut v, "rewind", jump_symbol(true, s.prefs.back), "Back ${s.prefs.back.to_u64()} s", IconLook { size: 16.0, ..up }, .Player(.Back)) }
         icon_button(mut v, "previous", "backward.end.fill", "Previous (⌘←)", IconLook { size: 15.0, ..up }, .Player(.Previous))
         icon_button(mut v, "toggle", if p.paused { "play.fill" } else { "pause.fill" }, if p.paused { "Play (Space)" } else { "Pause (Space)" }, IconLook { side: 38.0, size: 21.0, up: true }, .Player(.Toggle))
         icon_button(mut v, "next", "forward.end.fill", "Next (⌘→)", IconLook { size: 15.0, ..up }, .Player(.Next))
@@ -62,7 +63,7 @@ fn deck_middle(mut v: ui.View<Msg>, s: State, w: f32) {
             let r = s.line_up().repeat
             let (symbol, help, next): (str, str, Repeat) = match r { .Off => ("repeat", "Repeat all", .All), .All => ("repeat", "Repeat this song", .One), .One => ("repeat.1", "Don't repeat", .Off) }
             icon_button(mut v, "repeat", symbol, help, IconLook { on: r != .Off, ..up }, .Player(.Repeat(next)))
-        } else { icon_button(mut v, "forward", jump_symbol(false, s.prefs.forward), "Forward ${s.prefs.forward.to_u64()} s", IconLook { size: 16.0, ..up }, .Player(.Forward)) }
+        } else if !p.is_live() { icon_button(mut v, "forward", jump_symbol(false, s.prefs.forward), "Forward ${s.prefs.forward.to_u64()} s", IconLook { size: 16.0, ..up }, .Player(.Forward)) }
     }
     if p.is_live() || p.total() <= 0.0 { return }
     v.row("times", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, gap: 8.0, align: .Center }) { mut v =>
@@ -131,8 +132,9 @@ fn record(mut v: ui.View<Msg>, s: State, mut want: Wants, w: f32) {
         if i.album_id is .Some(album) && i.album is .Some(name) && !name.is_empty() { link(mut v, "album", name, 13.0, .OpenNamed { id: album.clone(), name: name.clone(), kind: "MusicAlbum" }) }
     }
     v.row("doing", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        let liked = i.user_data.is_favorite
-        icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { size: 18.0, on: liked }, .SetFavorite { id: i.id.clone(), on: !liked })
+        let main = s.main_of(i)
+        let liked = main.user_data.is_favorite
+        icon_button(mut v, "liked", if liked { "heart.fill" } else { "heart" }, if liked { "Remove from favorites" } else { "Add to favorites" }, IconLook { size: 18.0, on: liked }, .SetFavorite { id: main.id.clone(), on: !liked })
         icon_button(mut v, "menu", "ellipsis", "More", IconLook { size: 17.0 }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })
     }
 }
@@ -215,13 +217,14 @@ fn sung(mut v: ui.View<Msg>, s: State) {
         if p.lyrics.is_empty() { line(mut v, "none", "There are no lyrics for this song.", 14.0, ui.FACE_REGULAR, MUTED); return }
         for n in 0..p.lyrics.len() {
             let l = p.lyrics[n]
+            let words = if l.text.trim().is_empty() { "♪" } else { l.text.clone() }
             let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(if l.start.is_some() { veil(0xffffff, 0.08) } else { ui.Color.clear() }), radius: 8.0, pad: ui.Insets.xy(10.0, 5.0) })
             v.row_ix(n, ui.Box { style: st, w: .Fill, h: .Hug }) { mut v =>
                 if l.start is .Some(t) {
                     v.on_click(.Player(.SeekTo(t.to_f64() / TICKS)))
-                    v.describe(if now == .Some(n) { ui.SELECTED } else { 0 }, l.text)
+                    v.describe(if now == .Some(n) { ui.SELECTED } else { 0 }, words)
                 }
-                para(mut v, "text", if l.text.trim().is_empty() { "♪" } else { l.text.clone() }, 21.0, ui.FACE_SEMIBOLD, if l.start.is_none() || now == .Some(n) { TEXT } else { FAINT })
+                para(mut v, "text", words, 21.0, ui.FACE_SEMIBOLD, if l.start.is_none() || now == .Some(n) { TEXT } else { FAINT })
             }
         }
     }

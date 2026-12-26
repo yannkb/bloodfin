@@ -317,8 +317,9 @@ fn State.prepare_next(mut s: State) {
     if !p.started || p.ahead.is_some() || p.scrub.is_some() || total <= 0.0 || !s.goes_on() || s.queue.repeat == .One || s.in_party() || s.asks_first() { return }
     if total - p.position > EARLY * p.speed || p.duration <= 0.0 { return }
     let .Some(item) = p.next else { return }
-    // One that is to start at a certain place is opened there when it is its turn.
-    if s.queue.wished == item.id && s.queue.from.is_some() { return }
+    // One that is to start at a certain place is opened there when it is its turn. Where the same one twice in a row
+    // starts, the server knows only once this one has ended.
+    if (s.queue.wished == item.id && s.queue.from.is_some()) || (p.item.id == item.id && item.keeps_place()) { return }
     let key = s.new_id()
     let how = s.queue.how_for(item.id)
     let request = Request.playback(s.uid(), item, how, s.prefs.bitrate, 0.0)

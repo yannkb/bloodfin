@@ -155,6 +155,25 @@ test "a file that is no title of its own shares the title's place" {
     assert s.prefs.last_words.len() == 1 && s.prefs.last_words[0].id == "m"
 }
 
+test "a file that is no title of its own starts where the title was left, even when the server is slow to say" {
+    let s = in_a_list()
+    act(mut s, .Open("m"))
+    assert answer(mut s, "/Items/m?", 200, two_json("m", "m", 6000000000))
+    act(mut s, .PickSource(1))
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/Items/m/PlaybackInfo", 200, ways_json([version_json("m", "1080p"), version_json("b", "4K")]))
+    s.now += 4 * SECOND
+    s.tick()
+    assert answer(mut s, "/UserItems/b/UserData", 404, "") && !s.player.opened
+    s.now += 2 * SECOND
+    s.tick()
+    // It is given the time an answer may take from here on.
+    assert !s.player.opened
+    s.now += 4 * SECOND
+    s.tick()
+    assert s.player.opened && s.player.position == 600.0
+}
+
 test "without a choice it is the title's own file that plays" {
     let how = Choices {}
     let film = Item { id: "m", kind: "Movie" }
@@ -805,6 +824,16 @@ test "whoever goes while a channel is being tuned in to waits for the tuner" {
         }
         assert whose(u, "/Sessions/Logout") == ["tok http://srv/Sessions/Logout"] && whose(u, "/LiveStreams/Close").len() <= 1
     }
+}
+
+test "a channel that shows no picture gives its tuner back at once" {
+    let s = signed_in()
+    act(mut s, .WatchChannel { id: "c", name: "One" })
+    assert answer(mut s, "/Items/c/PlaybackInfo", 200, CHANNEL_WAY)
+    s.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    assert !s.player.error.is_empty() && waiting(s, "/LiveStreams/Close?liveStreamId=live") == 1
+    press(mut s, .Stop)
+    assert whose(s, "/LiveStreams/Close").len() == 1
 }
 
 test "a tuner is given back once" {

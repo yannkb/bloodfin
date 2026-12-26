@@ -84,6 +84,7 @@ void jf_layer_show(void *layer, void *surface); // from any thread
 void jf_window_player(uint64_t window, int32_t on, int32_t controls); // hides the title bar buttons with the player's controls
 int32_t jf_window_fullscreen(uint64_t window); // 0 in a window, 1 in full screen, 2 on the way in or out
 void jf_keep_awake(int32_t on); // the display with 1, only the Mac with 2 or 3, neither with 0
+int32_t jf_has_output(const uint8_t *id, size_t len); // whether the sound output that macOS knows as `id` is connected
 double jf_free_space(const uint8_t *dir, size_t len); // in bytes, 0 when unknown
 void jf_open_file(const uint8_t *path, size_t len); // in whatever app opens such files
 // Asks for text of several lines in a panel of its own. The answer comes through `jf_edited`.

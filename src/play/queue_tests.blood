@@ -203,6 +203,19 @@ test "the same title twice in a row plays twice" {
     assert s.player.item.id == "b"
 }
 
+test "the second of two that are the same starts at its start" {
+    let s = signed_in()
+    s.play_list([clip("a"), clip("a"), clip("b")], 0, false, .None)
+    opens(mut s)
+    // Near its end the server only knows how far the first one is.
+    plays_at(mut s, 560.0)
+    plays_at(mut s, 599.9)
+    assert waiting(s, "/UserItems/a/UserData") == 0
+    finishes(mut s)
+    hear_reports(mut s)
+    assert s.queue.at == 1 && answer(mut s, "/UserItems/a/UserData", 200, user_data_json(0, true)) && s.player.position == 0.0
+}
+
 test "a list goes on from the place it was started at" {
     let s = signed_in()
     s.play_list([clip("a"), Item { id: "f", kind: "Folder" }, clip("b"), clip("a"), clip("c"), clip("a")], 3, false, .None)
@@ -470,4 +483,23 @@ test "a channel doesn't get into a list" {
     let s = four()
     s.enqueue([Item { id: "tv", name: "One", kind: "TvChannel" }, clip("x")], false)
     assert order(s) == "abcdx"
+}
+
+test "whoever stops while trailers are looked for sees neither them nor the film" {
+    for way in ["button", "key", "another device"] {
+        let s = playing(0)
+        s.prefs.trailers = true
+        act(mut s, .Play { id: "m", resume: false })
+        assert waiting(s, "/Items/m/Intros") == 1
+        match way { "button" => press(mut s, .Stop), "key" => act(mut s, .Escape), _ => hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"Back\"}}") }
+        assert !s.player.is_open() && answer(mut s, "/Items/m/Intros", 200, list_json([trailer("t1")], 1))
+        assert !s.player.is_open()
+    }
+    // But what plays may end meanwhile.
+    let t = playing(0)
+    t.prefs.trailers = true
+    act(mut t, .Play { id: "m", resume: false })
+    plays_at(mut t, 5999.9)
+    ends(mut t)
+    assert answer(mut t, "/Items/m/Intros", 200, list_json([trailer("t1")], 1)) && t.player.item.id == "t1"
 }

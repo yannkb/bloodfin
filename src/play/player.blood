@@ -259,10 +259,14 @@ pub fn Player.is_live(p: Player) -> bool { p.item.is("TvChannel") }
 
 pub fn Player.is_busy(p: Player) -> bool { p.error.is_empty() && !p.asks && (!p.started || p.stalled || p.seeking) }
 
+/// How fast it goes on right now, 0 while it stands still.
+pub fn Player.pace(p: Player) -> f64 { if p.paused || p.asks || !p.error.is_empty() { 0.0 } else { p.speed } }
+
 /// Whether waiting has gone on long enough to say so.
 pub fn Player.shows_spinner(p: Player, now: u64) -> bool {
-    if !p.error.is_empty() || p.asks { return false }
-    if !p.started { return true }
+    if !p.is_open() || !p.error.is_empty() || p.asks { return false }
+    // A film has nothing to show until it starts. Between two songs that is no more than a moment.
+    if !p.started && !p.item.is_music() { return true }
     if p.busy_since is .Some(t) { now >= t + PATIENCE } else { false }
 }
 
@@ -453,12 +457,19 @@ fn State.begin_anew(mut s: State, move item: Item, move how: Choices, at: Option
     let same = s.player.is_open() && s.player.item.id == item.id
     s.begin(move item, move how, at)
     if !same { return }
-    s.player.declined = false
+    s.player.start_over()
     if s.queue.is_list() { s.neighbours(); return }
     s.player.next = .None
     s.player.previous = .None
     let i = s.player.item.clone()
     s.ask_around(i, i.id)
+}
+
+/// The same title plays anew: what happened the last time doesn't count any more.
+fn Player.start_over(mut p: Player) {
+    p.declined = false
+    p.skipped = []
+    p.broke_at = -1.0
 }
 
 /// Whether where it was left matters. A song starts at its start.
@@ -572,7 +583,10 @@ fn State.on_no_place(mut s: State, key: u64, id: str, status: i32) {
         }
         if s.player.key == key && s.player.kept_as == id && s.player.item.id != id {
             s.player.kept_as = s.player.item.id.clone()
+            // What the app knows about the title has to do if this takes too long as well.
+            s.player.position = s.last_known(s.player.item, Choices {})
             s.player.place = .Unknown
+            s.player.place_by = s.now + PLACE_WAIT
             s.ask_file()
             s.ask_place()
             return
@@ -680,7 +694,9 @@ fn State.fail_playback(mut s: State, key: u64, why: str, lost: bool = false) {
     if s.player.ahead is .Some(a) && a.key == key { s.player.ahead = .Some(Ahead { key: 0, ..a.clone() }) }
     if s.player.key != key { return }
     if !lost && s.gives_way(why) { return }
+    s.stop_nudging()
     s.end_report()
+    s.let_go()
     s.player.error = why.clone()
     // The bar then offers to play it.
     if s.player.item.is_music() { s.player.paused = true }
@@ -688,6 +704,7 @@ fn State.fail_playback(mut s: State, key: u64, why: str, lost: bool = false) {
     s.player.started = false
     s.player.ahead = .None
     s.outbox.push(.Command(["stop"]))
+    s.outbox.push(.NowPlaying)
     // Nobody should wait for what won't come.
     if s.in_party() { s.party.follows = false; s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":true}") }
 }
@@ -706,7 +723,7 @@ fn State.gives_way(mut s: State, why: str) -> bool {
 
 pub fn State.on_news(mut s: State, move e: MpvNews) {
     if e is .Text { name, value } && name == "audio-device-list" {
-        if decoded<Vec<Device>>(std.bytes.of_str(value)) is .Some(all) { s.devices = move all }
+        if decoded<Vec<Device>>(std.bytes.of_str(value)) is .Some(all) { s.devices = move all; s.follow_outputs() }
         return
     }
     if !s.player.is_open() { return }
@@ -781,6 +798,17 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
     }
 }
 
+/// Where sound goes now: to the chosen output, or wherever the Mac sends it while that is gone.
+pub fn State.output(s: State) -> str { if s.output_gone || s.prefs.audio_device.is_empty() { "auto" } else { s.prefs.audio_device.clone() } }
+
+/// An output was connected or is gone. mpv would play to one that is gone without a sound.
+fn State.follow_outputs(mut s: State) {
+    let was = s.output()
+    s.output_gone = !s.prefs.audio_device.is_empty() && !s.devices.any(|d| d.name == s.prefs.audio_device)
+    let now = s.output()
+    if now != was { s.set("audio-device", now) }
+}
+
 fn known(x: f64) -> bool { x == x }
 
 /// Where mpv is, NaN while it doesn't know. This comes many times a second, so it is no news.
@@ -807,7 +835,8 @@ fn State.skip_by_itself(mut s: State) {
 
 /// To the end of a marked part. After one that lasts to the end of the file comes the next title.
 fn State.skip_segment(mut s: State, x: Segment, by_itself: bool = false) {
-    if x.ends() < s.player.total() - LAST_SECONDS { s.seek(x.ends()); return }
+    let total = s.player.total()
+    if total <= 0.0 || x.ends() < total - LAST_SECONDS { s.seek(x.ends()); return }
     if !s.goes_on() || s.queue.repeat == .One { s.seek(x.ends()); return }
     if by_itself {
         // At the end it asks.
@@ -842,6 +871,7 @@ fn State.on_finished(mut s: State) {
         let way = s.player.way
         let (item, how) = (s.player.item.clone(), way.choices())
         s.begin(move item, move how, .Some(0.0))
+        s.player.start_over()
         s.neighbours()
     } else if s.goes_on() {
         if s.asks_first() { s.end_report(); s.player.asks = true; return }
@@ -1178,7 +1208,7 @@ fn State.show_subtitle(mut s: State, index: i64, slot: str) {
 /// Shows the second subtitle, once mpv has it.
 fn State.show_second(mut s: State) {
     s.player.second_waits = false
-    if s.player.second < 0 { return }
+    if s.player.second < 0 || (s.player.way.subtitle ?? -1) < 0 { return }
     let own = s.player.way.own_subtitle(s.player.second)
     if own != "no" { s.set("secondary-sid", own) } else { s.show_subtitle(s.player.second, "secondary-sid") }
 }
@@ -1194,6 +1224,10 @@ fn State.pick_subtitle(mut s: State, index: i64) {
     if index < 0 { s.player.last_subtitle = was }
     s.player.way.subtitle = .Some(index)
     s.player.chose = true
+    // The second one goes off and on with the first. mpv takes no track twice.
+    let second = s.player.second
+    if second >= 0 && (index < 0 || index == second) { s.set("secondary-sid", "no") }
+    if index == second { s.player.second = -1 }
     if s.player.way.is_burnt_in(was) || s.player.way.is_burnt_in(index) {
         s.restart()
         return
@@ -1201,6 +1235,7 @@ fn State.pick_subtitle(mut s: State, index: i64) {
     let own = s.player.way.own_subtitle(index)
     s.set("sid", own)
     if own == "no" { s.show_subtitle(index, "sid") }
+    if was < 0 { s.show_second() }
     s.tracks_changed()
 }
 
@@ -1299,7 +1334,10 @@ pub fn Prefs.options(p: Prefs) -> Vec<(str, str)> {
 fn State.let_play(mut s: State, on: bool) {
     if s.in_party() { s.ask_party(if on { "Unpause" } else { "Pause" }, "") }
     // It pauses at once, but goes on only together with the others.
-    if !on || !s.in_party() { s.set("pause", yes(!on)) }
+    if on && s.in_party() { return }
+    s.set("pause", yes(!on))
+    // There may be no mpv yet that could hear it.
+    if !s.player.opened { s.player.paused = !on }
 }
 
 /// To the next title. Whoever does that during the credits has seen this one, however early they start.
@@ -1392,6 +1430,7 @@ pub fn State.control(mut s: State, c: Control) {
         .Device(n) => if n < s.devices.len() {
             s.player.menu = .None
             let name = s.devices[n].name.clone()
+            s.output_gone = false
             s.change_prefs { mut p => p.audio_device = name.clone() }
         }
         .Menu(m) => {
@@ -1412,7 +1451,8 @@ pub fn State.control(mut s: State, c: Control) {
         .Moved => {}
         // Whoever isn't watching along may have another title on.
         .Retry => if s.party.is_on() && !s.party.follows && s.player.item.playlist_item_id == .Some(s.party.entry()) { s.on_party_act(.Follow) } else { s.player.paused = false; s.restart() }
-        .Stop => s.stop()
+        // Also what waits for its trailers or its list. The end of what plays calls off nothing.
+        .Stop => { s.starts = 0; s.stop() }
     }
 }
 
@@ -1447,7 +1487,7 @@ fn State.tick_player(mut s: State) {
     if !s.player.is_open() { return }
     if s.player.started && s.player.report_at <= s.now { s.report(.Progress) }
     if s.player.ready && s.player.place != .Known && s.player.place_by <= s.now { s.on_place(s.player.key, s.player.kept_as.clone(), .None) }
-    if !s.player.shows_controls(s.now) { s.player.point = .None }
+    if s.player.fills() && !s.player.shows_controls(s.now) { s.player.point = .None }
     if s.player.is_busy() {
         if s.player.busy_since.is_none() { s.player.busy_since = .Some(s.now) }
     } else {

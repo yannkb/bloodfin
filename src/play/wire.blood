@@ -282,7 +282,7 @@ fn State.on_order(mut s: State, o: Order) {
         "GoHome" => if !s.player.fills() && !s.pages.is_empty() { s.go_home() }
         "GoToSettings" => if !s.player.fills() && !s.pages.is_empty() { s.show("profile", "") }
         "GoToSearch" => if !s.player.fills() && !s.pages.is_empty() { s.go_search() }
-        "Back" => if s.player.fills() { s.stop() } else { s.back() }
+        "Back" => if s.player.fills() { s.control(.Stop) } else { s.back() }
         "MoveUp" => s.want_scroll = -90.0
         "MoveDown" => s.want_scroll = 90.0
         "PageUp" => s.want_scroll = -s.h * 0.8

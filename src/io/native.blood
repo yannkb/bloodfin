@@ -43,6 +43,7 @@ pub extern service Native {
     fn window_float(window: u64, on: i32) = "jf_window_float"
     fn window_movable(window: u64, on: i32) = "jf_window_movable"
     fn keep_awake(on: i32) = "jf_keep_awake"
+    fn has_output(id: [u8]) -> i32 = "jf_has_output"
     fn hide_cursor() = "jf_hide_cursor"
     fn host_name(mut dst: [u8]) -> u64 = "jf_host_name"
     fn free_space(dir: [u8]) -> f64 = "jf_free_space"

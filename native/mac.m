@@ -3,6 +3,7 @@
 // and media keys with the Now Playing panel.
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
@@ -143,6 +144,17 @@ static void look_up_sound(void) {
         AudioComponentDescription output = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple, 0, 0 };
         AudioComponentFindNext(NULL, &output);
     });
+}
+
+int32_t jf_has_output(const uint8_t *id, size_t len) {
+    @autoreleasepool {
+        CFStringRef name = (__bridge CFStringRef)text(id, len);
+        AudioObjectPropertyAddress what = { kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+        AudioObjectID found = kAudioObjectUnknown;
+        UInt32 size = sizeof found;
+        // Without an answer mpv may as well try.
+        return AudioObjectGetPropertyData(kAudioObjectSystemObject, &what, sizeof name, &name, &size, &found) != noErr || found != kAudioObjectUnknown;
+    }
 }
 
 int32_t jf_modifiers(void) {

@@ -183,6 +183,7 @@ fn timeline(mut v: ui.View<Msg>, s: State, w: f32) {
         }
         if active { grip(mut v, played, 14.0) }
         v.rect("hit", ui.Box { w: .Fill, h: .Fill })
+        v.describe(0, "Timeline")
         v.on_input { move e =>
             match e.kind {
                 .Move => .Send(.Player(.Point(.Some(std.num.clamp<f32>(e.x / w, 0.0, 1.0)))))
@@ -265,6 +266,7 @@ fn volume(mut v: ui.View<Msg>, s: State, o: IconLook, slider: bool) {
         bar_part(mut v, "level", at, 4.0, ink(TEXT))
         grip(mut v, std.num.clamp<f32>(at, 5.0, VOLUME_W - 5.0), 10.0)
         v.rect("hit", ui.Box { w: .Fill, h: .Fill })
+        v.describe(0, "Volume")
         v.on_drag { e =>
             match e.kind {
                 .Start | .Move | .End => .Some(.Player(.Volume(e.ratio_x().to_f64() * 100.0)))
@@ -316,7 +318,7 @@ fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
         }
         .Device => {
             let out = [leads_back("Sound output", if p.item.is_music() { .More } else { .Audio })]
-            for n in 0..s.devices.len() { out.push(choice(s.devices[n].label(), "", s.devices[n].name == s.prefs.audio_device || (s.prefs.audio_device.is_empty() && s.devices[n].name == "auto"), .Player(.Device(n)))) }
+            for n in 0..s.devices.len() { out.push(choice(s.devices[n].label(), "", s.devices[n].name == s.output(), .Player(.Device(n)))) }
             out
         }
         .Subtitle => {
@@ -390,7 +392,7 @@ fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
 pub fn Device.label(d: Device) -> str { if d.name == "auto" { "Follow the Mac" } else if d.description.is_empty() { d.name.clone() } else { d.description.clone() } }
 
 fn State.device_name(s: State) -> str {
-    for d in s.devices { if d.name == s.prefs.audio_device { return d.label() } }
+    for d in s.devices { if d.name == s.output() { return d.label() } }
     ""
 }
 

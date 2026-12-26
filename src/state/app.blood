@@ -594,6 +594,8 @@ pub struct State {
     wire: Wire = Wire {}
     /// Where sound can go, once the player has run.
     devices: Vec<Device> = []
+    /// The chosen one isn't connected.
+    output_gone: bool = false
     toasts: Vec<Toast> = []
     /// Uploaded pictures by path.
     pictures: Map<str, Texture> = Map.new()
@@ -971,7 +973,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             else if s.deck().menu != .None { s.control(.CloseMenu) }
             else if s.player.fills() {
                 if s.fullscreen { cmds.fullscreen() }
-                else { s.stop() }
+                else { s.control(.Stop) }
             } else if s.photos.is_open() { s.on_photo_key(if s.photos.close { .Closer } else { .Close }) }
             else if !s.picks.is_empty() { s.picks = [] }
             else if !s.pages.is_empty() {

@@ -159,6 +159,9 @@ fn heading(label: str) -> Choice { Choice { label: label.clone(), head: true, ms
 
 fn Choice.is_rule(c: Choice) -> bool { c.label.is_empty() }
 
+/// What VoiceOver calls it.
+fn Choice.name(c: Choice) -> str { if c.detail.is_empty() { c.label.clone() } else { "${c.label}, ${c.detail.replace(" ›", "")}" } }
+
 fn Choice.height(c: Choice) -> f32 { if c.is_rule() { 9.0 } else if c.head { 28.0 } else { ROW_H } }
 
 /// The size of the button a menu hangs from, and which way the menu opens.
@@ -226,7 +229,7 @@ fn menu_panel(mut v: ui.View<Msg>, choices: Vec<Choice>, w: f32, most_h: f32, fi
                 let one = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(HOVER)), pressed_bg: .Some(ink(HOVER)), radius: 6.0, pad: ui.Insets.xy(9.0, 0.0) })
                 v.row_ix(at, ui.Box { style: one, h: .Fixed { pt: ROW_H }, gap: 8.0, align: .Center }) { mut v =>
                     v.on_click(c.msg.clone())
-                    v.describe(ui.SELECTABLE | (if c.on { ui.SELECTED } else { 0 }), c.label)
+                    v.describe(ui.SELECTABLE | (if c.on { ui.SELECTED } else { 0 }), c.name())
                     if ticks { if c.on { icon(mut v, "mark", "checkmark", 11.0, ACCENT) } else { v.spacer("mark", .Fixed { pt: 13.75 }, .Fixed { pt: 1.0 }) } }
                     if !c.symbol.is_empty() { v.col("symbol", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => icon(mut v, "icon", c.symbol, 13.0, MUTED) } }
                     fill_line(mut v, "label", c.label, 13.0, ui.FACE_REGULAR, TEXT)

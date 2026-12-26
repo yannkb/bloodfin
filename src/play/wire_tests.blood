@@ -222,6 +222,8 @@ test "what a television said before it was told something doesn't undo that" {
     s.outbox = []
     press(mut s, .Jump(40))
     assert sent(s, "/Sessions/tv/Playing?").is_empty()
+    press(mut s, .Jump(1))
+    assert sent(s, "/Sessions/tv/Playing?").contains("startIndex=1")
     // Asked right after it was told to go somewhere, it still says where it was.
     let t = with_tv(100)
     act(mut t, .PlayOn("tv"))
@@ -229,6 +231,16 @@ test "what a television said before it was told something doesn't undo that" {
     for _ in 0..2 { t.now += SECOND / 4; t.tick() }
     assert answer(mut t, "/Sessions?controllableByUserId", 200, tv_json(101, "false"))
     assert (t.deck().position - 600.5).abs() < 0.01
+}
+
+test "a television that plays nothing isn't waited for" {
+    let s = signed_in()
+    s.prefs.device_id = "me"
+    act(mut s, .Menu(.Peers))
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, "[{\"Id\":\"tv\",\"DeviceId\":\"d1\",\"DeviceName\":\"Salon\"}]")
+    act(mut s, .PlayOn("tv"))
+    s.now += 60 * SECOND
+    assert s.has_deck() && !s.deck().is_open() && !s.deck().shows_spinner(s.now)
 }
 
 test "the volume of a television is sent once it settles" {
