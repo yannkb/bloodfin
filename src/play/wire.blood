@@ -117,7 +117,8 @@ fn Wire.next_tick(l: Wire, film: bool) -> Option<u64> {
 
 /// Something came over the connection, or it ended. True when that changed something in sight.
 pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
-    if s.session.is_none() { return false }
+    // Before it is opened, this is still the line of the account used before.
+    if s.session.is_none() || s.wire.open_at.is_some() { return false }
     if status == WIRE_CLOSED {
         s.wire.up = false
         s.wire.alive_at = .None
@@ -141,7 +142,8 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
         }
         "LibraryChanged" => s.renew_soon(true)
         "UserDataChanged" => if decoded<SaidSeen>(body) is .Some(x) && x.data.user_id == s.uid() { s.on_seen(x.data.user_data_list) }
-        "UserUpdated" => s.send(.Me, Request.me())
+        // It may be about what they can see.
+        "UserUpdated" => { s.send(.Me, Request.me()); s.renew_soon(true) }
         "SyncPlayGroupUpdate" => s.on_party_news(body)
         "SyncPlayCommand" => if decoded<SaidPartyOrder>(body) is .Some(x) { s.on_party_order(x.data) }
         "ServerRestarting" => s.say("The server is restarting.")
@@ -165,7 +167,8 @@ fn State.ask_awake(mut s: State) {
 /// The answer to that. Once it has started, it hears what it has to.
 fn State.on_awake(mut s: State, id: u64, status: i32) {
     if !s.wire.up || s.wire.asked != id { return }
-    if status == 503 {
+    // A proxy in front of it has words of its own for that, or it doesn't get to answer in time.
+    if status < 0 || status >= 500 {
         s.wire.was_away = true
         s.wire.ask_at = .Some(s.now + std.num.min<u64>(s.wire.asks, 15) * 2 * SECOND)
         return
@@ -191,11 +194,12 @@ fn State.renew_soon(mut s: State, lists: bool) {
 fn State.on_seen(mut s: State, all: Vec<Seen>) {
     let news = false
     for x in all {
-        if s.find(x.item_id) is .Some(i) && i.user_data.played == x.played && i.user_data.is_favorite == x.is_favorite && i.user_data.playback_position_ticks == x.playback_position_ticks { continue }
+        let now = UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count }
+        if s.find(x.item_id) is .Some(i) && i.user_data == now { continue }
         news = true
         // What this app plays it knows better itself.
         if s.player.is_open() && s.player.kept_as == x.item_id { continue }
-        s.each_copy(x.item_id) { mut d => d = UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count } }
+        s.each_copy(x.item_id) { mut d => d = now }
     }
     // Shelves such as Continue Watching have other titles now.
     if news { s.renew_soon(false) }

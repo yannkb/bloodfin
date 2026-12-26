@@ -90,14 +90,16 @@ pub fn State.loudness(s: State) -> (f64, bool) { if s.remote.is_on() { (s.remote
 
 fn State.ask_peers(mut s: State) { s.send(.Peers, Request.get("/Sessions", [("controllableByUserId", s.uid())])) }
 
-fn State.on_peers(mut s: State, body: [u8]) {
-    let .Some(all) = decoded<Vec<Peer>>(body) else { return }
+/// False when the answer can't be read.
+fn State.on_peers(mut s: State, body: [u8]) -> bool {
+    let .Some(all) = decoded<Vec<Peer>>(body) else { return false }
     s.peers = [p.clone() for p in all if p.device_id != s.prefs.device_id]
-    if !s.remote.is_on() { return }
+    if !s.remote.is_on() { return true }
     s.remote.ask_at = .Some(s.now + ASK_DEVICE)
-    for n in 0..s.peers.len() { if s.peers[n].id == s.remote.id { let p = s.peers[n].clone(); s.follow_peer(p); return } }
+    for n in 0..s.peers.len() { if s.peers[n].id == s.remote.id { let p = s.peers[n].clone(); s.follow_peer(p); return true } }
     s.say("${s.remote.name} is no longer there.")
     s.play_here()
+    true
 }
 
 /// Plays on this Mac again. The other device goes on with what it plays.

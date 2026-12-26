@@ -11,6 +11,10 @@ test "server addresses" {
     for near in ["http://nas", "http://nas.local:8096", "http://192.168.1.10:8096/jf", "http://172.20.0.4", "http://100.101.2.3:8096", "http://localhost:18096", "http://[::1]:8096", "https://media.example.org"] { assert !is_open(near) }
     for far in ["http://media.example.org:8096", "http://8.8.8.8", "http://172.32.0.1", "http://[2001:db8::1]:8096"] { assert is_open(far) }
     assert server_url("  ") == ""
+    // Capitals mean nothing before the path, and something in it.
+    assert server_url("HTTPS://Media.Example.org/Jelly") == "https://media.example.org/Jelly" && server_url("Http://NAS:8096") == "http://nas:8096"
+    assert server_url("Nas.LOCAL/Jelly") == "http://nas.local/Jelly" && server_url("Media.Example.ORG") == "https://media.example.org"
+    assert !is_open("http://NAS.Local:8096")
 }
 
 test "queries are escaped and skip empty values" {

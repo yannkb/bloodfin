@@ -1,7 +1,7 @@
 /// The live connection, and controlling another device.
 namespace bloodfin
 
-/// What was sent to the server on the connection, and how often it was opened.
+/// How often the connection was opened.
 fn opened(s: State) -> u64 {
     let n: u64 = 0
     for j in s.outbox { if j is .OpenWire { .. } { n += 1 } }
@@ -31,8 +31,9 @@ test "a server that is still starting is left alone until it answers" {
     s.outbox = []
     hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
     let waits: Vec<u64> = []
-    for _ in 0..3 {
-        assert answer(mut s, "/System/Info/Public", 503, "<html>") && s.wire.renew_at.is_none() && s.toasts.is_empty()
+    // A proxy in front of it has words of its own for that, or says nothing.
+    for status in [503i32, 502, -1001] {
+        assert answer(mut s, "/System/Info/Public", status, "<html>") && s.wire.renew_at.is_none() && s.toasts.is_empty()
         s.wire.alive_at = .None
         assert s.wire.next_tick(false) == s.wire.ask_at
         let at = s.wire.ask_at ?? 0
@@ -45,6 +46,8 @@ test "a server that is still starting is left alone until it answers" {
     let early = s.clone()
     let _ = s.on_wire(0, [])
     assert s.wire.ask_at.is_none()
+    s.now = s.wire.open_at ?? 0
+    s.tick()
     hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
     assert answer(mut s, "/System/Info/Public", -1005, "") && waiting(s, "/Sessions/Capabilities/Full") == 0
     // Then it hears what this app can do, and the app what it couldn't learn when it began.
@@ -64,6 +67,42 @@ test "a server that is still starting is left alone until it answers" {
     let t = signed_in()
     line_is_back(mut t)
     assert t.wire.renew_at.is_none() && waiting(t, "/Sessions/Capabilities/Full") == 1
+}
+
+test "what the line of another account still says isn't for this one" {
+    let s = signed_in()
+    s.keep_session(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+    s.know_also([boss()])
+    act(mut s, .SwitchTo(0))
+    hears(mut s, "{\"MessageType\":\"Play\",\"Data\":{\"ItemIds\":[\"m\"],\"PlayCommand\":\"PlayNow\"}}")
+    assert !s.wire.up && waiting(s, "ids=m") == 0
+    line_is_back(mut s)
+    assert s.wire.up && waiting(s, "http://other/Sessions/Capabilities/Full") == 1
+}
+
+test "what an administrator changes about the user is taken in" {
+    let s = in_a_list()
+    assert answer(mut s, "/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\"}")
+    hears(mut s, "{\"MessageType\":\"UserUpdated\",\"Data\":{\"Id\":\"u\"}}")
+    assert waiting(s, "/Users/Me") == 1
+    // It may be about which libraries they see.
+    s.outbox = []
+    s.now += 3 * SECOND
+    s.tick()
+    assert waiting(s, "/UserViews") == 1 && waiting(s, "/Items?") == 1
+}
+
+test "the server hears at once whether others may play to this Mac" {
+    let s = signed_in()
+    s.change_prefs { mut p => p.controllable = false }
+    assert sent(s, "/Sessions/Capabilities/Full").contains("\"SupportsMediaControl\":false")
+    s.change_prefs { mut p => p.controllable = true }
+    assert sent(s, "/Sessions/Capabilities/Full").contains("\"SupportsMediaControl\":true")
+    let n = waiting(s, "/Sessions/Capabilities/Full")
+    act(mut s, .Autoplay(false))
+    let out = State {}
+    out.change_prefs { mut p => p.controllable = false }
+    assert waiting(s, "/Sessions/Capabilities/Full") == n && waiting(out, "/Sessions") == 0
 }
 
 test "the server hears a sign of life twice in the time it allows" {
@@ -113,6 +152,16 @@ test "what was watched elsewhere shows here" {
     assert !s.page().items[0].user_data.played
     hears(mut s, "{\"MessageType\":\"UserDataChanged\",\"Data\":{\"UserId\":\"u\",\"UserDataList\":[{\"ItemId\":\"m\",\"Played\":true,\"IsFavorite\":true}]}}")
     assert s.page().items[0].user_data.played && s.page().items[0].user_data.is_favorite
+    // Of a show only the count of what is left may change.
+    s.pages[1].items[0].user_data = UserData { unplayed_item_count: .Some(5) }
+    s.wire.renew_at = .None
+    let left = "{\"MessageType\":\"UserDataChanged\",\"Data\":{\"UserId\":\"u\",\"UserDataList\":[{\"ItemId\":\"m\",\"UnplayedItemCount\":4}]}}"
+    hears(mut s, left)
+    assert s.page().items[0].user_data.unplayed_item_count == .Some(4) && s.wire.renew_at.is_some()
+    // The same once more is no news.
+    s.wire.renew_at = .None
+    hears(mut s, left)
+    assert s.wire.renew_at.is_none()
 }
 
 test "another device controls what plays here, if it may" {
@@ -241,6 +290,17 @@ test "a television that plays nothing isn't waited for" {
     act(mut s, .PlayOn("tv"))
     s.now += 60 * SECOND
     assert s.has_deck() && !s.deck().is_open() && !s.deck().shows_spinner(s.now)
+}
+
+test "a television is asked again after an answer that can't be read" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    s.now += 2 * SECOND
+    s.tick()
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, "<html>") && s.remote.is_on()
+    s.now += 6 * SECOND
+    s.tick()
+    assert waiting(s, "/Sessions?controllableByUserId") == 1
 }
 
 test "the volume of a television is sent once it settles" {

@@ -1305,12 +1305,13 @@ fn State.go_chapter(mut s: State, by: i64) {
     s.seek(at)
 }
 
-/// Changes settings, keeps them, and tells mpv what is new for it.
+/// Changes settings, keeps them, and tells mpv and the server what is new for them.
 pub fn State.change_prefs(mut s: State, change: |mut Prefs| -> ()) {
-    let was = s.prefs.options()
+    let (was, open) = (s.prefs.options(), s.prefs.controllable)
     change(mut s.prefs)
     let now = s.prefs.options()
     for i in 0..now.len() { if now[i].1 != was[i].1 { s.set(now[i].0, now[i].1) } }
+    if s.prefs.controllable != open && s.session.is_some() { s.send(.Ignored, Request.abilities(s.prefs.controllable)) }
     s.outbox.push(.KeepPrefs)
 }
 

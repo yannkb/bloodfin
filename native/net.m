@@ -389,15 +389,13 @@ static NSURLSessionWebSocketTask *line;
 
 static void listen(NSURLSessionWebSocketTask *t) {
     [t receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *m, NSError *err) {
-        @synchronized(replies) { if (t != line) return; }
-        if (err) {
-            @synchronized(replies) { line = nil; }
-            finish(JF_LINE, JF_LINE_CLOSED, nil, 0, 0);
-            return;
-        }
         NSData *body = m.type == NSURLSessionWebSocketMessageTypeString ? [m.string dataUsingEncoding:NSUTF8StringEncoding] : m.data;
-        finish(JF_LINE, JF_LINE_MESSAGE, body, 0, 0);
-        listen(t);
+        @synchronized(replies) {
+            if (t != line) return;
+            if (err) line = nil;
+            finish(JF_LINE, err ? JF_LINE_CLOSED : JF_LINE_MESSAGE, err ? nil : body, 0, 0);
+        }
+        if (!err) listen(t);
     }];
 }
 
@@ -429,6 +427,8 @@ void jf_line_close(void) {
     @synchronized(replies) {
         t = line;
         line = nil;
+        // What it said before isn't for whoever comes next.
+        [replies filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(JfReply *r, NSDictionary *_) { return r.ident != JF_LINE; }]];
     }
     [t cancelWithCloseCode:NSURLSessionWebSocketCloseCodeNormalClosure reason:nil];
 }

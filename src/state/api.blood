@@ -130,16 +130,22 @@ pub fn server_url(typed: str) -> str {
     let end = all.len()
     while end > 0 && all.byte(end - 1) == '/' { end -= 1 }
     let s = all[0..end].clone()
-    if s.is_empty() || s.starts_with("http://") || s.starts_with("https://") { return s }
-    let host: str = s.split("/")[0].clone()
-    if host.contains(":") || is_near(host) || is_ipv4(host) { "http://$s" } else { "https://$s" }
+    // Capitals mean something in the path only.
+    let small = s.lower()
+    let scheme = if small.starts_with("http://") { "http://" } else if small.starts_with("https://") { "https://" } else { "" }
+    let rest = s[scheme.len()..s.len()].clone()
+    let host = rest.split("/")[0].clone()
+    let path = rest[host.len()..rest.len()].clone()
+    host = host.lower()
+    if host.is_empty() { return s }
+    if !scheme.is_empty() { "$scheme$host$path" } else if host.contains(":") || is_near(host) || is_ipv4(host) { "http://$host$path" } else { "https://$host$path" }
 }
 
 /// Whether what is sent to this address crosses the internet for everyone on the way to read.
 pub fn is_open(url: str) -> bool {
     if !url.starts_with("http://") { return false }
     let rest = url[7..url.len()].clone()
-    let host: str = rest.split("/")[0].clone()
+    let host = rest.split("/")[0].lower()
     !is_near(if host.starts_with("[") { host } else { host.split(":")[0].clone() })
 }
 

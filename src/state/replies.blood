@@ -243,7 +243,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             if s.player.item.id == item { s.player.lyrics = r.lyrics.clone() }
             if s.remote.player.item.id == item { s.remote.player.lyrics = r.lyrics.clone() }
         }
-        .Peers => s.on_peers(body)
+        .Peers => if !s.on_peers(body) { s.on_failure(id, .Peers, UNREADABLE, problem(UNREADABLE)) }
         .PeerQueue => s.on_peer_queue(id, body)
         .Told => {}
         .Ordered(o) => if !o.starts() || s.starts == id { s.on_ordered(o, body) }

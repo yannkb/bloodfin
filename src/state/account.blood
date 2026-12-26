@@ -54,8 +54,8 @@ fn State.on_pin_used(mut s: State, pin: str, x: PinUsed) {
     s.say("The PIN is now the password of ${x.users_reset[0]}. Change it once you are signed in.")
 }
 
-/// Whether both are the same user on the same server.
-fn Session.is_same(a: Session, b: Session) -> bool { a.server == b.server && a.user_id == b.user_id }
+/// Whether both are the same user on the same server. Earlier versions kept an address as it was typed.
+fn Session.is_same(a: Session, b: Session) -> bool { a.server.lower() == b.server.lower() && a.user_id == b.user_id }
 
 /// Remembers who just signed in, in place of an older sign-in of theirs.
 fn State.keep_session(mut s: State, x: Session) {

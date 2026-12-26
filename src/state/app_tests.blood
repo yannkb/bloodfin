@@ -282,6 +282,14 @@ test "a server that only leads to another address is asked there from then on" {
     assert waiting(s, "https://media.example.org/jf/Users/AuthenticateByName") == 1
 }
 
+test "an account kept with capitals in its address is the same one" {
+    let s = signed_in()
+    s.accounts = []
+    s.keep_session(Session { server: "https://Media.Example.org/jf", server_name: "Srv", user_id: "u", user_name: "Ann", token: "old" })
+    s.keep_session(Session { server: server_url("https://Media.Example.org/jf"), server_name: "Srv", user_id: "u", user_name: "Ann", token: "new" })
+    assert s.accounts.len() == 1 && s.accounts[0].token == "new" && s.accounts[0].server == "https://media.example.org/jf"
+}
+
 test "accounts the Keychain held back join the others" {
     let s = signed_in()
     s.keep_session(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "new" })

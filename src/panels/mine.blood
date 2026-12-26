@@ -32,7 +32,7 @@ fn State.profile_rows(s: State, p: Panel) -> Vec<Row> {
     ]
     for i in 0..s.accounts.len() {
         let a = s.accounts[i]
-        let here = s.session is .Some(x) && x.server == a.server && x.user_id == a.user_id
+        let here = s.session is .Some(x) && x.is_same(a)
         out.push(.Line(Line { title: a.user_name.clone(), detail: "${a.server_name} · ${a.server}", symbol: if here { "checkmark.circle.fill" } else { "person.crop.circle" }, open: if here { [] } else { [.SwitchTo(i)] }
             buttons: [knob("Sign out", "rectangle.portrait.and.arrow.right", warn("Sign ${a.user_name} out of ${a.server_name}?", "", "Sign Out", .SignOutOf(i)))] }))
     }

@@ -239,6 +239,7 @@ fn unheard() -> State {
 }
 
 fn line_is_back(mut s: State) {
+    if s.wire.open_at is .Some(at) { s.now = std.num.max<u64>(at, s.now); let _ = s.tick() }
     hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
     let _ = answer(mut s, "/System/Info/Public", 200, "{}")
 }
