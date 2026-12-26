@@ -22,7 +22,7 @@ It is an unofficial client, not part of the Jellyfin project.
 - **Music**: a queue to rearrange, shuffle, repeat, lyrics, instant mixes, equal loudness, songs without gaps.
 - **Live TV**: channels, guide, recordings and series to record.
 - **Photos** full screen, as a slideshow too. **Books** open in the app the Mac has for them.
-- **Playlists and collections**: make, fill, sort and share them. **Downloads** go to the Downloads folder.
+- **Playlists and collections**: make, fill and sort them, and share playlists. **Downloads** go to the Downloads folder.
 - **Other devices**: play on them or let them play here, and watch together with others (SyncPlay).
 - **Editing**, for those who may: names, texts, pictures, subtitles, lyrics, identifying a title, merging versions.
 - **The server**, for administrators: what plays now, users, devices, activity, libraries, transcoding, tuners and guide,
@@ -104,7 +104,7 @@ throwaway server: playing changes the watch history of the account.
 | `src/state/` | Decides, without any I/O: `app` holds the state and what changes it, `replies` what the server's answers do, `api` and `items` the requests and the shape of titles, the rest one subject each |
 | `src/play/` | The same for playing: `player`, `queue`, `streams` (which file and tracks), `wire` (the live connection), `remote` (other devices), `party` (watching together) |
 | `src/panels/` | Settings, management and editing: pages of rows made from the server's JSON documents. `panel` is the machinery, `pages` says which documents a page needs, the rest are the pages |
-| `src/ui/` | Draws the state: `pages`, `library`, `title`, `music`, `photos`, `panel`, `stage` (the player) and `look` (shared parts) |
+| `src/ui/` | Draws the state: `pages`, `library`, `title`, `music`, `photos`, `picks` (several chosen titles), `panel`, `stage` (the player) and `look` (shared parts) |
 | `src/io/` | Everything with an effect: `outside` (network, pictures, settings, Keychain), `mpv` (the player core) and `native` (bindings to `native/`) |
 | `native/` | C and Objective-C: `mpv.c` runs the player and draws its picture, `net.m` does HTTP, downloads and the live connection through URLSession, `mac.m` media keys, full screen, right clicks, dialogs for long texts, display sleep |
 
