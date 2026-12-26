@@ -143,7 +143,8 @@ pub fn Request.latest(uid: str, view: str) -> Request {
 /// Everything there is to play in a list or a library, in the order it plays, or only the first `limit` of it.
 pub fn Request.everything_in(uid: str, i: Item, shuffled: bool, limit: u64) -> Request {
     let most = if limit == 0 { "" } else { "$limit" }
-    let fields = "MediaSources"
+    // Only a download needs to know the files. The answer takes twice as long with them.
+    let fields = if limit == 0 { "MediaSources" } else { "" }
     if i.is("Playlist") { return Request.get("/Playlists/${i.id}/Items", [("userId", uid.clone()), ("limit", move most)]) }
     let sort = match i.kind {
         "Series" | "Season" => "ParentIndexNumber,IndexNumber,SortName"

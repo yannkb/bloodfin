@@ -458,6 +458,10 @@ test "an album played in any order can go back to its own" {
     // Of a library any may come, not only the first of all.
     act(mut s, .PlayAs { id: "l", how: .Shuffled })
     assert sent(s, "parentId=l").contains("sortBy=Random")
+    // The files matter to a download only.
+    assert !sent(s, "parentId=l").contains("fields=")
+    act(mut s, .PlayAs { id: "l", how: .Download })
+    assert sent(s, "parentId=l").contains("fields=MediaSources")
 }
 
 test "a film that is to start anew isn't opened early at another place" {
