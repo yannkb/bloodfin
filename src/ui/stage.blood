@@ -216,6 +216,9 @@ fn grip(mut v: ui.View<Msg>, x: f32, side: f32) {
     v.decorative()
 }
 
+/// Where something `wide` begins that has its middle at `x`, or as close to it as fits into `w` points.
+fn centered_at(x: f32, wide: f32, w: f32) -> f32 { std.num.clamp<f32>(x - wide / 2.0, 0.0, std.num.max<f32>(w - wide, 0.0)) }
+
 /// Above the timeline, what is at the point under the pointer: the time, the chapter and a small picture.
 fn time_bubble(mut v: ui.View<Msg>, s: State, x: f32, w: f32, at: f64) {
     let p = s.deck()
@@ -224,19 +227,20 @@ fn time_bubble(mut v: ui.View<Msg>, s: State, x: f32, w: f32, at: f64) {
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     v.stack("bubble", ui.Box { style: layer, w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 } }) { mut v =>
         let side: f32 = text.str_width().to_f32() * 8.0 + 14.0
-        let left = std.num.clamp<f32>(x - side / 2.0, 0.0, w - side)
+        let left = centered_at(x, side, w)
         let _ = v.paint_rect(.{ at: ui.Rect.new(left, -26.0, side, 24.0), fill: over(s, 0x000000, 0.8), radius: 6.0 })
         let _ = v.paint_text(text, .{ at: ui.Rect.new(left, -22.0, side, 17.0), color: ink(TEXT), font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Center) })
         let (pw, ph) = if p.preview is .Some(t) { fitted(t, 240.0, 240.0) } else { (0.0f32, 0.0f32) }
         if !name.is_empty() {
             let above: f32 = if ph > 0.0 { -36.0 - ph } else { -32.0 }
-            let wide = std.num.min<f32>(name.str_width().to_f32() * 6.6 + 18.0, 320.0)
-            let start = std.num.clamp<f32>(x - wide / 2.0, 0.0, w - wide)
+            // The bar under the pages has a much shorter timeline than a film.
+            let wide = std.num.min<f32>(name.str_width().to_f32() * 6.6 + 18.0, std.num.min<f32>(w, 320.0))
+            let start = centered_at(x, wide, w)
             let _ = v.paint_rect(.{ at: ui.Rect.new(start, above - 20.0, wide, 20.0), fill: over(s, 0x000000, 0.7), radius: 6.0 })
             let _ = v.paint_text(name, .{ at: ui.Rect.new(start + 6.0, above - 17.5, wide - 12.0, 16.0), color: ink(TEXT), font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center) })
         }
         if p.preview is .Some(t) {
-            v.row("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, pad: ui.Insets { left: std.num.clamp<f32>(x - pw / 2.0, 0.0, w - pw) } }) { mut v =>
+            v.row("picture", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, pad: ui.Insets { left: centered_at(x, pw, w) } }) { mut v =>
                 v.col("lift", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: 22.0 }, justify: .End }) { mut v =>
                     let frame = v.style(ui.Style { radius: 8.0, clip_children: true, border_w: 1.0, border: .Some(over(s, 0xffffff, 0.25)), shadow_blur: 16.0, shadow_alpha: 0.4 })
                     v.stack("frame", ui.Box { style: frame, w: .Fixed { pt: pw }, h: .Fixed { pt: ph } }) { mut v => v.image("image", ui.Size { w: pw, h: ph }, t.id) }

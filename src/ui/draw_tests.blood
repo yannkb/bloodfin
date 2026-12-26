@@ -1,0 +1,36 @@
+/// Draws states without a screen. What can't be drawn ends the app, and so the test.
+namespace bloodfin
+
+/// Draws `s` in a window of `w` by `h` points, twice: the first frame knows no sizes yet.
+fn draws(move s: State, w: f32, h: f32) needs { ui.WindowHost } {
+    s.prefs.width = w
+    s.prefs.height = h
+    s.w = w
+    s.h = h
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    let want = Wants {}
+    let frames: u64 = 0
+    while frames < 2 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+        frames += 1
+        r.invalidate(ui.app.MAIN)
+    }
+    assert frames == 2
+}
+
+/// An audiobook that plays, with the pointer where its second chapter, called `name`, is on the timeline.
+fn at_a_chapter(name: str) -> State {
+    let s = signed_in()
+    let book = Item { id: "b", name: "Book", kind: "AudioBook", chapters: [Chapter { name: .Some("One") }, Chapter { start_position_ticks: 6000000000, name: .Some(name.clone()) }] }
+    s.player = Player { key: 1, item: move book, started: true, loaded: true, ready: true, duration: 1200.0, point: .Some(0.8) }
+    s
+}
+
+test "a long chapter name fits over the short timeline of the bar" {
+    provide { ui.WindowHost } {
+        draws(at_a_chapter("Two"), 760.0, 520.0)
+        draws(at_a_chapter("The Lighthouse Keeper Who Counted Every Wave Until Morning"), 1000.0, 700.0)
+        draws(at_a_chapter("The Lighthouse Keeper Who Counted Every Wave Until Morning"), 760.0, 520.0)
+    }
+}
