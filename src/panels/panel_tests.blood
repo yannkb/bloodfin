@@ -301,6 +301,17 @@ test "one setting of the app leaves the others alone" {
     assert s.prefs.back == 15.0 && s.prefs.forward == 45.0 && s.prefs.subtitle_scale == 1.25 && s.prefs.slide_seconds == 8.0 && !s.page().panel.asks_to_save()
 }
 
+test "a switch in the settings lets picture in picture open by itself" {
+    let s = open_page("playing", "", [])
+    for on in [true, false] {
+        let press: Option<Msg> = .None
+        for r in s.rows_of(s.page().panel) { if r is .Edit(e) && e.label == "Open it by itself" && e.input is .Switch { flip, .. } { press = .Some(flip.clone()) } }
+        let .Some(msg) = move press else { assert false; return }
+        act(mut s, move msg)
+        assert s.prefs.small_by_itself == on
+    }
+}
+
 test "a search that fails leaves the page and what was typed on it" {
     let s = open_page("edit", "m", [("/Items/m?", TRACKS), ("/MetadataEditor", "{}")])
     types(mut s, "item.Name", "New")

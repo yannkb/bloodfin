@@ -266,13 +266,14 @@ static atomic_bool small_lingers;
 static CMVideoDimensions small_size; // of its frames: as wide as macOS lets it become, half a screen
 static atomic_bool small_waits; // for the first frame of that size, to open with it
 static bool small_there; // from `jf_small_open` until macOS has put it away
+static bool small_out; // the user sees it
 static bool small_ends; // the app puts it away, and not the user
 static double small_length, small_pace, small_shape; // what `jf_small_tell` said
 static bool small_paused, small_asked; // as its buttons have it, and as the app was asked last
 
 static void small_gone(void) {
     atomic_store(&small_waits, false);
-    small_there = false;
+    small_there = small_out = false;
     jf_wake();
 }
 
@@ -300,7 +301,10 @@ static void small_gone(void) {
 // It comes once and goes by the size of the app's own window, so it says nothing of the small one's.
 - (void)pictureInPictureController:(AVPictureInPictureController *)c didTransitionToRenderSize:(CMVideoDimensions)size {}
 - (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)c {
-    if (small_ends) [c stopPictureInPicture];
+    if (small_ends) { [c stopPictureInPicture]; return; }
+    small_out = true;
+    jf_mpv_seen(1); // a paused film sends no other frame, and the one from before may not show
+    jf_wake();
 }
 - (void)pictureInPictureController:(AVPictureInPictureController *)c failedToStartPictureInPictureWithError:(NSError *)e {
     fprintf(stderr, "jf-small: %s\n", e.localizedDescription.UTF8String);
@@ -310,6 +314,7 @@ static void small_gone(void) {
     // Comes for each `stopPictureInPicture` as well, as at the end of a film, when nobody asked for this app.
     if (!small_ends) {
         small_ends = true;
+        jf_wake();
         [NSApp activateIgnoringOtherApps:YES];
         [video.window makeKeyAndOrderFront:nil];
     }
@@ -358,8 +363,9 @@ uint64_t jf_small_open(void) {
     small = [[AVPictureInPictureController alloc] initWithContentSource:[[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:small_layer playbackDelegate:listener]];
     small.delegate = listener;
     small_there = true;
-    small_ends = false;
+    small_ends = small_out = false;
     small_length = small_pace = small_shape = 0;
+    small_paused = small_asked = true; // as it is at a pace of 0
     int32_t side = (int32_t)(video.window.screen.frame.size.width * video.window.backingScaleFactor / 2) ?: 960;
     small_size = (CMVideoDimensions){ side, side * 9 / 16 };
     atomic_store(&small_waits, true);
@@ -371,7 +377,7 @@ int32_t jf_small_shows(uint32_t *w, uint32_t *h) {
     if (!small_there) return 0;
     *w = (uint32_t)small_size.width;
     *h = (uint32_t)small_size.height;
-    return 1;
+    return small_out && !small_ends ? 2 : 1;
 }
 
 void jf_small_tell(double position, double length, double pace, double shape) {

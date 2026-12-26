@@ -130,6 +130,7 @@ fn State.playing_rows(s: State, p: Panel) -> Vec<Row> {
         p.switch("user.Configuration.RememberAudioSelections", "Keep the track chosen before")
         p.switch("app.same_loudness", "Songs play equally loud"), p.switch("app.passthrough", "Send surround sound on as it is", "For a receiver on HDMI or optical that decodes it.")
         p.switch("app.audio_exclusive", "Keep other apps silent", "The app takes the sound device for itself.")
+        Row.Head("Picture in Picture"), p.switch("app.small_by_itself", "Open it by itself", "As soon as another app covers a film that plays. The button in the player and ⌃⌘P open it at any time.")
         Row.Head("Skipping"), p.pick("app.back", "Back by", [("$n.0", "$n seconds") for n in [5u64, 10, 15, 20, 30]]), p.pick("app.forward", "Forward by", [("$n.0", "$n seconds") for n in [5u64, 10, 15, 20, 30, 45, 60, 90]])
         p.pick("app.intro", "Intros", of), p.pick("app.recap", "Recaps", of), p.pick("app.outro", "Credits", of), p.pick("app.preview", "Previews of what comes next", of), p.pick("app.commercial", "Ads", of)
         Row.Note("The server has to know where these parts are. A plugin such as Intro Skipper finds them.")
@@ -155,7 +156,7 @@ fn State.subtitle_rows(s: State, p: Panel) -> Vec<Row> { [
 
 fn State.app_rows(s: State, p: Panel) -> Vec<Row> { [
     Row.Head("Playback"), p.switch("app.read_ahead", "Read far ahead", "Up to 20 minutes, into a file, when the disk has room. A weak connection then has time to recover.")
-    p.switch("app.own_layer", "Video on a layer of its own", "Turn it off only if the picture is wrong. Without it playing takes more power.")
+    p.switch("app.own_layer", "Video on a layer of its own", "Turn it off only if the picture is wrong. Without it playing takes more power, and there is no picture in picture.")
     Row.Head("Library"), p.switch("app.theme_songs", "Theme songs on a show's page"), p.pick("app.slide_seconds", "Slideshow, each photo for", [("$n.0", "$n seconds") for n in [3u64, 5, 8, 10, 15, 30, 60]])
     Row.Head("Remote Control"), p.switch("app.controllable", "Let other devices play to this Mac", "It then shows under “Play On” in other Jellyfin apps.")
     Row.Head("About"), Row.Fact { name: "Version", value: VERSION }, Row.Fact { name: "This Mac's name on the server", value: s.device.clone() }

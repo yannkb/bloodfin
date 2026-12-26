@@ -18,7 +18,8 @@ It is an unofficial client, not part of the Jellyfin project.
 - **Pages** for every kind of title. A right click opens a menu with what can be done with it; ⌘-click chooses several.
 - **Player**: resume, audio and subtitle tracks, a second subtitle, their look and timing, speed, quality, chapters,
   previews on the timeline, intros and credits to skip, the next episode without a gap, trailers, playback info, a window
-  that stays on top, picture in picture as soon as another app covers the film, a choice of sound device, media keys.
+  that stays on top, picture in picture, if you like by itself when another app covers the film, a choice of sound
+  device, media keys.
 - **Music**: a queue to rearrange, shuffle, repeat, lyrics, instant mixes, equal loudness, songs without gaps.
 - **Live TV**: channels, guide, recordings and series to record.
 - **Photos** full screen, as a slideshow too. **Books** open in the app the Mac has for them.
@@ -42,7 +43,7 @@ them in the browser as well.
 | ↑ ↓, M | volume, mute |
 | < >, S, P N | speed, skip the intro, previous and next |
 | G, I, T | subtitles on or off, playback info, stay on top |
-| F or ⌃⌘F, Esc | full screen, close |
+| F or ⌃⌘F, ⌃⌘P, Esc | full screen, picture in picture, close |
 
 | Keys elsewhere | |
 | --- | --- |

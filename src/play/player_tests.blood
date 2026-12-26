@@ -864,10 +864,11 @@ test "a song plays under the pages" {
 
 // ---------------------------------------------------------------- the small window
 
-/// A film that shows in a layer of the window.
+/// A film that shows in a layer of the window, and moves to the small one by itself.
 fn on_screen() -> State {
     let s = playing(0)
     s.player.layered = true
+    s.prefs.small_by_itself = true
     s
 }
 
@@ -907,8 +908,117 @@ test "only a film that plays moves to the small window" {
     m.play_list([song("1")], 0, true, .Some(0.0))
     m.player.started = true
     m.player.layered = true
+    m.prefs.small_by_itself = true
     m.look_small(true, true, false)
     assert m.small == .Off && !m.may_shrink()
+}
+
+test "the small window opens by itself only when the user wants that" {
+    let s = on_screen()
+    s.prefs = Prefs {}
+    s.look_small(true, true, false)
+    assert s.small == .Off
+    s.change_prefs { mut p => p.small_by_itself = true }
+    s.look_small(true, true, false)
+    assert s.small == .On
+}
+
+test "the user moves the film to the small window, where it stays until they want it back" {
+    let s = on_screen()
+    s.prefs.small_by_itself = false
+    // Paused it can go there too.
+    s.on_news(.Flag { name: "pause", value: true })
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, false)
+    assert s.small == .Asked
+    // Off to another app and back.
+    for away in [true, false] { s.look_small(away, away, true); assert s.small == .Asked }
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, true)
+    assert s.small == .Off
+    s.look_small(false, false, false)
+    assert s.small == .Off
+}
+
+test "a small window the user closes doesn't come back by itself" {
+    let s = on_screen()
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, false)
+    s.look_small(true, true, true)
+    // Closed from another app, or here.
+    s.look_small(true, true, false)
+    assert s.small == .Closed
+    s.look_small(true, true, false)
+    assert s.small == .Closed
+    s.look_small(false, false, false)
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, false)
+    assert s.small == .Asked
+    s.look_small(false, false, false)
+    assert s.small == .Off
+}
+
+test "asked for again while macOS still puts it away, the small window opens after that" {
+    let s = on_screen()
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, false)
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, true)
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, true)
+    assert s.small == .Off
+    s.look_small(false, false, false)
+    assert s.small == .Asked
+    // Once more, and the wish is off again.
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, true)
+    for _ in 0..2 { act(mut s, .SmallWindow); s.look_small(false, false, true) }
+    s.look_small(false, false, false)
+    assert s.small == .Off
+}
+
+test "there has to be a picture to move to the small window" {
+    // Still opening, ended, failed, over with a question, and without a layer.
+    let all = [on_screen() for _ in 0..5]
+    all[0].player.started = false
+    act(mut all[1], .Player(.Stop))
+    all[2].player.error = "Gone"
+    all[3].player.asks = true
+    all[4].player.layered = false
+    for s in mut all {
+        act(mut s, .SmallWindow)
+        s.look_small(false, false, false)
+        assert s.small == .Off && !s.want_small
+    }
+    // The wish of before isn't there for the next film.
+    let s = on_screen()
+    act(mut s, .Player(.Stop))
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, true)
+    assert !s.want_small
+}
+
+test "a film the user makes as large as the screen comes back for that" {
+    let s = on_screen()
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, false)
+    s.on_fullscreen(true)
+    assert s.fullscreen && s.small == .Off
+    // From there it can go too, and stays there when the window gets smaller.
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, false)
+    s.on_fullscreen(false)
+    assert !s.fullscreen && s.small == .Asked
+}
+
+test "the window is drawn again when the film leaves it and when it comes back" {
+    let s = on_screen()
+    let here = s.face()
+    act(mut s, .SmallWindow)
+    s.look_small(false, false, false)
+    let going = s.face()
+    s.elsewhere = true
+    assert going != here && s.face() != going
 }
 
 test "a small window that was closed stays closed until the user has been back" {

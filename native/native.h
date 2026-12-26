@@ -86,7 +86,7 @@ void jf_layer_show(void *layer, void *surface); // from any thread
 int32_t jf_is_away(void); // whether the user went from this app to another one
 int32_t jf_is_covered(uint64_t window); // whether part of the film is out of sight, though the user didn't hide or minimise the window
 uint64_t jf_small_open(void);
-int32_t jf_small_shows(uint32_t *w, uint32_t *h); // 1 until it is gone, and the size in pixels it wants its frames in
+int32_t jf_small_shows(uint32_t *w, uint32_t *h); // 2 while the film is there to see, 1 on the way there or back, 0 once it is gone; and the size in pixels it wants its frames in
 void jf_small_tell(double position, double length, double pace, double shape); // in seconds, no `length` when it has no end; `shape` is width by height
 void jf_small_end(void); // puts it away, which takes a moment
 void jf_small_close(void); // at once. Frames must go to another layer by then

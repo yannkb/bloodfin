@@ -97,10 +97,12 @@ pub enum Fit { Whole, Fill, Stretch }
 @derive(Copy, Eq, Show, std.Json)
 pub enum Repeat { Off, All, One }
 
-/// The small window with the film, above those of other apps. Closed by the user, it stays away until they have been back
-/// in this app.
+/// The small window with the film, above those of other apps. One that opened by itself goes once the user is back in this
+/// app, one they asked for stays until they want it gone. Closed by them, none opens by itself until they have been back.
 @derive(Copy, Eq, Show)
-pub enum Small { Off, On, Closed }
+pub enum Small { Off, On, Asked, Closed }
+
+pub fn Small.is_open(x: Small) -> bool { x == .On || x == .Asked }
 
 /// A track of the file as mpv sees it. A subtitle file it loaded beside the video is `external`.
 @derive(std.Json)
@@ -806,13 +808,33 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
     }
 }
 
-/// Whether the film moves to the small window as soon as it can't all be seen here.
-pub fn State.may_shrink(s: State) -> bool { s.small == .Off && s.player.fills() && s.player.started && s.player.layered && s.player.pace() > 0.0 }
+/// Whether there is a picture that could move to the small window.
+pub fn State.may_shrink(s: State) -> bool { s.player.fills() && s.player.started && s.player.layered && !s.player.asks && s.player.error.is_empty() }
+
+/// Whether it moves there as soon as it can't all be seen here.
+pub fn State.shrinks_by_itself(s: State) -> bool { s.prefs.small_by_itself && s.small == .Off && s.may_shrink() && s.player.pace() > 0.0 }
 
 /// Looks after the small window. `away`: the user is in another app. `covered`: this one's window can't all be seen. `there`:
 /// the small one is still open, or was a moment ago.
 pub fn State.look_small(mut s: State, away: bool, covered: bool, there: bool) {
-    if !away || (s.small != .Closed && !s.player.fills()) { s.small = .Off } else if s.small == .On && !there { s.small = .Closed } else if covered && !there && s.may_shrink() { s.small = .On }
+    let asked = std.mem.replace(mut s.want_small, false)
+    if s.small.is_open() {
+        if asked || !s.player.fills() || (s.small == .On && !away) { s.small = .Off }
+        // The user closed it, or macOS didn't open it.
+        else if !there { s.small = if away { .Closed } else { .Off } }
+        return
+    }
+    if !away { s.small = .Off }
+    // The one before has to be gone first.
+    if there { s.want_small = asked && s.player.fills() }
+    else if asked && s.may_shrink() { s.small = .Asked }
+    else if away && covered && s.shrinks_by_itself() { s.small = .On }
+}
+
+/// The window went to full screen, or out of it. Whoever makes it that large wants to see the film there.
+pub fn State.on_fullscreen(mut s: State, on: bool) {
+    s.fullscreen = on
+    if on && s.small.is_open() { s.small = .Off }
 }
 
 /// Where sound goes now: to the chosen output, or wherever the Mac sends it while that is gone.
@@ -1484,7 +1506,7 @@ pub fn State.control(mut s: State, c: Control) {
 
 /// What the window shows that changes by itself as time passes. Only when it does is the window drawn again.
 @derive(Copy, Eq)
-pub struct Face { controls: bool = false, spinner: bool = false, at: i64 = 0, left: u64 = 0, skip: i64 = -1, line: u64 = 0 }
+pub struct Face { controls: bool = false, spinner: bool = false, at: i64 = 0, left: u64 = 0, skip: i64 = -1, line: u64 = 0, small: Small = .Off, elsewhere: bool = false }
 
 pub fn State.face(s: State) -> Face {
     let p = s.deck()
@@ -1497,6 +1519,7 @@ pub fn State.face(s: State) -> Face {
     Face {
         controls, spinner: p.shows_spinner(s.now), at: if controls || p.stats { (p.position / step).to_i64() } else { 0 }
         left: if next { p.seconds_left() + 1 } else { 0 }, skip: if !next && p.segment() is .Some(x) { x.start_ticks } else { -1 }, line: p.lyric_at() ?? 0
+        small: s.small, elsewhere: s.elsewhere
     }
 }
 

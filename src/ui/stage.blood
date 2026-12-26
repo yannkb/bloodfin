@@ -38,7 +38,7 @@ fn stage(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         }
     }
 
-    if p.shows_spinner(s.now) {
+    if s.elsewhere && p.error.is_empty() && !p.asks { film_elsewhere(mut v, s) } else if p.shows_spinner(s.now) {
         v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 44.0) }
         v.decorative()
     }
@@ -67,6 +67,7 @@ fn stage_keys(mut v: ui.View<Msg>, s: State) {
     v.key(.PageDown, plain, .Player(.Chapter(-1)))
     v.key(.Home, plain, .Player(.SeekTo(0.0)))
     v.key(.End, plain, .Player(.SeekTo(s.player.total())))
+    v.key(.Char { ch: 'p' }, ui.Mods { cmd: true, ctrl: true }, .SmallWindow)
     // Letters arrive as typed: Caps Lock and Shift make capitals of them, and which key needs Shift for a
     // sign or a digit depends on the keyboard.
     for m in [plain, shift] {
@@ -140,7 +141,8 @@ fn bottom_controls(mut v: ui.View<Msg>, s: State) {
                     icon_button(mut v, "forward", jump_symbol(false, s.prefs.forward), "Forward ${s.prefs.forward.to_u64()} s (→)", up, .Player(.Forward))
                 }
                 if p.next is .Some(n) { icon_button(mut v, "next", "forward.end.fill", if n.is("Episode") { "Next Episode (N)" } else { "Next (N)" }, up, .Player(.Next)) }
-                volume(mut v, s, up, true)
+                // In a narrow window all the buttons leave no room for both the slider and the time.
+                volume(mut v, s, up, s.w >= 830.0 || (p.previous.is_none() && p.next.is_none()))
                 v.spacer("before-time", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
                 if p.is_live() {
                     line(mut v, "time", "Live", 13.0, ui.FACE_SEMIBOLD, TEXT)
@@ -396,7 +398,7 @@ fn State.device_name(s: State) -> str {
     ""
 }
 
-/// Chapters, sound, subtitles, settings and full screen, each menu opening above its button.
+/// Chapters, sound, subtitles, settings, the small window and full screen, each menu opening above its button.
 fn track_buttons(mut v: ui.View<Msg>, s: State, o: IconLook) {
     let p = s.player
     if s.queue.is_list() { menu_button(mut v, s, "queue", "list.bullet", "Queue", o, [.Queue], 380.0) }
@@ -404,6 +406,8 @@ fn track_buttons(mut v: ui.View<Msg>, s: State, o: IconLook) {
     if !p.way.source.streams("Audio").is_empty() { menu_button(mut v, s, "audio", "waveform", "Sound", o, [.Audio, .Device], 340.0) }
     if !p.way.source.streams("Subtitle").is_empty() { menu_button(mut v, s, "subtitles", "captions.bubble", "Subtitles (G)", o, [.Subtitle, .Second], 340.0) }
     menu_button(mut v, s, "more", "gearshape", "Settings", o, [.More, .Speed, .Quality, .Fit, .Repeat, .Peers, .Party], 300.0)
+    let small = s.small.is_open()
+    if small || s.may_shrink() { icon_button(mut v, "small", if small { "pip.exit" } else { "pip.enter" }, if small { "Back to This Window (⌃⌘P)" } else { "Picture in Picture (⌃⌘P)" }, IconLook { on: small, ..o }, .SmallWindow) }
     icon_button(mut v, "fullscreen", if s.fullscreen { "arrow.down.right.and.arrow.up.left" } else { "arrow.up.left.and.arrow.down.right" }, "Full Screen (F)", o, .Fullscreen)
 }
 
@@ -514,6 +518,18 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                 icon(mut v, "icon", "forward.end.fill", 12.0, 0x111111)
             }
         }
+    }
+}
+
+/// In place of the film while the small window has it.
+fn film_elsewhere(mut v: ui.View<Msg>, s: State) {
+    // In a low window the next episode's card needs the place below.
+    let st = v.style(ui.Style { bg: .Some(ink(0x000000)), pad: ui.Insets { bottom: if s.h < 640.0 { 150.0 } else { 0.0 } } })
+    v.col("elsewhere", ui.Box { style: st, w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+        // Both are as high, so that the words stay where they are.
+        if s.player.shows_spinner(s.now) { spinner(mut v, "wait", 42.5) } else { icon(mut v, "icon", "pip", 34.0, MUTED) }
+        v.col("words", ui.Box { w: .Fixed { pt: 460.0 } }) { mut v => centered(mut v, "title", "Playing in picture in picture", 18.0, ui.FACE_SEMIBOLD, TEXT) }
+        button(mut v, "back", .Plain, "pip.exit", "Back to This Window", .SmallWindow)
     }
 }
 

@@ -8,6 +8,8 @@ const ACCOUNT: str = "session"
 // What `window_fullscreen` answers; the third is the way in or out.
 const WINDOWED: i32 = 0
 const FULL: i32 = 1
+/// The film is there to see in the small window, not on its way there or back.
+const OUT: i32 = 2
 
 /// Pictures kept as textures. The window has room for 256, and each poster takes 0.8 MB. While a film plays
 /// the pages' own are of no use, and come back from the disk.
@@ -146,7 +148,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     o.pictures(mut s, mut r, want)
     o.sing(s)
     o.system(s, r)
-    o.small_window(s, mut r)
+    o.small_window(mut s, mut r)
     let face = s.face()
     if face != o.face {
         o.face = face
@@ -180,10 +182,10 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     s.zone = zone
     s.has_sheet = Native.has_sheet(r.window_handle(ui.app.MAIN)) != 0
     let away = Native.is_away() != 0
-    s.look_small(away, away && s.may_shrink() && Native.is_covered(r.window_handle(ui.app.MAIN)) != 0, o.small != 0)
+    s.look_small(away, away && s.shrinks_by_itself() && Native.is_covered(r.window_handle(ui.app.MAIN)) != 0, o.small != 0)
     let screen = Native.window_fullscreen(r.window_handle(ui.app.MAIN))
     if (screen == FULL) != s.fullscreen {
-        s.fullscreen = screen == FULL
+        s.on_fullscreen(screen == FULL)
         changed = true
     }
     if r.window(ui.app.MAIN) is .Some(info) {
@@ -497,14 +499,17 @@ fn Outside.make_screen(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app
 }
 
 /// Opens and closes the small window above the other apps, and tells macOS what it needs to know for it.
-fn Outside.small_window(mut o: Outside, s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
-    let opens = o.small == 0 && o.layer != 0 && s.small == .On
+fn Outside.small_window(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
+    let opens = o.small == 0 && o.layer != 0 && s.small.is_open()
     if opens { o.small = Native.small_open() }
+    s.elsewhere = false
     if o.small == 0 { return }
     Native.small_tell(s.player.position, s.player.total(), s.player.pace(), if o.lies { 1.0 / o.shape } else { o.shape })
-    if s.small != .On { Native.small_end() }
+    if !s.small.is_open() { Native.small_end() }
     let (w, h): (u32, u32) = (0, 0)
-    if Native.small_shows(mut w, mut h) != 0 {
+    let shows = Native.small_shows(mut w, mut h)
+    s.elsewhere = shows == OUT
+    if shows != 0 {
         o.mpv.resize(w, h)
         if opens { o.mpv.show_in(o.small) }
         return
@@ -744,9 +749,11 @@ fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) 
         o.movable = !o.on_bar
         Native.window_movable(r.window_handle(ui.app.MAIN), if o.movable { 1 } else { 0 })
     }
-    if s.on_top != o.on_top {
-        o.on_top = s.on_top
-        Native.window_float(r.window_handle(ui.app.MAIN), if s.on_top { 1 } else { 0 })
+    // For the film's sake: without it the window would only be in the way.
+    let on_top = s.on_top && !s.elsewhere
+    if on_top != o.on_top {
+        o.on_top = on_top
+        Native.window_float(r.window_handle(ui.app.MAIN), if on_top { 1 } else { 0 })
     }
     let film = s.player.fills()
     let playing = film || s.photos.is_open()

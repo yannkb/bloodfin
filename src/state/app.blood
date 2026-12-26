@@ -75,6 +75,8 @@ pub struct Prefs {
     read_ahead: bool = true
     /// The picture has a layer of its own. Drawn with the rest of the window it costs more.
     own_layer: bool = true
+    /// The small window opens when another app covers the film, and not only when the user asks for it.
+    small_by_itself: bool = false
 
     /// Which side each library was left at, and how each side was looked at.
     sides: Map<str, str> = Map.new()
@@ -518,6 +520,8 @@ pub enum Msg {
     Fullscreen
     /// Keeps the window above those of other apps, or no longer.
     KeepOnTop
+    /// Moves the film to the small window, or back.
+    SmallWindow
     /// Escape: closes the innermost thing that is open.
     Escape
 }
@@ -545,6 +549,10 @@ pub struct State {
     /// The window stays above those of other apps.
     on_top: bool = false
     small: Small = .Off
+    /// The user asked for the small window, or for the film to come back from it.
+    want_small: bool = false
+    /// The film shows in the small window, so there is none to see here.
+    elsewhere: bool = false
     /// Quitting: the window is gone, and the app ends once the server knows everything, or else at this time.
     quit_by: Option<u64> = .None
     /// Where the pointer is in the window.
@@ -981,6 +989,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Fullscreen => cmds.fullscreen()
         .KeepOnTop => s.on_top = !s.on_top
+        .SmallWindow => s.want_small = !s.want_small
         .Escape => {
             if s.blank.is_some() { s.blank = .None }
             else if s.question.is_some() { s.question = .None }
