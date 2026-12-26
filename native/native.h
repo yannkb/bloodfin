@@ -81,6 +81,15 @@ int32_t jf_right_click(void); // 1 once for each right click in a window, or cli
 uint64_t jf_video_open(uint64_t window); // a layer for `jf_mpv_layer` behind the window's UI, 0 without a window
 void jf_video_close(void);
 void jf_layer_show(void *layer, void *surface); // from any thread
+// The film in a small window above those of all apps. `jf_small_open` gives a layer for `jf_mpv_layer`, 0 when macOS has none,
+// and the window opens with the first frame of the wanted size in it. Its buttons come up as media keys.
+int32_t jf_is_away(void); // whether the user went from this app to another one
+int32_t jf_is_covered(uint64_t window); // whether part of the film is out of sight, though the user didn't hide or minimise the window
+uint64_t jf_small_open(void);
+int32_t jf_small_shows(uint32_t *w, uint32_t *h); // 1 until it is gone, and the size in pixels it wants its frames in
+void jf_small_tell(double position, double length, double pace, double shape); // in seconds, no `length` when it has no end; `shape` is width by height
+void jf_small_end(void); // puts it away, which takes a moment
+void jf_small_close(void); // at once. Frames must go to another layer by then
 void jf_window_player(uint64_t window, int32_t on, int32_t controls); // hides the title bar buttons with the player's controls
 int32_t jf_window_fullscreen(uint64_t window); // 0 in a window, 1 in full screen, 2 on the way in or out
 void jf_keep_awake(int32_t on); // the display with 1, only the Mac with 2 or 3, neither with 0
@@ -109,3 +118,4 @@ int32_t jf_media_key(double *value);      // the next pressed media key (JF_KEY_
 #define JF_KEY_NEXT 4
 #define JF_KEY_PREVIOUS 5
 #define JF_KEY_SEEK 6 // value: absolute seconds
+#define JF_KEY_SKIP 7 // value: seconds on, or back below 0

@@ -97,6 +97,11 @@ pub enum Fit { Whole, Fill, Stretch }
 @derive(Copy, Eq, Show, std.Json)
 pub enum Repeat { Off, All, One }
 
+/// The small window with the film, above those of other apps. Closed by the user, it stays away until they have been back
+/// in this app.
+@derive(Copy, Eq, Show)
+pub enum Small { Off, On, Closed }
+
 /// A track of the file as mpv sees it. A subtitle file it loaded beside the video is `external`.
 @derive(std.Json)
 struct Track {
@@ -799,6 +804,15 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             let _ = s.player.facts.remove(name)
         }
     }
+}
+
+/// Whether the film moves to the small window as soon as it can't all be seen here.
+pub fn State.may_shrink(s: State) -> bool { s.small == .Off && s.player.fills() && s.player.started && s.player.layered && s.player.pace() > 0.0 }
+
+/// Looks after the small window. `away`: the user is in another app. `covered`: this one's window can't all be seen. `there`:
+/// the small one is still open, or was a moment ago.
+pub fn State.look_small(mut s: State, away: bool, covered: bool, there: bool) {
+    if !away || (s.small != .Closed && !s.player.fills()) { s.small = .Off } else if s.small == .On && !there { s.small = .Closed } else if covered && !there && s.may_shrink() { s.small = .On }
 }
 
 /// Where sound goes now: to the chosen output, or wherever the Mac sends it while that is gone.

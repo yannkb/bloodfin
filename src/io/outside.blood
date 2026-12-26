@@ -46,6 +46,11 @@ pub struct Outside {
     /// The newest frame shown, when frames aren't shown in a layer.
     frame: u64 = 0
     layer: u64 = 0
+    /// The one that takes its place while the film shows in the small window, else 0.
+    small: u64 = 0
+    /// The film's width by its height as mpv last told, and whether it lies on its side in the file.
+    shape: f64 = 0.0
+    lies: bool = false
     /// Where mpv was told to put subtitles, in percent of the height; 0 before it was.
     sub_pos: u64 = 0
     ready: bool = false
@@ -141,6 +146,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     o.pictures(mut s, mut r, want)
     o.sing(s)
     o.system(s, r)
+    o.small_window(s, mut r)
     let face = s.face()
     if face != o.face {
         o.face = face
@@ -173,6 +179,8 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     }
     s.zone = zone
     s.has_sheet = Native.has_sheet(r.window_handle(ui.app.MAIN)) != 0
+    let away = Native.is_away() != 0
+    s.look_small(away, away && s.may_shrink() && Native.is_covered(r.window_handle(ui.app.MAIN)) != 0, o.small != 0)
     let screen = Native.window_fullscreen(r.window_handle(ui.app.MAIN))
     if (screen == FULL) != s.fullscreen {
         s.fullscreen = screen == FULL
@@ -189,7 +197,7 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
             changed = true
         }
         // A song has no picture to make room for.
-        if s.player.fills() { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
+        if s.player.fills() && o.small == 0 { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
     }
 
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return changed }
@@ -395,7 +403,8 @@ fn Outside.media_keys(mut o: Outside, mut s: State) -> bool needs { Native } {
             3 => .Pause
             4 => .Next
             5 => .Previous
-            _ => .SeekTo(value)
+            6 => .SeekTo(value)
+            _ => .SeekBy(value)
         }
         s.control(c)
         any = true
@@ -406,6 +415,7 @@ fn Outside.player_news(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app
     if !o.mpv.is_open() { return false }
     let changed = false
     while o.mpv.next() is .Some(e) {
+        if e is .Number { name, value } { match name { "video-params/aspect" => o.shape = value, "video-params/rotate" => o.lies = value == 90.0 || value == 270.0, _ => {} } }
         s.on_news(e.clone())
         changed = true
     }
@@ -481,7 +491,27 @@ fn Outside.make_screen(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app
     s.player.layered = o.layer != 0
     // What follows leaves the picture that shows alone.
     if o.layer == 0 && !(l.follow && o.frame != 0) && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => { let _ = reserve_video_slot(mut w, slot) } } }
-    if r.window(ui.app.MAIN) is .Some(info) { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
+    if o.small == 0 && r.window(ui.app.MAIN) is .Some(info) { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
+}
+
+/// Opens and closes the small window above the other apps, and tells macOS what it needs to know for it.
+fn Outside.small_window(mut o: Outside, s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
+    let opens = o.small == 0 && o.layer != 0 && s.small == .On
+    if opens { o.small = Native.small_open() }
+    if o.small == 0 { return }
+    Native.small_tell(s.player.position, s.player.total(), s.player.pace(), if o.lies { 1.0 / o.shape } else { o.shape })
+    if s.small != .On { Native.small_end() }
+    let (w, h): (u32, u32) = (0, 0)
+    if Native.small_shows(mut w, mut h) != 0 {
+        o.mpv.resize(w, h)
+        if opens { o.mpv.show_in(o.small) }
+        return
+    }
+    o.mpv.show_in(o.layer)
+    Native.small_close()
+    o.small = 0
+    // The next turn has the film drawn as large as the window again.
+    r.wake_now()
 }
 
 /// Opens a stream now, or has it follow the current one.
@@ -582,6 +612,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             o.frame = 0
             if o.layer != 0 { Native.video_close() }
             o.layer = 0
+            o.small = 0
             if ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => w.clear_external(slot) } }
             Native.http_cancel(o.cover)
             o.announced = ""
@@ -725,8 +756,8 @@ fn Outside.system(mut o: Outside, s: State, r: ui.app.Runner<ui.app.Main, Msg>) 
         if !controls { Native.hide_cursor() }
     }
     if !o.mpv.is_open() { return }
-    // Subtitles step up while the controls are there.
-    let sub_pos: u64 = if controls { std.num.min<u64>((100.0 - CONTROLS_H / std.num.max<f32>(s.h, CONTROLS_H) * 100.0).to_u64(), s.prefs.subtitle_height) } else { s.prefs.subtitle_height }
+    // Subtitles step up while the controls are there, which the small window has none of.
+    let sub_pos: u64 = if controls && o.small == 0 { std.num.min<u64>((100.0 - CONTROLS_H / std.num.max<f32>(s.h, CONTROLS_H) * 100.0).to_u64(), s.prefs.subtitle_height) } else { s.prefs.subtitle_height }
     if sub_pos != o.sub_pos {
         o.sub_pos = sub_pos
         o.mpv.set("sub-pos", "$sub_pos")

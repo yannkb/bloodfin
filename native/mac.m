@@ -1,10 +1,13 @@
 // The few macOS services Blood has no package for: waking the UI loop from other threads, a video layer behind
-// the UI, keeping the display on, hiding the cursor, full screen, quitting at logout, a panel for long texts,
-// and media keys with the Now Playing panel.
+// the UI, picture in picture, keeping the display on, hiding the cursor, full screen, quitting at logout, a panel
+// for long texts, and media keys with the Now Playing panel.
+#import <AVKit/AVKit.h>
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
+#import <CoreMedia/CoreMedia.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOSurface/IOSurface.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
@@ -87,14 +90,25 @@ static NSView *ui_view(NSWindow *w) {
 
 // Above the window's background and below the UI, which is see-through wherever it draws nothing.
 static NSView *video;
+static AVPictureInPictureController *small; // see `jf_small_open`
 
 // Covered by another window, minimised, hidden, on another space or a display that sleeps: a film goes on, but unseen.
-static void look_if_seen(NSWindow *w) { jf_mpv_seen((w.occlusionState & NSWindowOcclusionStateVisible) != 0); }
+static bool in_sight(NSWindow *w) { return (w.occlusionState & NSWindowOcclusionStateVisible) != 0; }
+
+static void look_if_seen(NSWindow *w) { jf_mpv_seen(small || in_sight(w)); }
+
+static bool away; // the user went from this app to another one
 
 static void follow_sight(void) {
-    [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        if (video && video.window == n.object) look_if_seen(n.object);
+    NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
+    [c addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        if (!video || video.window != n.object) return;
+        look_if_seen(n.object);
+        jf_wake();
     }];
+    [c addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { away = true; jf_wake(); }];
+    [c addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { away = false; jf_wake(); }];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { jf_wake(); }];
 }
 
 // What a click means can depend on them, so the loop looks when they change.
@@ -243,6 +257,198 @@ int32_t jf_window_fullscreen(uint64_t window) {
     return out_of_window ? 2 : 0;
 }
 
+// --- Picture in picture: the film in a small window of macOS's own, above those of all apps and on every space. macOS
+// takes frames for it only through a layer of its own kind, which lies over the film's usual one for as long.
+
+static AVSampleBufferDisplayLayer *small_layer;
+static CALayer *small_old; // the one before: it stays until the usual layer has a frame, as that still shows the picture from before
+static atomic_bool small_lingers;
+static CMVideoDimensions small_size; // of its frames: as wide as macOS lets it become, half a screen
+static atomic_bool small_waits; // for the first frame of that size, to open with it
+static bool small_there; // from `jf_small_open` until macOS has put it away
+static bool small_ends; // the app puts it away, and not the user
+static double small_length, small_pace, small_shape; // what `jf_small_tell` said
+static bool small_paused, small_asked; // as its buttons have it, and as the app was asked last
+
+static void small_gone(void) {
+    atomic_store(&small_waits, false);
+    small_there = false;
+    jf_wake();
+}
+
+@interface JfSmall : NSObject <AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate>
+@end
+@implementation JfSmall
+// Its buttons work as media keys do. To skip, macOS pauses and plays on at once, which comes to nothing here.
+- (void)pictureInPictureController:(AVPictureInPictureController *)c setPlaying:(BOOL)on {
+    small_paused = !on;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (small_paused == small_asked) return;
+        small_asked = small_paused;
+        press(small_paused ? JF_KEY_PAUSE : JF_KEY_PLAY, 0);
+    });
+}
+- (void)pictureInPictureController:(AVPictureInPictureController *)c skipByInterval:(CMTime)by completionHandler:(void (^)(void))done {
+    press(JF_KEY_SKIP, CMTimeGetSeconds(by));
+    done();
+}
+- (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController *)c { return small_paused; }
+- (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController *)c {
+    // One without an end is live to macOS, with nothing to skip.
+    return small_length > 0 ? CMTimeRangeMake(kCMTimeZero, CMTimeMakeWithSeconds(small_length, 600)) : CMTimeRangeMake(kCMTimeNegativeInfinity, kCMTimePositiveInfinity);
+}
+// It comes once and goes by the size of the app's own window, so it says nothing of the small one's.
+- (void)pictureInPictureController:(AVPictureInPictureController *)c didTransitionToRenderSize:(CMVideoDimensions)size {}
+- (void)pictureInPictureControllerDidStartPictureInPicture:(AVPictureInPictureController *)c {
+    if (small_ends) [c stopPictureInPicture];
+}
+- (void)pictureInPictureController:(AVPictureInPictureController *)c failedToStartPictureInPictureWithError:(NSError *)e {
+    fprintf(stderr, "jf-small: %s\n", e.localizedDescription.UTF8String);
+    small_gone();
+}
+- (void)pictureInPictureController:(AVPictureInPictureController *)c restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL))done {
+    // Comes for each `stopPictureInPicture` as well, as at the end of a film, when nobody asked for this app.
+    if (!small_ends) {
+        small_ends = true;
+        [NSApp activateIgnoringOtherApps:YES];
+        [video.window makeKeyAndOrderFront:nil];
+    }
+    done(YES);
+}
+- (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController *)c {
+    if (!small_ends) press(JF_KEY_PAUSE, 0); // the user closed it
+    small_gone();
+}
+@end
+
+int32_t jf_is_away(void) { return away; }
+
+int32_t jf_is_covered(uint64_t window) {
+    NSWindow *w = window_of(window);
+    if (NSApp.hidden || w.miniaturized) return 0;
+    if (!in_sight(w) || !w.onActiveSpace) return 1;
+    // From the front to the back, this window last.
+    NSArray<NSDictionary *> *all = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenAboveWindow | kCGWindowListOptionIncludingWindow, (CGWindowID)w.windowNumber));
+    CGRect film = CGRectNull, other;
+    for (NSDictionary *o in all.reverseObjectEnumerator) {
+        NSDictionary *place = o[(__bridge id)kCGWindowBounds];
+        if (!place || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)place, &other)) continue;
+        if ([o[(__bridge id)kCGWindowNumber] integerValue] == w.windowNumber) film = CGRectInset(other, other.size.width / 10, other.size.height / 10);
+        // The Dock, the menu bar, notices and the like come and go above all windows.
+        else if ([o[(__bridge id)kCGWindowLayer] intValue] < CGWindowLevelForKey(kCGDockWindowLevelKey) && [o[(__bridge id)kCGWindowAlpha] doubleValue] > 0
+            && [o[(__bridge id)kCGWindowOwnerPID] intValue] != getpid() && CGRectIntersectsRect(film, other)) return 1;
+    }
+    return 0;
+}
+
+uint64_t jf_small_open(void) {
+    jf_small_close();
+    if (!video || !AVPictureInPictureController.isPictureInPictureSupported) return 0;
+    static JfSmall *listener; // the controller doesn't keep it
+    if (!listener) listener = [JfSmall new];
+    small_layer = [AVSampleBufferDisplayLayer layer];
+    small_layer.frame = video.bounds;
+    small_layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    small_layer.backgroundColor = NSColor.blackColor.CGColor;
+    CMTimebaseRef clock = NULL;
+    CMTimebaseCreateWithSourceClock(NULL, CMClockGetHostTimeClock(), &clock);
+    small_layer.controlTimebase = clock;
+    if (clock) CFRelease(clock);
+    [video.layer addSublayer:small_layer];
+    small = [[AVPictureInPictureController alloc] initWithContentSource:[[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:small_layer playbackDelegate:listener]];
+    small.delegate = listener;
+    small_there = true;
+    small_ends = false;
+    small_length = small_pace = small_shape = 0;
+    int32_t side = (int32_t)(video.window.screen.frame.size.width * video.window.backingScaleFactor / 2) ?: 960;
+    small_size = (CMVideoDimensions){ side, side * 9 / 16 };
+    atomic_store(&small_waits, true);
+    jf_mpv_seen(1);
+    return (uint64_t)(uintptr_t)small_layer;
+}
+
+int32_t jf_small_shows(uint32_t *w, uint32_t *h) {
+    if (!small_there) return 0;
+    *w = (uint32_t)small_size.width;
+    *h = (uint32_t)small_size.height;
+    return 1;
+}
+
+void jf_small_tell(double position, double length, double pace, double shape) {
+    CMTimebaseRef clock = small_layer.controlTimebase;
+    if (!clock) return;
+    // Between two of these calls macOS counts on by itself.
+    if (pace != small_pace || fabs(CMTimeGetSeconds(CMTimebaseGetTime(clock)) - position) > 0.5)
+        CMTimebaseSetRateAndAnchorTime(clock, pace, CMTimeMakeWithSeconds(position, 600), CMClockGetTime(CMClockGetHostTimeClock()));
+    bool news = (pace == 0) != (small_pace == 0) || length != small_length;
+    small_length = length;
+    small_pace = pace;
+    if (news) small_paused = small_asked = pace == 0;
+    if (shape != small_shape && shape > 0 && isfinite(shape)) {
+        small_shape = shape;
+        double side = MAX(small_size.width, small_size.height);
+        small_size = (CMVideoDimensions){ MAX((int32_t)(shape < 1 ? side * shape : side), 2), MAX((int32_t)(shape < 1 ? side : side / shape), 2) };
+    }
+    if (news) [small invalidatePlaybackState];
+}
+
+void jf_small_end(void) {
+    if (small_ends) return;
+    small_ends = true;
+    if (atomic_load(&small_waits)) small_gone();
+    else if (small.pictureInPictureActive) [small stopPictureInPicture]; // else once it has opened
+}
+
+void jf_small_close(void) {
+    if (!small) return;
+    small_ends = true;
+    if (small.pictureInPictureActive) {
+        // It flies to where its layer is: into a corner, and not as large as the film was over what the user looks at now.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        small_layer.frame = CGRectMake(video.bounds.size.width - 1, video.bounds.size.height - 1, 1, 1);
+        [CATransaction commit];
+        [small stopPictureInPicture];
+    }
+    small.delegate = nil;
+    AVPictureInPictureController *going = small; // macOS forgets its window when the controller is gone too soon
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ (void)going; });
+    small = nil;
+    [small_old removeFromSuperlayer];
+    small_old = small_layer;
+    small_layer = nil;
+    atomic_store(&small_lingers, true);
+    small_gone();
+    if (video) look_if_seen(video.window);
+}
+
+// From the render thread, as is all of `jf_layer_show`.
+static void show_small(AVSampleBufferDisplayLayer *l, IOSurfaceRef surface) {
+    CVPixelBufferRef frame = NULL;
+    CMVideoFormatDescriptionRef format = NULL;
+    CMSampleBufferRef sample = NULL;
+    AVSampleBufferVideoRenderer *r = l.sampleBufferRenderer;
+    if (CVPixelBufferCreateWithIOSurface(NULL, surface, NULL, &frame) != kCVReturnSuccess) return;
+    CVBufferSetAttachment(frame, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(frame, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_sRGB, kCVAttachmentMode_ShouldPropagate);
+    CMSampleTimingInfo now = { kCMTimeInvalid, CMTimebaseGetTime(r.timebase), kCMTimeInvalid };
+    if (CMVideoFormatDescriptionCreateForImageBuffer(NULL, frame, &format) == noErr && CMSampleBufferCreateReadyWithImageBuffer(NULL, frame, format, &now, &sample) == noErr) {
+        CFMutableDictionaryRef how = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(CMSampleBufferGetSampleAttachmentsArray(sample, true), 0);
+        CFDictionarySetValue(how, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue); // mpv has kept the time already
+        if (r.status == AVQueuedSampleBufferRenderingStatusFailed) [r flush];
+        [r enqueueSampleBuffer:sample];
+    }
+    if (sample) CFRelease(sample);
+    if (format) CFRelease(format);
+    CFRelease(frame);
+    if (!atomic_load(&small_waits)) return;
+    int32_t w = (int32_t)IOSurfaceGetWidth(surface), h = (int32_t)IOSurfaceGetHeight(surface);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // Its shape is that of the first frame.
+        if (w == small_size.width && h == small_size.height && atomic_exchange(&small_waits, false)) [small startPictureInPicture];
+    });
+}
+
 uint64_t jf_video_open(uint64_t window) {
     NSView *root = window_of(window).contentView, *ui = ui_view(window_of(window));
     if (!ui) return 0;
@@ -261,17 +467,21 @@ uint64_t jf_video_open(uint64_t window) {
 }
 
 void jf_video_close(void) {
+    jf_small_close();
     [video removeFromSuperview];
     video = nil;
+    small_old = nil;
     jf_mpv_seen(1); // the window isn't followed from here on, and a player without a layer needs its frames
 }
 
 void jf_layer_show(void *layer, void *surface) {
     @autoreleasepool {
+        if ([(__bridge id)layer isKindOfClass:AVSampleBufferDisplayLayer.class]) { show_small((__bridge id)layer, surface); return; }
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         ((__bridge CALayer *)layer).contents = (__bridge id)surface;
         [CATransaction commit];
+        if (atomic_exchange(&small_lingers, false)) dispatch_async(dispatch_get_main_queue(), ^{ [small_old removeFromSuperlayer]; small_old = nil; });
     }
 }
 

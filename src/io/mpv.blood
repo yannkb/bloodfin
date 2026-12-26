@@ -31,7 +31,7 @@ pub enum MpvNews {
 
 /// The properties the player follows, by the type they arrive as. The first and the third change all the
 /// time, so they only come through `Mpv.clock`.
-priv const NUMBERS: [str; 6] = ["time-pos", "duration", "demuxer-cache-time", "volume", "speed", "sub-delay"]
+priv const NUMBERS: [str; 8] = ["time-pos", "duration", "demuxer-cache-time", "volume", "speed", "sub-delay", "video-params/aspect", "video-params/rotate"]
 priv const FLAGS: [str; 4] = ["pause", "paused-for-cache", "seeking", "mute"]
 priv const TEXTS: [str; 3] = ["track-list", "hwdec-current", "audio-device-list"]
 

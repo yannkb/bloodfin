@@ -861,3 +861,94 @@ test "a song plays under the pages" {
     plays_at(mut s, 5.1)
     assert s.player.lyric_at() == .Some(1)
 }
+
+// ---------------------------------------------------------------- the small window
+
+/// A film that shows in a layer of the window.
+fn on_screen() -> State {
+    let s = playing(0)
+    s.player.layered = true
+    s
+}
+
+test "a film moves to the small window when another app covers it, and back" {
+    let s = on_screen()
+    // Beside the other app's window it can stay.
+    s.look_small(true, false, false)
+    assert s.small == .Off
+    s.look_small(true, true, false)
+    assert s.small == .On
+    // It stays there once its own window can be seen again, and while it is paused.
+    s.on_news(.Flag { name: "pause", value: true })
+    s.look_small(true, false, true)
+    assert s.small == .On
+    s.look_small(false, false, true)
+    assert s.small == .Off
+}
+
+test "only a film that plays moves to the small window" {
+    let s = on_screen()
+    s.on_news(.Flag { name: "pause", value: true })
+    s.look_small(true, true, false)
+    assert s.small == .Off
+    // A media key has it go on.
+    s.on_news(.Flag { name: "pause", value: false })
+    s.look_small(true, true, false)
+    assert s.small == .On
+    // The film ends.
+    act(mut s, .Player(.Stop))
+    s.look_small(true, true, true)
+    assert s.small == .Off && !s.may_shrink()
+    let t = playing(0)
+    // In a window without a layer there is nothing to hand over.
+    t.look_small(true, true, false)
+    assert t.small == .Off
+    let m = signed_in()
+    m.play_list([song("1")], 0, true, .Some(0.0))
+    m.player.started = true
+    m.player.layered = true
+    m.look_small(true, true, false)
+    assert m.small == .Off && !m.may_shrink()
+}
+
+test "a small window that was closed stays closed until the user has been back" {
+    let s = on_screen()
+    s.look_small(true, true, false)
+    assert s.small == .On
+    // Closed by the user, or it couldn't open.
+    s.look_small(true, true, false)
+    assert s.small == .Closed
+    s.look_small(true, true, false)
+    assert s.small == .Closed
+    // Also when another device ends the film and starts one meanwhile.
+    act(mut s, .Player(.Stop))
+    s.look_small(true, true, false)
+    s.player = on_screen().player.clone()
+    s.look_small(true, true, false)
+    assert s.player.fills() && s.small == .Closed
+    s.look_small(false, false, false)
+    assert s.small == .Off
+    s.look_small(true, true, false)
+    assert s.small == .On
+}
+
+test "a small window opens again only once the one before is gone" {
+    let s = on_screen()
+    s.look_small(true, true, false)
+    s.look_small(false, false, true)
+    // The user is off again while macOS still puts it away.
+    s.look_small(true, true, true)
+    assert s.small == .Off
+    s.look_small(true, true, false)
+    assert s.small == .On
+}
+
+test "the next episode plays on in the small window" {
+    let s = on_screen()
+    s.look_small(true, true, false)
+    s.player.next = .Some(film("b"))
+    s.go_to(true)
+    assert !s.player.started
+    s.look_small(true, true, true)
+    assert s.small == .On && s.player.layered
+}

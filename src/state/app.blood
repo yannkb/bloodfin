@@ -544,6 +544,7 @@ pub struct State {
     fullscreen: bool = false
     /// The window stays above those of other apps.
     on_top: bool = false
+    small: Small = .Off
     /// Quitting: the window is gone, and the app ends once the server knows everything, or else at this time.
     quit_by: Option<u64> = .None
     /// Where the pointer is in the window.

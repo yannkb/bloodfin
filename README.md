@@ -18,7 +18,7 @@ It is an unofficial client, not part of the Jellyfin project.
 - **Pages** for every kind of title. A right click opens a menu with what can be done with it; ⌘-click chooses several.
 - **Player**: resume, audio and subtitle tracks, a second subtitle, their look and timing, speed, quality, chapters,
   previews on the timeline, intros and credits to skip, the next episode without a gap, trailers, playback info, a window
-  that stays on top, a choice of sound device, media keys.
+  that stays on top, picture in picture as soon as another app covers the film, a choice of sound device, media keys.
 - **Music**: a queue to rearrange, shuffle, repeat, lyrics, instant mixes, equal loudness, songs without gaps.
 - **Live TV**: channels, guide, recordings and series to record.
 - **Photos** full screen, as a slideshow too. **Books** open in the app the Mac has for them.
@@ -106,7 +106,7 @@ throwaway server: playing changes the watch history of the account.
 | `src/panels/` | Settings, management and editing: pages of rows made from the server's JSON documents. `panel` is the machinery, `pages` says which documents a page needs, the rest are the pages |
 | `src/ui/` | Draws the state: `pages`, `library`, `title`, `music`, `photos`, `picks` (several chosen titles), `panel`, `stage` (the player) and `look` (shared parts) |
 | `src/io/` | Everything with an effect: `outside` (network, pictures, settings, Keychain), `mpv` (the player core) and `native` (bindings to `native/`) |
-| `native/` | C and Objective-C: `mpv.c` runs the player and draws its picture, `net.m` does HTTP, downloads and the live connection through URLSession, `mac.m` media keys, full screen, right clicks, dialogs for long texts, display sleep |
+| `native/` | C and Objective-C: `mpv.c` runs the player and draws its picture, `net.m` does HTTP, downloads and the live connection through URLSession, `mac.m` media keys, full screen, picture in picture, right clicks, dialogs for long texts, display sleep |
 
 `src/main.blood` ties them to a window. The state queues jobs, `outside.blood` carries them out once per turn
 of the loop, and native threads wake that loop with an event of the app.
