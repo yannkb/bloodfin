@@ -52,6 +52,9 @@ pub fn Queue.is_before(q: Queue) -> bool { q.at < q.trailers }
 
 fn Queue.how_for(q: Queue, id: str) -> Choices { if q.wished == id { q.how.clone() } else { Choices {} } }
 
+/// Whether it can be in a list: a channel has no end for others to follow.
+fn Item.can_queue(i: Item) -> bool { i.is_playable() && !i.is_channel() }
+
 /// Whether to ask first if anyone is still watching: so many episodes went by without a sign of it.
 fn State.asks_first(s: State) -> bool { s.prefs.still_there > 0 && s.unattended + 1 >= s.prefs.still_there && s.player.next is .Some(n) && n.is("Episode") }
 
@@ -62,7 +65,7 @@ fn State.goes_on(s: State) -> bool { s.player.next.is_some() && !s.player.declin
 
 /// Plays a list from its title `at` on: `from` so many seconds into that, or from where it was left.
 pub fn State.play_list(mut s: State, move items: Vec<Item>, at: u64, shuffled: bool, from: Option<f64>, how: Choices = Choices {}) {
-    let list = [i.clone() for i in items if i.is_playable() && !i.is_channel()]
+    let list = [i.clone() for i in items if i.can_queue()]
     s.starts = 0
     if list.is_empty() {
         s.say("There is nothing to play here.")
@@ -70,11 +73,12 @@ pub fn State.play_list(mut s: State, move items: Vec<Item>, at: u64, shuffled: b
     }
     // The same title can be in it twice, so its place counts and not its id.
     let start = 0u64
-    for n in 0..std.num.min<u64>(at, items.len()) { if items[n].is_playable() && !items[n].is_channel() { start += 1 } }
+    for n in 0..std.num.min<u64>(at, items.len()) { if items[n].can_queue() { start += 1 } }
     if start >= list.len() { start = 0 }
     // Mixed, any of them may come first.
-    let order = if shuffled { mixed_up(list, s.now % list.len(), s.now) } else { list.clone() }
-    if shuffled { start = 0 }
+    let mixes = shuffled && list.len() > 1
+    let order = if mixes { mixed_up(list, s.now % list.len(), s.now) } else { list.clone() }
+    if mixes { start = 0 }
     if s.remote.is_on() {
         s.play_there(order, start, from ?? s.last_known(order[start], how), "PlayNow", how)
         return
@@ -82,10 +86,10 @@ pub fn State.play_list(mut s: State, move items: Vec<Item>, at: u64, shuffled: b
     if s.in_party() { s.play_for_all(order, start, from ?? s.last_known(order[start], how), how); return }
     let first = order[start].clone()
     if start == 0 && s.wants_trailers(first, from ?? s.last_known(first, how)) {
-        s.ask_trailers(order, if shuffled { list } else { [] }, how, from)
+        s.ask_trailers(order, if mixes { list } else { [] }, how, from)
         return
     }
-    s.queue = Queue { items: move order, at: start, plain: if shuffled { move list } else { [] }, repeat: s.repeat_for(first) }
+    s.queue = Queue { items: move order, at: start, plain: if mixes { move list } else { [] }, repeat: s.repeat_for(first) }
     s.begin_anew(move first, how.clone(), from)
 }
 
@@ -116,7 +120,7 @@ fn State.play_all(mut s: State, i: Item, shuffled: bool) {
 
 /// Adds titles behind the current one, or at the end of the list.
 pub fn State.enqueue(mut s: State, items: Vec<Item>, next: bool) {
-    let more = [i.clone() for i in items if i.is_playable()]
+    let more = [i.clone() for i in items if i.can_queue()]
     if more.is_empty() { return }
     if s.remote.is_on() { s.play_there(more, 0, 0.0, if next { "PlayNext" } else { "PlayLast" }, Choices {}); return }
     if !s.player.is_open() {
@@ -145,6 +149,7 @@ pub fn State.dequeue(mut s: State, n: u64) {
     let _ = try s.queue.items.remove(n)
     if n < s.queue.at { s.queue.at -= 1 }
     if n < s.queue.trailers { s.queue.trailers -= 1 } else if entry_in(s.queue.plain, gone) is .Some(k) { let _ = try s.queue.plain.remove(k) }
+    if !s.queue.is_list() { s.queue.plain = [] }
     s.neighbours()
 }
 
@@ -312,6 +317,8 @@ fn State.prepare_next(mut s: State) {
     if !p.started || p.ahead.is_some() || p.scrub.is_some() || total <= 0.0 || !s.goes_on() || s.queue.repeat == .One || s.in_party() || s.asks_first() { return }
     if total - p.position > EARLY * p.speed || p.duration <= 0.0 { return }
     let .Some(item) = p.next else { return }
+    // One that is to start at a certain place is opened there when it is its turn.
+    if s.queue.wished == item.id && s.queue.from.is_some() { return }
     let key = s.new_id()
     let how = s.queue.how_for(item.id)
     let request = Request.playback(s.uid(), item, how, s.prefs.bitrate, 0.0)

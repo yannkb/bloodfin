@@ -5,7 +5,7 @@ namespace bloodfin
 pub struct Batch { left: u64 = 0, all: u64 = 0, failed: u64 = 0, said: str = "", why: str = "" }
 
 /// Whether it can be one of several chosen titles.
-fn Item.can_pick(i: Item) -> bool { (i.is_playable() && !i.is_channel()) || i.is_list() || i.is("Photo") || i.is("PhotoAlbum") || i.is("Book") }
+fn Item.can_pick(i: Item) -> bool { i.can_queue() || i.is_list() || i.is("Photo") || i.is("PhotoAlbum") || i.is("Book") }
 
 /// Whether a click chooses instead of opening.
 pub fn State.is_picking(s: State) -> bool { !s.picks.is_empty() || s.cmd_down }

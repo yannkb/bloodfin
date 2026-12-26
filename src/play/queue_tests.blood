@@ -407,3 +407,67 @@ test "an episode that follows one alone in its list doesn't stand behind it" {
     s.enqueue([clip("x")], false)
     assert order(s) == "e3x" && s.queue.at == 0 && s.player.next is .Some(n) && n.id == "x"
 }
+
+test "repeating a list of one title repeats that" {
+    let s = signed_in()
+    s.play_list([song("1")], 0, false, .None)
+    opens(mut s)
+    press(mut s, .Repeat(.All))
+    finishes(mut s)
+    assert s.player.item.id == "1" && s.player.is_open() && waiting(s, "/Items/1/PlaybackInfo") == 1
+    // An episode still makes way for the next one.
+    let t = left_alone(0)
+    press(mut t, .Repeat(.All))
+    plays_at(mut t, 1799.9)
+    ends(mut t)
+    assert t.player.item.id == "e3"
+}
+
+test "a list that has only one title left isn't mixed" {
+    let s = four()
+    press(mut s, .Shuffle(true))
+    while s.queue.items.len() > 1 { s.dequeue(1) }
+    assert !s.is_shuffled()
+    let t = signed_in()
+    t.play_list([song("1")], 0, true, .Some(0.0))
+    assert !t.is_shuffled()
+    // Nor with trailers before it.
+    t.prefs.trailers = true
+    t.play_list([film("m")], 0, true, .Some(0.0))
+    assert answer(mut t, "/Items/m/Intros", 200, list_json([trailer("t1")], 1)) && t.player.item.id == "t1" && !t.is_shuffled()
+}
+
+test "an album played in any order can go back to its own" {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "x", items: [Item { id: "r", name: "Record", kind: "MusicAlbum" }, Item { id: "l", name: "Films", kind: "CollectionFolder" }] }]
+    act(mut s, .PlayAs { id: "r", how: .Shuffled })
+    assert sent(s, "parentId=r").contains("sortBy=ParentIndexNumber")
+    // Of a library any may come, not only the first of all.
+    act(mut s, .PlayAs { id: "l", how: .Shuffled })
+    assert sent(s, "parentId=l").contains("sortBy=Random")
+}
+
+test "a film that is to start anew isn't opened early at another place" {
+    let s = trailers_first(false)
+    press(mut s, .Next)
+    assert answer(mut s, "/Items/t2/PlaybackInfo", 200, FILE)
+    start_film(mut s, 60.0)
+    plays_at(mut s, 50.0)
+    assert waiting(s, "/Items/m/PlaybackInfo") == 0
+    plays_at(mut s, 59.9)
+    ends(mut s)
+    assert s.player.item.id == "m" && waiting(s, "/Items/m/PlaybackInfo") == 1 && s.player.position == 0.0
+    // One that goes on where it was left is.
+    let t = trailers_first(true)
+    press(mut t, .Next)
+    assert answer(mut t, "/Items/t2/PlaybackInfo", 200, FILE)
+    start_film(mut t, 60.0)
+    plays_at(mut t, 50.0)
+    assert waiting(t, "/Items/m/PlaybackInfo") == 1
+}
+
+test "a channel doesn't get into a list" {
+    let s = four()
+    s.enqueue([Item { id: "tv", name: "One", kind: "TvChannel" }, clip("x")], false)
+    assert order(s) == "abcdx"
+}

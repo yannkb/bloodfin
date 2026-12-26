@@ -161,7 +161,7 @@ pub fn Request.everything_in(uid: str, i: Item, shuffled: bool, limit: u64) -> R
     let (artist, genre) = (if i.is("MusicArtist") { i.id.clone() } else { "" }, if i.is("MusicGenre") { i.id.clone() } else { "" })
     Request.get("/Items", [
         ("userId", uid.clone()), ("parentId", if artist.is_empty() && genre.is_empty() { i.id.clone() } else { "" }), ("artistIds", artist), ("genreIds", genre), ("recursive", "true")
-        ("mediaTypes", "Audio,Video"), ("isMissing", "false"), ("sortBy", if shuffled { "Random" } else { sort }), ("limit", move most), ("fields", fields), ("enableTotalRecordCount", "false")
+        ("mediaTypes", "Audio,Video"), ("isMissing", "false"), ("sortBy", if shuffled && !i.is("MusicAlbum") && !i.is("Season") { "Random" } else { sort }), ("limit", move most), ("fields", fields), ("enableTotalRecordCount", "false")
     ])
 }
 

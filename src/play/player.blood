@@ -838,7 +838,7 @@ fn State.on_finished(mut s: State) {
     // The end of the file is what makes the server mark it as watched.
     s.player.position = total
     if s.in_party() { s.end_for_all(); return }
-    if s.queue.repeat == .One {
+    if s.queue.repeat == .One || (s.queue.repeat == .All && s.player.next.is_none()) {
         let way = s.player.way
         let (item, how) = (s.player.item.clone(), way.choices())
         s.begin(move item, move how, .Some(0.0))

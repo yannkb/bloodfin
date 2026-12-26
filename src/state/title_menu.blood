@@ -66,7 +66,7 @@ fn State.play_page(mut s: State, shuffled: bool) {
 fn State.on_gathered(mut s: State, move all: Vec<Item>, how: Purpose) {
     match how {
         .All => s.play_list(move all, 0, false, .None)
-        // They come shuffled already, but the list's own order is worth keeping.
+        // Those of a long list come shuffled already: any of them may be among the first.
         .Shuffled => s.play_list(move all, 0, true, .Some(0.0))
         .Mix => s.play_list(move all, 0, false, .Some(0.0))
         .Next => s.enqueue(all, true)
@@ -129,7 +129,6 @@ pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
     let id = i.id.clone()
     let p = s.page()
     let out: Vec<Choice> = []
-    let group: u64 = 0
 
     if s.is_on(i) && i.channel_id is .Some(c) { out.push(pictured("play.fill", "Watch This Channel", .WatchChannel { id: c.clone(), name: (i.channel_name ?? "").clone() })) }
     if i.is("Photo") {
@@ -148,7 +147,7 @@ pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
         } else { out.push(pictured("play.fill", if i.is_channel() { "Watch" } else { "Play" }, .Play { id: id.clone(), resume: true })) }
     } else if i.is_list() { out.push(pictured("play.fill", "Play", .PlayAs { id: id.clone(), how: .All })) }
     if i.is_list() || i.is("CollectionFolder") { out.push(pictured("shuffle", "Shuffle", .PlayAs { id: id.clone(), how: .Shuffled })) }
-    if (i.is_playable() && !i.is_channel()) || i.is_list() {
+    if i.can_queue() || i.is_list() {
         if s.player.is_open() || s.remote.is_on() {
             out.push(pictured("text.line.first.and.arrowtriangle.forward", "Play Next", .PlayAs { id: id.clone(), how: .Next }))
             out.push(pictured("text.append", "Play Last", .PlayAs { id: id.clone(), how: .Last }))
@@ -170,7 +169,7 @@ pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
         out.push(pictured(if loved { "heart.fill" } else { "heart" }, if loved { "Remove from Favorites" } else { "Add to Favorites" }, .SetFavorite { id: main.id.clone(), on: !loved }))
     }
 
-    if (i.is_playable() && !i.is_channel()) || i.is_list() {
+    if i.can_queue() || i.is_list() {
         out.push(rule())
         if !i.is("Playlist") { out.push(pictured("text.badge.plus", "Add to a Playlist…", .AddTo { ids: id.clone(), playlist: true })) }
         if s.me.policy.collects() && !i.is_music() && !i.is("Playlist") && !i.is("BoxSet") { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: s.main_of(i).id.clone(), playlist: false })) }
@@ -179,7 +178,7 @@ pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
             if p.place_of(entry) is .Some(n) {
                 if n > 1 { out.push(pictured("arrow.up.to.line", "Move to the Top", call("POST", "/Playlists/${p.item.id}/Items/${escaped(entry)}/Move/0", ""))) }
                 if n > 0 { out.push(pictured("arrow.up", "Move Up", call("POST", "/Playlists/${p.item.id}/Items/${escaped(entry)}/Move/${n - 1}", ""))) }
-                if n + 1 < p.items.len() { out.push(pictured("arrow.down", "Move Down", call("POST", "/Playlists/${p.item.id}/Items/${escaped(entry)}/Move/${n + 1}", ""))) }
+                if n + 1 < p.total { out.push(pictured("arrow.down", "Move Down", call("POST", "/Playlists/${p.item.id}/Items/${escaped(entry)}/Move/${n + 1}", ""))) }
                 if n + 2 < p.total { out.push(pictured("arrow.down.to.line", "Move to the End", call("POST", "/Playlists/${p.item.id}/Items/${escaped(entry)}/Move/${p.total - 1}", ""))) }
             }
         }

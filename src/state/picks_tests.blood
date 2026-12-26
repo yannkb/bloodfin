@@ -57,6 +57,18 @@ fn offers_trash(s: State) -> bool {
     false
 }
 
+test "a title of a playlist can be moved wherever there is room" {
+    let s = listing([Item { playlist_item_id: .Some("1"), ..film("a") }, Item { playlist_item_id: .Some("2"), ..film("b") }])
+    let ix = s.top()
+    s.pages[ix].item = Item { id: "p", name: "Mix", kind: "Playlist" }
+    // Of three, two are loaded so far.
+    for (total, n, moves) in [(3u64, 0u64, "Move Down, Move to the End"), (3u64, 1u64, "Move Up, Move Down"), (2u64, 1u64, "Move Up")] {
+        s.pages[ix].total = total
+        let all = s.title_choices(TitleMenu { item: s.page().items[n].clone(), x: 0.0, y: 0.0, full: true })
+        assert std.text.join([c.label.clone() for c in all if c.label.starts_with("Move")], ", ") == moves
+    }
+}
+
 test "one word for many requests" {
     let s = listing([clip("a"), clip("b"), clip("c")])
     act(mut s, .Each { method: "POST", paths: ["/x/1", "/x/2", "/x/3"], said: "Done." })
