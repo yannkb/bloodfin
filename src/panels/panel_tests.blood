@@ -800,6 +800,30 @@ test "a new library is made with the options of its own kind" {
     assert waiting(s, "/Library/VirtualFolders?name=") == 1 && made.contains("collectionType=tvshows") && made.contains("From Series") && !made.contains("Movie")
 }
 
+test "the libraries are asked for once more after one was made or removed" {
+    for made in [false, true] {
+        // The page with all of them lies beneath, as in the app.
+        let s = open_page("libraries", "", [("/Library/VirtualFolders", LIBRARIES)])
+        act(mut s, if made { Msg.Show { name: "new-library", id: "" } } else { Msg.Show { name: "library", id: "Films" } })
+        assert answer(mut s, "/Library/VirtualFolders", 200, LIBRARIES)
+        if made {
+            assert answer(mut s, "libraryContentType=movies", 200, options_json("Movie"))
+            types(mut s, "draft.Name", "Tapes")
+            act(mut s, .Edit { path: "draft.Paths", how: .Put, text: "/a" })
+            act(mut s, .Save)
+        } else {
+            act(mut s, button_of(s, "Remove Library"))
+            act(mut s, .Answer)
+        }
+        assert answer(mut s, "/Library/VirtualFolders?name=", 204, "") && s.page().panel.name == "libraries"
+        let asked = waiting(s, "/UserViews")
+        assert asked > 0
+        s.now += 2 * SECOND
+        s.tick()
+        assert waiting(s, "/UserViews") == asked + 1
+    }
+}
+
 fn mapping_json(ids: Vec<str>) -> str { "{\"ProviderName\":\"G\",\"ProviderChannels\":[],\"TunerChannels\":[${std.text.join(["{\"Id\":\"c$id\",\"Name\":\"C$id\",\"ProviderChannelId\":\"old$id\"}" for id in ids], ",")}]}" }
 
 test "a match stays with its channel when another one vanishes" {

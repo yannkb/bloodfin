@@ -889,6 +889,8 @@ fn State.on_saved(mut s: State, page: u64, left: Vec<Request>, made: str, user: 
         s.pages[ix].panel.typed = move typed
         if s.pages[ix].panel.changed.is_empty() { s.pages[ix].panel.before = Map.new() }
         if s.pages[ix].panel.name.starts_with("new-") {
+            // As in `on_called`.
+            if s.pages[ix].panel.name == "new-library" { s.renew_soon(true) }
             if ix == s.top() {
                 // Whether to leave is settled then.
                 if s.question is .Some(q) && q.leaves { s.question = .None }
@@ -946,12 +948,14 @@ fn State.still_there(mut s: State, c: Call) -> bool {
     !s.is_asked(ix, name) && !s.is_busy(s.page().key)
 }
 
-fn State.on_called(mut s: State, page: u64, said: str, leave: bool) {
+fn State.on_called(mut s: State, page: u64, said: str, leave: bool, doing: str) {
     if !said.is_empty() { s.say(said) }
     if s.pages.is_empty() { return }
     if leave && s.page().key == page { s.back() }
     s.refresh_lists()
     if s.page().kind == .Panel { s.renew() } else if s.page().kind != .Home { s.send(.Views, Request.views(s.uid())) }
+    // The server answers a moment before its libraries are what they will be, and says nothing once one is gone.
+    if doing.contains("/Library/VirtualFolders") { s.renew_soon(true) }
 }
 
 /// Shows another side of the page, or looks something up on it.

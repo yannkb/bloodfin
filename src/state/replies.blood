@@ -230,7 +230,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .PinUsed(pin) => s.on_pin_used(pin, decoded<PinUsed>(body) ?? PinUsed {})
         .Doc { page, name, text } => s.on_doc(id, page, name, text, body)
         .Saved { page, left, made, user } => s.on_saved(page, left, made, user, "", body)
-        .Called { page, said, leave, .. } => s.on_called(page, said, leave)
+        .Called { page, said, leave, doing, .. } => s.on_called(page, said, leave, doing)
         .Folders(at) => s.on_folders(at, body)
         .Report => s.on_report(status)
         .Playback(key) => s.on_playback(key, body)
