@@ -436,7 +436,8 @@ fn save_bar(mut v: ui.View<Msg>, s: State, side: f32) {
         v.row("bar", ui.Box { style: st, w: .Fill, h: .Fixed { pt: SAVE_H }, gap: 8.0, align: .Center }) { mut v =>
             fill_line(mut v, "text", if new { "" } else if p.changed.is_empty() { "Saving…" } else { "Changes aren't saved yet." }, 13.0, ui.FACE_REGULAR, MUTED)
             if p.saving || p.saves_next { spinner(mut v, "spin", 15.0) }
-            button(mut v, "discard", .Plain, "", if new { "Cancel" } else { "Discard" }, if new { .Back } else { .Discard })
+            // What is on its way to the server can't be called back.
+            if new || !p.changed.is_empty() { button(mut v, "discard", .Plain, "", if new { "Cancel" } else { "Discard" }, if new { .Back } else { .Discard }) }
             button(mut v, "save", .Primary, "", p.save_label(), .Save)
         }
     }

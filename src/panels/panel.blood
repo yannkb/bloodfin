@@ -198,9 +198,10 @@ fn among(all: [str], x: str) -> bool {
 }
 
 /// The JSON of `v` with `x` at the place `parts` leads to from its piece `n` on, or without that place when `x` is
-/// None. What lies between is made where it is missing.
+/// None. What lies between is made where it is missing: a list where the piece is a number, else an object.
 fn json_with(v: std.json.Value, parts: Vec<str>, n: u64, x: Option<str>) -> str {
     let last = n + 1 == parts.len()
+    if v.is_null() && whole(parts[n]).is_some() && x is .Some(new) { return "[${if last { new.clone() } else { json_with(.Null, parts, n + 1, x) }}]" }
     let out: Vec<str> = []
     let found = false
     if v is .List { items } {
@@ -282,12 +283,15 @@ fn Panel.take_in(mut p: Panel, name: str, new: std.json.Value) {
     for c in p.sent { if c == name || c.starts_with("$name.") { touched.push(c.clone()) } }
     // A list that goes back as a whole keeps all its numbers.
     let whole: Vec<str> = []
+    // What was changed about something the server no longer has is of no use.
+    let gone: Vec<str> = []
     for c in touched {
         let from = c.split(".")
         let n = place_in(old, new, from).len()
-        if n < from.len() { from.truncate(n); whole.push(std.text.join(from, ".")) }
+        if n == 0 { gone.push(c.clone()) } else if n < from.len() { from.truncate(n); whole.push(std.text.join(from, ".")) }
     }
     for c in touched {
+        if gone.contains(c) { continue }
         let from = c.split(".")
         let to = place_in(old, new, from)
         for w in whole { if c.starts_with("$w.") { to.truncate(std.num.min<u64>(to.len(), w.split(".").len())) } }
@@ -298,19 +302,18 @@ fn Panel.take_in(mut p: Panel, name: str, new: std.json.Value) {
         mine.push((std.text.join(to, "."), p.json_at(std.text.join(from, "."))))
     }
     p.docs.insert(name.clone(), new.clone())
-    if mine.is_empty() { let _ = p.before.remove(name); return }
-    p.before.insert(name.clone(), new.clone())
+    if mine.is_empty() { let _ = p.before.remove(name) } else { p.before.insert(name.clone(), new.clone()) }
     for (path, x) in mine { p.place(path, x) }
     // What was changed is known by where it is now.
-    p.changed = moved_to(moved, p.changed)
-    p.sent = moved_to(moved, p.sent)
-    p.wrong = moved_to(moved, p.wrong)
+    p.changed = moved_to(moved, gone, p.changed)
+    p.sent = moved_to(moved, gone, p.sent)
+    p.wrong = moved_to(moved, gone, p.wrong)
     let typed: Map<str, str> = Map.new()
-    p.typed.for_each { path, text => typed.insert((moved.lookup(path) ?? path).clone(), text.clone()) }
+    p.typed.for_each { path, text => if !gone.contains(path) { typed.insert((moved.lookup(path) ?? path).clone(), text.clone()) } }
     p.typed = move typed
 }
 
-fn moved_to(moved: Map<str, str>, all: Vec<str>) -> Vec<str> { [(moved.lookup(path) ?? path).clone() for path in all] }
+fn moved_to(moved: Map<str, str>, gone: Vec<str>, all: Vec<str>) -> Vec<str> { [(moved.lookup(path) ?? path).clone() for path in all if !gone.contains(path)] }
 
 /// Where the one with this id is in a list, such as `livetv.TunerHosts.0`. Its number changes when another one goes.
 fn Panel.place_of(p: Panel, list: str, id: str) -> Option<str> {
@@ -319,8 +322,8 @@ fn Panel.place_of(p: Panel, list: str, id: str) -> Option<str> {
     .None
 }
 
-/// Where the place `parts` leads to in `old` is in `new`. In a list a thing is known by its id. One without an id
-/// may be another by now, so its list counts as a whole, and the way ends there.
+/// Where the place `parts` leads to in `old` is in `new`, nowhere when that is gone. In a list a thing is known by its id.
+/// One without an id may be another by now, so its list counts as a whole, and the way ends there.
 fn place_in(old: std.json.Value, new: std.json.Value, parts: Vec<str>) -> Vec<str> {
     let out: Vec<str> = [parts[0].clone()]
     let (a, b) = (old.clone(), new.clone())
@@ -331,7 +334,7 @@ fn place_in(old: std.json.Value, new: std.json.Value, parts: Vec<str>) -> Vec<st
             if id.is_empty() || n + 1 == parts.len() { return out }
             let found = false
             for i in 0..b.len() { if !found && b.at_view(i) is .Some(x) && id_of(x) == id { found = true; at = "$i" } }
-            if !found { return out }
+            if !found { return [] }
         }
         a = dig(a, [parts[n].clone()], 0)
         b = dig(b, [at.clone()], 0)
@@ -413,7 +416,7 @@ const WHOLES: [str; 13] = ["ActivityLogRetentionDays", "MaxParentalRating", "Max
 const SCORES: [str; 2] = ["CommunityRating", "CriticRating"]
 const DAY_FIELDS: [str; 3] = ["PremiereDate", "EndDate", "DateCreated"]
 /// Lists the server leaves out while they are empty.
-const LISTS: [str; 5] = ["Genres", "Tags", "Taglines", "LockedFields", "ProductionLocations"]
+const LISTS: [str; 11] = ["Genres", "Tags", "Taglines", "LockedFields", "ProductionLocations", "AllowedTags", "BlockedTags", "MovieCategories", "KidsCategories", "NewsCategories", "SportsCategories"]
 /// Lists of numbers, which an empty one can't tell.
 const NUMBER_LISTS: [str; 1] = ["WidthResolutions"]
 
@@ -472,6 +475,9 @@ fn typed_json(old: std.json.Value, path: str, text: str) -> Option<str> {
 /// Changes a value of the page's documents.
 fn Panel.edit(mut p: Panel, path: str, how: How, text: str) {
     let old = p.value(path)
+    // Such as choosing once more what is chosen.
+    let same = match how { .Text => text == p.shown(path), .Units(n) => text == p.shown(path, n), .Json => p.json_at(path) == .Some(text.clone()), .Put => text.is_empty(), _ => false }
+    if same { return }
     match how {
         .Text => {
             p.typed.insert(path.clone(), text.clone())
@@ -488,7 +494,10 @@ fn Panel.edit(mut p: Panel, path: str, how: How, text: str) {
         }
         .Json => p.put(path, .Some(text.clone()))
         .Merge => if decoded<std.json.Value>(std.bytes.of_str(text)) is .Some(new) && new is .Object { keys, values } {
-            for i in 0..keys.len() { p.put("$path.${keys[i]}", .Some(std.json.encode(values[i]))) }
+            for i in 0..keys.len() {
+                let (at, to) = ("$path.${keys[i]}", std.json.encode(values[i]))
+                if (p.json_at(at) ?? "null") != to { p.put(at, .Some(to)) }
+            }
         }
         .Put => {
             let all = [quoted(w) for w in words_in(old) if w != text]
@@ -529,12 +538,6 @@ fn change(path: str, how: How, text: str) -> Msg { Msg.Edit { path: path.clone()
 fn Panel.switch(p: Panel, path: str, label: str, note: str = "") -> Row {
     let on = p.is_on(path)
     field_row(path, label, note, .Switch { on, flip: change(path, .Json, if on { "false" } else { "true" }) })
-}
-
-/// The opposite of a value: on where that is off.
-fn Panel.switch_off(p: Panel, path: str, label: str, note: str = "") -> Row {
-    let on = !p.is_on(path)
-    field_row(path, label, note, .Switch { on, flip: change(path, .Json, if on { "true" } else { "false" }) })
 }
 
 /// A switch for a word being in a list, or for its not being there.
@@ -820,7 +823,11 @@ fn Doc.extra(d: Doc) -> bool { d.name.ends_with("?") }
 
 /// Sends what was changed on a page.
 fn State.save(mut s: State, ix: u64) {
-    if s.pages[ix].panel.saving { return }
+    if s.pages[ix].panel.saving {
+        // What is new goes out after what is on its way. A page that makes something closes then.
+        s.pages[ix].panel.saves_next = !s.pages[ix].panel.changed.is_empty() && !s.pages[ix].panel.name.starts_with("new-")
+        return
+    }
     s.pages[ix].panel.saves_next = false
     let p = s.pages[ix].panel.clone()
     for w in p.wrong { s.toast("“${s.label_of(p, w) ?? last_piece(w, ".")}” needs a number."); return }
@@ -840,9 +847,14 @@ fn State.save(mut s: State, ix: u64) {
     s.send_saves(s.pages[ix].key, all, if p.name == "new-user" { p.value("draft") } else { .Null })
 }
 
-/// What the row at a path is called, when the page has one there.
+/// What the row at a path is called, when the page has one there, on whichever side.
 fn State.label_of(s: State, p: Panel, path: str) -> Option<str> {
-    for r in s.rows_of(p) { if r is .Edit(e) && e.path == path { return .Some(e.label.clone()) } }
+    let sides: Vec<str> = []
+    for r in s.rows_of(p) {
+        if r is .Edit(e) && e.path == path { return .Some(e.label.clone()) }
+        if r is .Sides(all) { for (side, _) in all { if side != p.side { sides.push(side.clone()) } } }
+    }
+    for side in sides { for r in s.rows_of(Panel { side: side.clone(), ..p.clone() }) { if r is .Edit(e) && e.path == path { return .Some(e.label.clone()) } } }
     .None
 }
 

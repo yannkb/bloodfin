@@ -38,8 +38,32 @@ test "members of lists come, go and change places" {
     p.edit("x.L", .Take, "d")
     p.edit("x.L", .Add, "\"e\"")
     assert p.words("x.L") == ["a", "c", "e"]
+    // Also when there was no list yet.
     p.edit("x.M", .Add, "{\"Name\":\"n\"}")
-    assert p.str("x.M.0.Name") == "n"
+    assert p.str("x.M.0.Name") == "n" && std.json.encode(p.value("x.M")) == "[{\"Name\":\"n\"}]"
+    // Closing a choice without choosing adds nothing.
+    let q = page_with("library", "x", "{\"L\":[\"a\"]}")
+    q.edit("x.L", .Put, "")
+    assert q.words("x.L") == ["a"] && !q.is_changed("x")
+}
+
+test "the same once more is no change" {
+    let p = page_with("user", "user", "{\"Name\":\"Bo\",\"Language\":null,\"Limit\":2000000,\"Days\":[\"a\"]}")
+    p.edit("user.Name", .Text, "Bo")
+    p.edit("user.Language", .Text, "")
+    p.edit("user.Limit", .Units(1000000.0), "2")
+    p.edit("user.Days", .Json, "[\"a\"]")
+    assert p.changed.is_empty() && p.value("user.Language").is_null()
+    // Several at a time. What isn't there is null.
+    let q = page_with("user", "user", "{\"Policy\":{\"MaxParentalRating\":null}}")
+    q.edit("user.Policy", .Merge, "{\"MaxParentalRating\":null,\"MaxParentalSubRating\":null}")
+    assert q.changed.is_empty()
+    q.edit("user.Policy", .Merge, "{\"MaxParentalRating\":7,\"MaxParentalSubRating\":null}")
+    assert q.is_changed("user.Policy.MaxParentalRating") && !q.is_changed("user.Policy.MaxParentalSubRating") && q.str("user.Policy.MaxParentalRating") == "7"
+    // Going back to it is one: Save may have been pressed in between.
+    p.edit("user.Name", .Text, "B")
+    p.edit("user.Name", .Text, "Bo")
+    assert p.is_changed("user.Name") && p.str("user.Name") == "Bo"
 }
 
 test "typed text becomes what the value was" {
@@ -57,7 +81,7 @@ test "typed text becomes what the value was" {
     assert typed_json(value_of("true"), "config.On", "false") == .Some("false")
     assert typed_json(value_of("null"), "item.PremiereDate", " ") == .Some("null")
     assert typed_json(value_of("null"), "item.Name", "a \"b\"") == .Some("\"a \\\"b\\\"\"")
-    assert typed_json(value_of("null"), "item.Genres", "Drama, Sci-Fi") == .Some("[\"Drama\",\"Sci-Fi\"]")
+    for list in ["item.Genres", "user.Policy.BlockedTags", "livetv.ListingProviders.0.NewsCategories"] { assert typed_json(value_of("null"), list, "Drama, Sci-Fi") == .Some("[\"Drama\",\"Sci-Fi\"]") }
     assert typed_json(value_of("[320]"), "encoding.WidthResolutions", "320, 640") == .Some("[320,640]")
     assert typed_json(value_of("[]"), "encoding.WidthResolutions", "320, wide") == .None
 }
@@ -178,6 +202,33 @@ test "what is typed during a save isn't lost, nor told as saved" {
     act(mut s, .Back)
     s.toasts = []
     assert answer(mut s, "/System/Configuration/network", 500, "") && s.toasts.len() == 1
+}
+
+test "Save pressed during a save sends what is new once that is through" {
+    let s = open_page("networking", "", [(NETWORK_AT, NETWORK)])
+    types(mut s, "network.BaseUrl", "/one")
+    act(mut s, .Save)
+    types(mut s, "network.InternalHttpPort", "8097")
+    act(mut s, .Save)
+    assert waiting(s, NETWORK_AT) == 1
+    assert answer(mut s, NETWORK_AT, 204, "")
+    assert answer(mut s, NETWORK_AT, 200, NETWORK.replace("\"BaseUrl\":\"\"", "\"BaseUrl\":\"/one\""))
+    assert sent(s, NETWORK_AT) == "POST http://srv/System/Configuration/network {\"InternalHttpPort\":8097,\"InternalHttpsPort\":8920,\"BaseUrl\":\"/one\"}"
+    // Refused, all of it waits for the user again.
+    assert answer(mut s, NETWORK_AT, 204, "") && answer(mut s, NETWORK_AT, 200, NETWORK)
+    types(mut s, "network.BaseUrl", "/two")
+    act(mut s, .Save)
+    types(mut s, "network.InternalHttpPort", "1")
+    act(mut s, .Save)
+    assert answer(mut s, NETWORK_AT, 400, "") && !s.page().panel.saves_next && s.page().panel.changed.len() == 2 && waiting(s, NETWORK_AT) == 0
+}
+
+test "a wrong number is named by its label from whichever side of the page" {
+    let s = open_page("user", "u2", [("/Users/u2", "{\"Id\":\"u2\",\"Name\":\"Bo\",\"Policy\":{\"LoginAttemptsBeforeLockout\":-1}}"), ("/MediaFolders", "{}"), ("/ParentalRatings", "[]")])
+    types(mut s, "user.Policy.LoginAttemptsBeforeLockout", "few")
+    act(mut s, .Side("access"))
+    act(mut s, .Save)
+    assert s.toasts[0].text == "“Wrong passwords before it is disabled” needs a number."
 }
 
 test "a user who was made without their libraries is there all the same" {
@@ -731,10 +782,14 @@ test "a match stays with its channel when another one vanishes" {
         for n in order { types(mut s, "mapping.TunerChannels.$n.ProviderChannelId", "new$n") }
         for _ in 0..2 {
             act(mut s, .Reload)
-            assert answer(mut s, "/LiveTv/ChannelMappingOptions", 200, mapping_json(["0", "2", "3"]))
+            assert answer(mut s, "/LiveTv/ChannelMappingOptions", 200, mapping_json(["1", "2", "3"]))
             let all = ["$a=$b" for (a, b) in s.page().panel.new_mappings()]
             assert all.len() == 2 && all.contains("c1=new1") && all.contains("c3=new3")
         }
+        // One that is gone itself takes its match along.
+        act(mut s, .Reload)
+        assert answer(mut s, "/LiveTv/ChannelMappingOptions", 200, mapping_json(["2", "3"]))
+        assert s.page().panel.new_mappings() == [("c3", "new3")] && s.page().panel.count("mapping.TunerChannels") == 2
     }
 }
 
@@ -809,6 +864,49 @@ test "a save that is refused is unsaved where the list has it by then" {
     s.toasts = []
     act(mut s, .Save)
     assert s.toasts[0].text == "“Bitrate to assume, in Mbps” needs a number." && s.page().panel.typed.lookup("livetv.TunerHosts.0.FallbackMaxStreamingBitrate") == .Some("fast")
+}
+
+test "what was changed about something that is gone goes with it" {
+    let s = open_page("tuner", "b", [("/System/Configuration/livetv", tuners_json(["a", "b", "c"]))])
+    types(mut s, "livetv.TunerHosts.1.FriendlyName", "Attic")
+    act(mut s, .Edit { path: "livetv.TunerHosts.1.FallbackMaxStreamingBitrate", how: .Units(1000000.0), text: "fast" })
+    act(mut s, .Reload)
+    assert answer(mut s, "/System/Configuration/livetv", 200, tuners_json(["a", "c"]))
+    let p = s.page().panel
+    assert [word(t, "FriendlyName") for t in p.each(TUNERS)] == ["Tuner a", "Tuner c"]
+    // Nor does an empty document stay in its place.
+    assert p.changed.is_empty() && p.wrong.is_empty() && p.typed.is_empty() && !p.is_unsaved() && !p.docs.contains("")
+}
+
+/// The page of a guide from Schedules Direct, whose password the server keeps as `hash`.
+const ACCOUNT_GUIDE: str = "{\"TunerHosts\":[],\"ListingProviders\":[{\"Id\":\"g\",\"Type\":\"SchedulesDirect\",\"Username\":\"me\",\"Password\":\"hash\",\"ListingsId\":\"USA-1\",\"EnableAllTuners\":true}]}"
+
+test "the password for a guide goes where the server makes a hash of it" {
+    let s = open_page("new-guide", "", [("/System/Configuration/livetv", tuners_json([]))])
+    types(mut s, "draft.Type", "SchedulesDirect")
+    types(mut s, "draft.Username", "me")
+    types(mut s, "draft.Password", "p&w é")
+    act(mut s, .Save)
+    assert sent(s, "/LiveTv/ListingProviders").starts_with("POST http://srv/LiveTv/ListingProviders?validateListings=true&validateLogin=true&pw=p%26w%20%C3%A9 ")
+    // The one it has is a hash already.
+    let t = open_page("guide", "g", [("/System/Configuration/livetv", ACCOUNT_GUIDE)])
+    types(mut t, "livetv.ListingProviders.0.ListingsId", "USA-2")
+    act(mut t, .Save)
+    let first = sent(t, "/LiveTv/ListingProviders")
+    assert !first.contains("pw=") && first.contains("\"Password\":\"hash\"")
+    assert answer(mut t, "/LiveTv/ListingProviders?", 200, "{}") && answer(mut t, "/System/Configuration/livetv", 200, ACCOUNT_GUIDE)
+    types(mut t, "livetv.ListingProviders.0.Password", "new")
+    act(mut t, .Save)
+    assert sent(t, "/LiveTv/ListingProviders").contains("&pw=new ")
+}
+
+test "a plugin has settings when the server says so" {
+    for (file, has) in [("\"A.xml\"", true), ("null", false)] {
+        let s = open_page("plugin", "a", [("/Plugins", "[{\"Id\":\"a\",\"Name\":\"A\",\"Version\":\"1\",\"Status\":\"Active\",\"CanUninstall\":true,\"ConfigurationFileName\":$file}]"), ("/System/Info", "{}")])
+        let found = false
+        for r in s.rows_of(s.page().panel) { if r is .Buttons(all) { for b in all { if b.label == "Settings" { found = true } } } }
+        assert found == has
+    }
 }
 
 test "a tuner in the list opens its own page, and what changes by itself fails without a word" {

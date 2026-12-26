@@ -86,7 +86,8 @@ fn State.plugin_rows(s: State, p: Panel) -> Vec<Row> {
         out.push(.Fact { name: "Installed", value: "$version, ${plugin_state(state)}" })
         if !word(x, "Description").is_empty() { out.push(.Note(word(x, "Description"))) }
         let path = "/Plugins/${p.id}/$version"
-        let buttons: Vec<Knob> = [main_knob("Settings", "gearshape", show("plugin-settings", p.id))]
+        // One that has none, or isn't running, names no file for them.
+        let buttons: Vec<Knob> = if word(x, "ConfigurationFileName").is_empty() { [] } else { [main_knob("Settings", "gearshape", show("plugin-settings", p.id))] }
         // Until then the server doesn't say whether it will be on or off.
         if state != "Restart" && state != "Deleted" { buttons.push(knob(if on { "Turn Off" } else { "Turn On" }, "power", call("POST", "$path/${if on { "Disable" } else { "Enable" }}", "This takes effect with the next restart."))) }
         let page = s.plugin_page(p)

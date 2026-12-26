@@ -284,14 +284,21 @@ fn State.saves_of_new(s: State, p: Panel) -> Vec<Request> {
         "new-library" => [new_library(p)]
         "tuner" => [posted("/LiveTv/TunerHosts", p, p.place_of(TUNERS, p.id) ?? "")]
         "new-tuner" => [posted("/LiveTv/TunerHosts", p, "draft")]
-        "guide" => [posted("/LiveTv/ListingProviders?validateListings=true", p, p.place_of(GUIDES, p.id) ?? "")]
-        "new-guide" => [posted("/LiveTv/ListingProviders?validateListings=true${if p.str("draft.Type") == "SchedulesDirect" { "&validateLogin=true" } else { "" }}", p, "draft")]
+        "guide" => [kept_guide(p, p.place_of(GUIDES, p.id) ?? "")]
+        "new-guide" => [kept_guide(p, "draft")]
         "new-trigger" => [new_trigger(p)]
         // It answers once the backup is there.
         "new-backup" => [Request { seconds: 3600, ..posted("/Backup/Create", p, "draft") }]
         "channels" => [Request { method: "POST", path: "/LiveTv/ChannelMappings", body: "{\"ProviderId\":${quoted(p.id)},\"TunerChannelId\":${quoted(tuner)},\"ProviderChannelId\":${quoted(guide)}}" } for (tuner, guide) in p.new_mappings()]
         _ => []
     }
+}
+
+/// Schedules Direct takes only a hash of the password. The server makes one from `pw`, and keeps what else it is sent as it is.
+fn kept_guide(p: Panel, at: str) -> Request {
+    let account = p.str("$at.Type") == "SchedulesDirect"
+    let new = p.is_changed("$at.Password")
+    posted(with_query("/LiveTv/ListingProviders", [("validateListings", "true"), ("validateLogin", if account { "true" } else { "" }), ("pw", if account && new { p.str("$at.Password") } else { "" })]), p, at)
 }
 
 /// The policy a user just `made` should have, for the libraries picked: the server lets a new one see none.
