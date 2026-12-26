@@ -1,7 +1,7 @@
 /// A native Jellyfin client for macOS: Blood UI, libmpv playback.
 Package {
     name: "bloodfin"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodfin.main"
     src: "src"
     deps: [

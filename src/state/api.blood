@@ -3,7 +3,7 @@
 namespace bloodfin
 
 pub const CLIENT: str = "Bloodfin"
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 /// Jellyfin counts time in units of 100 ns.
 pub const TICKS: f64 = 10000000.0
 
