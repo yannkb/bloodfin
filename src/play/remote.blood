@@ -64,7 +64,7 @@ pub struct Remote {
     /// When to tell it a new volume: not at each move of the pointer.
     volume_at: Option<u64> = .None
     commands: Vec<str> = []
-    /// Where it said it was, and when that was news.
+    /// Where it last said it was, and up to when its clock has gone on since.
     told_at: f64 = -1.0
     told: u64 = 0
     ask_at: Option<u64> = .None
@@ -150,15 +150,15 @@ fn State.follow_peer(mut s: State, p: Peer) {
         s.remote.told_at = -1.0
         if i.is_music() { s.send(.Lyrics(i.id.clone()), Request.lyrics(i.id)) }
     }
+    s.remote.clock(s.now)
     s.remote.player.way = Way { source: Source { media_streams: i.media_streams.clone() }, audio: said.audio_stream_index, subtitle: said.subtitle_stream_index }
     s.remote.player.paused = said.is_paused
     // It speaks up every few seconds. In between, the clock goes on by itself.
     let at = (said.position_ticks ?? 0).to_f64() / TICKS
-    if at != s.remote.told_at {
+    if at != s.remote.told_at && s.now >= s.remote.player.held {
         s.remote.told_at = at
-        s.remote.told = s.now
+        s.remote.player.position = at
     }
-    s.remote.clock(s.now)
     s.follow_queue(p.now_playing_queue, i.id, p.playlist_item_id ?? "")
     s.remote.find_place(p.playlist_item_id ?? "")
 }
@@ -201,12 +201,12 @@ fn Queue.is_of(q: Queue, all: Vec<Entry>) -> bool {
     true
 }
 
-/// Works out where it is by now.
+/// Moves its clock on, unless it is paused.
 fn Remote.clock(mut r: Remote, now: u64) {
-    let gone = if r.player.paused || now < r.told { 0.0 } else { (now - r.told).to_f64() / SECOND.to_f64() }
-    let at = r.told_at + gone
-    if now < r.player.held { return }
-    r.player.position = if r.player.total() > 0.0 { std.num.min<f64>(at, r.player.total()) } else { at }
+    if now <= r.told { return }
+    let at = r.player.position + (now - r.told).to_f64() / SECOND.to_f64()
+    if !r.player.paused { r.player.position = if r.player.total() > 0.0 { std.num.min<f64>(at, r.player.total()) } else { at } }
+    r.told = now
 }
 
 /// Which of its titles plays, by its entry in the queue or else by its id.
@@ -301,15 +301,17 @@ fn State.command_there(mut s: State, name: str, args: Vec<(str, str)>) {
     s.look_soon()
 }
 
-/// Looks soon at what came of it.
-fn State.look_soon(mut s: State) { s.remote.ask_at = .Some(s.now + SECOND / 3) }
+/// Looks soon at what came of it. What is asked for already may be from before it.
+fn State.look_soon(mut s: State) {
+    s.forget { t => t is .Peers }
+    s.remote.ask_at = .Some(s.now + SECOND / 3)
+}
 
 fn State.steer_to(mut s: State, to: f64) {
     if s.remote.player.is_live() { return }
     let at = within(to, s.remote.player.total())
     s.tell("Seek", at)
     s.remote.player.position = at
-    s.remote.told_at = at
     s.remote.told = s.now
     s.remote.player.held = s.now + SECOND
 }
@@ -342,7 +344,7 @@ fn State.steer(mut s: State, c: Control) {
         .Subtitle(ix) => { s.remote.player.menu = .None; s.command_there("SetSubtitleStreamIndex", [("Index", "$ix")]) }
         .Repeat(how) => { s.remote.player.menu = .None; s.remote.queue.repeat = how; s.command_there("SetRepeatMode", [("RepeatMode", how.mode())]) }
         .Shuffle(on) => { s.remote.shuffled = on; s.command_there("SetShuffleQueue", [("ShuffleMode", if on { "Shuffle" } else { "Sorted" })]) }
-        .Jump(n) => { let all = s.remote.queue.items.clone(); s.play_there(all, n, 0.0, "PlayNow", Choices {}) }
+        .Jump(n) => if n < s.remote.queue.items.len() { let all = s.remote.queue.items.clone(); s.play_there(all, n, 0.0, "PlayNow", Choices {}) }
         .Menu(m) => s.remote.player.menu = if s.remote.player.menu == m { .None } else { m }
         .CloseMenu => s.remote.player.menu = .None
         _ => {}

@@ -15,6 +15,16 @@ fn State.send(mut s: State, move tag: Tag, move request: Request) {
     s.outbox.push(.Http { id, url: move url, request: move request, token: move token })
 }
 
+/// Calls off the requests under way that `is_one` picks.
+fn State.forget(mut s: State, is_one: |Tag| -> bool) {
+    let old: Vec<u64> = []
+    s.tags.for_each { id, tag => if is_one(tag) { old.push(id) } }
+    for id in old {
+        let _ = s.tags.remove(id)
+        s.outbox.push(.Cancel(id))
+    }
+}
+
 /// What went wrong, for a status that is not a success: an HTTP one, a negative `NSURLError` or `UNREADABLE`.
 pub fn problem(status: i32) -> str {
     match status {

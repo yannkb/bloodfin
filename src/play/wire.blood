@@ -262,6 +262,9 @@ fn Order.item(o: Order) -> str {
     id
 }
 
+/// The volume it asks for. "NaN" is a number to `parse_f64`, but no volume, and settings with it in them can't be read again.
+fn Order.volume(o: Order) -> Option<f64> { if (try std.num.parse_f64(o.word("Volume"))).ok() is .Some(x) && known(x) { .Some(x) } else { .None } }
+
 fn Order.whole(o: Order, name: str) -> i64 { (try std.num.parse_i64(o.word(name))).ok() ?? -1 }
 
 fn State.on_order(mut s: State, o: Order) {
@@ -288,7 +291,7 @@ fn State.on_order(mut s: State, o: Order) {
         _ => {}
     }
     // The volume can be set before anything plays.
-    if o.name == "SetVolume" && !s.player.is_open() { s.prefs.volume = std.num.clamp<f64>((try std.num.parse_f64(o.word("Volume"))).ok() ?? 100.0, 0.0, 100.0) }
+    if o.name == "SetVolume" && !s.player.is_open() { s.prefs.volume = std.num.clamp<f64>(o.volume() ?? s.prefs.volume, 0.0, 100.0) }
     if !s.player.is_open() { return }
     match o.name {
         "VolumeUp" => s.control(.VolumeBy(5.0))
@@ -296,7 +299,7 @@ fn State.on_order(mut s: State, o: Order) {
         "ToggleMute" => s.control(.Mute)
         "Mute" => if !s.prefs.muted { s.control(.Mute) }
         "Unmute" => if s.prefs.muted { s.control(.Mute) }
-        "SetVolume" => s.control(.Volume((try std.num.parse_f64(o.word("Volume"))).ok() ?? s.prefs.volume))
+        "SetVolume" => s.control(.Volume(o.volume() ?? s.prefs.volume))
         "SetAudioStreamIndex" => s.control(.Audio(o.whole("Index")))
         "SetSubtitleStreamIndex" => s.control(.Subtitle(o.whole("Index")))
         "SetRepeatMode" => s.control(.Repeat(repeat_of(o.word("RepeatMode"))))

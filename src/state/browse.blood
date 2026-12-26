@@ -419,12 +419,7 @@ fn State.ask_search(mut s: State) {
         s.search.answered = ""
         return
     }
-    let old: Vec<u64> = []
-    s.tags.for_each { id, tag => if tag is .Search { .. } { old.push(id) } }
-    for id in old {
-        let _ = s.tags.remove(id)
-        s.outbox.push(.Cancel(id))
-    }
+    s.forget { t => t is .Search { .. } }
     for p in mut s.pages { if p.kind == .Search { p.error = "" } }
     s.search.fresh = []
     for path in ["/Items", "/Artists", "/Persons"] { s.send(.Search { text: text.clone(), path: path.clone() }, Request.search(s.uid(), text, path)) }

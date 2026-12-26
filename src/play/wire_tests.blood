@@ -128,7 +128,13 @@ test "another device controls what plays here, if it may" {
     hears(mut s, "{\"MessageType\":\"Playstate\",\"Data\":{\"Command\":\"Seek\",\"SeekPositionTicks\":1200000000}}")
     assert was_told(s, "seek 120.000 absolute")
     hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"SetVolume\",\"Arguments\":{\"Volume\":\"30\"}}}")
+    for odd in ["NaN", "", "loud"] { hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"SetVolume\",\"Arguments\":{\"Volume\":\"$odd\"}}}") }
     assert s.prefs.volume == 30.0
+    // Nor does what is no volume change it before anything plays.
+    let t = signed_in()
+    t.prefs.volume = 40.0
+    for odd in ["NaN", "", "loud"] { hears(mut t, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"SetVolume\",\"Arguments\":{\"Volume\":\"$odd\"}}}") }
+    assert t.prefs.volume == 40.0
     hears(mut s, "{\"MessageType\":\"GeneralCommand\",\"Data\":{\"Name\":\"DisplayMessage\",\"Arguments\":{\"Header\":\"Dinner\",\"Text\":\"is \\\"ready\\\"\"}}}")
     assert s.toasts[s.toasts.len() - 1].text == "Dinner: is \"ready\""
 }
@@ -173,6 +179,56 @@ test "a television is controlled in place of this Mac" {
     assert told(s).is_empty() && !s.player.is_open()
     act(mut s, .PlayOn(""))
     assert !s.remote.is_on() && !s.deck().is_open()
+}
+
+/// The television says where it is, `after` seconds later.
+fn tv_says(mut s: State, after: u64, at: u64, paused: str) {
+    for _ in 0..after * 4 { s.now += SECOND / 4; s.tick() }
+    assert answer(mut s, "/Sessions?controllableByUserId", 200, tv_json(at, paused))
+}
+
+test "the clock of a television stands still while that is paused" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    tv_says(mut s, 60, 103, "true")
+    assert s.deck().position == 103.0 && s.deck().paused
+    tv_says(mut s, 60, 103, "true")
+    // It goes on, and still names the place it stood at.
+    tv_says(mut s, 1, 103, "false")
+    assert (s.deck().position - 103.0).abs() < 0.01
+    tv_says(mut s, 2, 103, "false")
+    assert (s.deck().position - 105.0).abs() < 0.01
+    // Paused from here, it stays where it is until the television says where exactly.
+    press(mut s, .Toggle)
+    s.now += SECOND / 5
+    s.tick()
+    assert (s.deck().position - 105.0).abs() < 0.01
+}
+
+test "what a television said before it was told something doesn't undo that" {
+    let s = with_tv(100)
+    act(mut s, .PlayOn("tv"))
+    s.now += 2 * SECOND
+    s.tick()
+    assert waiting(s, "/Sessions?controllableByUserId") == 1
+    press(mut s, .Toggle)
+    assert s.deck().paused && waiting(s, "/Sessions?controllableByUserId") == 0
+    // It is asked anew soon after.
+    s.now += SECOND / 2
+    s.tick()
+    assert waiting(s, "/Sessions?controllableByUserId") == 1
+    // A place in a queue that got shorter meanwhile leads nowhere.
+    s.remote.queue = Queue { items: [film("m"), film("n")] }
+    s.outbox = []
+    press(mut s, .Jump(40))
+    assert sent(s, "/Sessions/tv/Playing?").is_empty()
+    // Asked right after it was told to go somewhere, it still says where it was.
+    let t = with_tv(100)
+    act(mut t, .PlayOn("tv"))
+    press(mut t, .SeekTo(600.0))
+    for _ in 0..2 { t.now += SECOND / 4; t.tick() }
+    assert answer(mut t, "/Sessions?controllableByUserId", 200, tv_json(101, "false"))
+    assert (t.deck().position - 600.5).abs() < 0.01
 }
 
 test "the volume of a television is sent once it settles" {
