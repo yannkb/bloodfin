@@ -57,6 +57,30 @@ fn offers_trash(s: State) -> bool {
     false
 }
 
+/// Whether the menu for what is chosen has such an entry.
+fn picks_offer(s: State, label: str) -> bool {
+    for c in s.pick_choices() { if c.label == label { return true } }
+    false
+}
+
+test "several titles offer what one of them would" {
+    let list = Item { id: "p", name: "Mix", kind: "Playlist" }
+    let (book, song) = (Item { id: "k", name: "Book", kind: "Book" }, Item { id: "o", name: "Song", kind: "Audio" })
+    let s = listing([film("a"), film("b"), move list, move book, move song])
+    s.me.policy = Policy { enable_collection_management: true }
+    for (ids, lists, collects, sees) in [("ab", true, true, true), ("ak", false, true, true), ("ap", false, false, false), ("ao", true, false, false)] {
+        s.picks = []
+        for n in 0..2 { act(mut s, .Pick(cut(ids, n, n + 1))) }
+        assert picked(s) == ids && picks_offer(s, "Add to a Playlist…") == lists && picks_offer(s, "Add to a Collection…") == collects && picks_offer(s, "Mark as Watched") == sees
+    }
+    // From one collection into another.
+    s.picks = []
+    act(mut s, .Pick("a"))
+    act(mut s, .Pick("b"))
+    s.pages[s.top()].item = Item { id: "c", name: "Set", kind: "BoxSet" }
+    assert picks_offer(s, "Add to a Collection…") && picks_offer(s, "Remove from This Collection")
+}
+
 test "a title of a playlist can be moved wherever there is room" {
     let s = listing([Item { playlist_item_id: .Some("1"), ..film("a") }, Item { playlist_item_id: .Some("2"), ..film("b") }])
     let ix = s.top()

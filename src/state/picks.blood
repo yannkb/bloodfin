@@ -64,7 +64,7 @@ fn State.pick_all(mut s: State) {
 fn State.pick_choices(s: State) -> Vec<Choice> {
     let all = s.picks
     let ids = std.text.join([i.id.clone() for i in all], ",")
-    let (plays, lists, songs, photos, books, videos) = (count_of(all, { i => i.is_playable() }), count_of(all, { i => i.is_list() }), count_of(all, { i => i.is_music() || i.is("MusicAlbum") || i.is("MusicArtist") }), count_of(all, { i => i.is("Photo") || i.is("PhotoAlbum") }), count_of(all, { i => i.is("Book") }), count_of(all, { i => among(["Movie", "Episode", "Video", "MusicVideo"], i.kind) }))
+    let (plays, books, videos) = (count_of(all, { i => i.is_playable() }), count_of(all, { i => i.is("Book") }), count_of(all, { i => among(["Movie", "Episode", "Video", "MusicVideo"], i.kind) }))
     let n = all.len()
     let page = s.page().item
     let policy = s.me.policy
@@ -76,14 +76,14 @@ fn State.pick_choices(s: State) -> Vec<Choice> {
             out.push(pictured("text.append", "Play Last", .PlayPicks(.Last)))
         }
     }
-    if plays + lists == n { out.push(pictured("text.badge.plus", "Add to a Playlist…", .AddTo { ids: ids.clone(), playlist: true })) }
-    if policy.collects() && photos == 0 && !page.is("BoxSet") { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: ids.clone(), playlist: false })) }
+    if count_of(all, { i => i.can_be_listed() }) == n { out.push(pictured("text.badge.plus", "Add to a Playlist…", .AddTo { ids: ids.clone(), playlist: true })) }
+    if policy.collects() && count_of(all, { i => i.can_be_collected() }) == n { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: ids.clone(), playlist: false })) }
     if page.is("Playlist") {
         let entries = std.text.join([escaped(i.playlist_item_id ?? "") for i in all if i.playlist_item_id.is_some()], ",")
         if !entries.is_empty() { out.push(pictured("minus.circle", "Remove from This Playlist", call("DELETE", "/Playlists/${page.id}/Items?entryIds=$entries", "Removed."))) }
     }
     if page.is("BoxSet") && policy.collects() { out.push(pictured("minus.circle", "Remove from This Collection", call("DELETE", "/Collections/${page.id}/Items?ids=$ids", "Removed."))) }
-    if songs + photos == 0 {
+    if count_of(all, { i => i.can_be_seen() }) == n {
         out.push(pictured("checkmark.circle", "Mark as Watched", .Each { method: "POST", paths: [with_query("/UserPlayedItems/${i.id}", [("userId", s.uid())]) for i in all], said: "Marked as watched." }))
         out.push(pictured("circle", "Mark as Unwatched", .Each { method: "DELETE", paths: [with_query("/UserPlayedItems/${i.id}", [("userId", s.uid())]) for i in all], said: "Marked as unwatched." }))
     }

@@ -120,6 +120,15 @@ struct Shared { open_access: bool = false }
 
 // ---------------------------------------------------------------- entries
 
+/// Whether it can be marked as watched.
+fn Item.can_be_seen(i: Item) -> bool { !among(["Person", "Photo", "PhotoAlbum", "TvChannel", "Audio", "AudioBook", "MusicAlbum", "MusicArtist", "Playlist"], i.kind) }
+
+/// Whether a playlist takes it.
+fn Item.can_be_listed(i: Item) -> bool { (i.can_queue() || i.is_list()) && !i.is("Playlist") }
+
+/// Whether a collection takes it.
+fn Item.can_be_collected(i: Item) -> bool { (i.can_queue() || i.is_list() || i.is("Book")) && !i.is_music() && !i.is("Playlist") && !i.is("BoxSet") }
+
 /// Whether the menu may offer to delete it.
 fn State.may_delete(s: State, i: Item) -> bool { i.can_delete == .Some(true) && !i.is_program() && !i.is_channel() }
 
@@ -163,16 +172,16 @@ pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
     if i.is_playable() || i.is_list() || i.is("Person") || i.is("Book") || i.is("Photo") || i.is("PhotoAlbum") {
         out.push(rule())
         let seen = i.user_data.played
-        if !i.is("Person") && !i.is("Photo") && !i.is("PhotoAlbum") && !i.is_channel() && !i.is_music() && !i.is("MusicAlbum") && !i.is("MusicArtist") && !i.is("Playlist") { out.push(pictured(if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as Unwatched" } else { "Mark as Watched" }, .SetPlayed { id: id.clone(), on: !seen })) }
+        if i.can_be_seen() { out.push(pictured(if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as Unwatched" } else { "Mark as Watched" }, .SetPlayed { id: id.clone(), on: !seen })) }
         let main = s.main_of(i)
         let loved = main.user_data.is_favorite
         out.push(pictured(if loved { "heart.fill" } else { "heart" }, if loved { "Remove from Favorites" } else { "Add to Favorites" }, .SetFavorite { id: main.id.clone(), on: !loved }))
     }
 
-    if i.can_queue() || i.is_list() {
+    if i.can_queue() || i.is_list() || i.is("Book") {
         out.push(rule())
-        if !i.is("Playlist") { out.push(pictured("text.badge.plus", "Add to a Playlist…", .AddTo { ids: id.clone(), playlist: true })) }
-        if s.me.policy.collects() && !i.is_music() && !i.is("Playlist") && !i.is("BoxSet") { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: s.main_of(i).id.clone(), playlist: false })) }
+        if i.can_be_listed() { out.push(pictured("text.badge.plus", "Add to a Playlist…", .AddTo { ids: id.clone(), playlist: true })) }
+        if s.me.policy.collects() && i.can_be_collected() { out.push(pictured("square.stack", "Add to a Collection…", .AddTo { ids: s.main_of(i).id.clone(), playlist: false })) }
         if p.item.is("Playlist") && i.playlist_item_id is .Some(entry) {
             out.push(pictured("minus.circle", "Remove from This Playlist", call("DELETE", "/Playlists/${p.item.id}/Items?entryIds=${escaped(entry)}", "Removed.")))
             if p.place_of(entry) is .Some(n) {

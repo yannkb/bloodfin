@@ -287,6 +287,9 @@ test "a title's menu offers what the user may do" {
     let boss = menu_of(Item { can_delete: .Some(true), ..i.clone() }, Policy { is_administrator: true, enable_content_downloading: true })
     for x in ["Edit…", "Download", "Delete…", "Add to a Collection…", "Refresh Metadata…"] { assert boss.contains(x) }
     assert !boss.contains("Subtitles…") && !boss.contains("Split the Versions…")
+    // A collection takes a book, a playlist doesn't.
+    let reader = menu_of(Item { id: "k", name: "Emma", kind: "Book" }, Policy { enable_collection_management: true })
+    assert reader.contains("Add to a Collection…") && !reader.contains("Add to a Playlist…")
 }
 
 test "what is being recorded right now can be stopped" {
