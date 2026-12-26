@@ -179,6 +179,8 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             // Some are known only now, such as whether it has extras.
             s.ask_shelves(page, s.title_shelves(item), false, false)
             s.ask_theme(ix)
+            // It is recorded only some seconds after it was asked for, and the server says nothing then.
+            if item.timer_id.is_some() && item.status == .Some("New") && s.is_on(item) { s.renew_soon(false) }
         }
         // Another may have been chosen since.
         .Version { page, id: version } => if s.page_index(page) is .Some(ix) && decoded<Item>(body) is .Some(item) {

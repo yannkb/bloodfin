@@ -321,6 +321,20 @@ test "what is being recorded right now can be stopped" {
     assert sent(s, "/LiveTv/SeriesTimers/st").starts_with("DELETE")
 }
 
+test "a programme is asked about until its recording begins" {
+    let s = signed_in()
+    s.wall = unix("2026-12-23T15:15:00Z")
+    s.home.shelves = [Shelf { key: "on", items: [Item { id: "p", name: "Tugs", kind: "Program" }] }]
+    act(mut s, .Open("p"))
+    for (from, timer, status, more) in [("16:00", "\"t\"", "New", 0u64), ("15:00", "null", "New", 0u64), ("15:00", "\"t\"", "New", 1u64), ("15:00", "\"t\"", "New", 1u64), ("15:00", "\"t\"", "InProgress", 0u64)] {
+        if waiting(s, "/LiveTv/Programs/p") == 0 { s.refresh() }
+        assert answer(mut s, "/LiveTv/Programs/p", 200, "{\"Id\":\"p\",\"Type\":\"Program\",\"StartDate\":\"2026-12-23T$from:00Z\",\"EndDate\":\"2026-12-23T17:00:00Z\",\"TimerId\":$timer,\"Status\":\"$status\"}")
+        s.now += 2 * SECOND
+        s.tick()
+        assert waiting(s, "/LiveTv/Programs/p") == more
+    }
+}
+
 test "a forgotten password is replaced by the PIN from the server's file" {
     let s = State {}
     s.form = Form { stage: .Account, url: "http://srv", server: "srv", user: "ann" }
