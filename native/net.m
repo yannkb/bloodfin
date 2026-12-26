@@ -351,22 +351,21 @@ void jf_download_start(uint64_t ident, const uint8_t *url, size_t url_len, const
         [r setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
         r.timeoutInterval = downloads.configuration.timeoutIntervalForRequest;
         fetch(ident, r, ^(NSData *data) {
-            NSData *rest;
             @synchronized(replies) {
-                rest = files.rest[@(ident)];
+                NSData *rest = files.rest[@(ident)];
                 [files.rest removeObjectForKey:@(ident)];
+                // Or it was forgotten meanwhile, which waits for this lock as well.
+                if (rest) go_on(ident, [downloads downloadTaskWithResumeData:rest]);
             }
-            // Or it was forgotten meanwhile.
-            if (rest) go_on(ident, [downloads downloadTaskWithResumeData:rest]);
         });
     }
 }
 
 void jf_download_forget(uint64_t ident) {
     setup();
-    jf_http_cancel(ident);
     NSData *rest;
     @synchronized(replies) {
+        jf_http_cancel(ident);
         rest = files.rest[@(ident)];
         [files.rest removeObjectForKey:@(ident)];
     }
