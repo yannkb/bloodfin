@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: macos-26 # Apple silicon
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: brew install mpv
+      - uses: anomalyco/blood/.github/actions/setup-blood@41b020de0f8213cccfbd1d538d937ca0eb4b9c1a # v0.0.24
+        with:
+          version: 0.0.24
+      - run: blood check
+      - run: blood test
+        timeout-minutes: 10 # it hangs when a C file doesn't compile
+      - run: scripts/bundle.sh
