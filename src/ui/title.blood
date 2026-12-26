@@ -342,7 +342,7 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
         let id = v.scope_id()
         if v.hover_within(id) { want.pointed = e.id.clone() }
         v.on_click(.Open(e.id.clone()))
-        v.describe(0, "${e.episode_code()} ${e.name}")
+        v.describe(0, e.spoken([e.episode_code(), e.name.clone()]))
         v.stack("top", ui.Box { w: .Fixed { pt: STILL_W }, h: .Fixed { pt: h } }) { mut v =>
             picture_box(mut v, s, mut want, "picture", e.still(), ui.Size { w: STILL_W, h }, 8.0, "tv")
             marks(mut v, e, STILL_W, h)

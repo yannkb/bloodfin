@@ -244,7 +244,7 @@ fn item_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, h: 
         if over { want.pointed = i.id.clone() }
         // A song goes on with those after it.
         v.on_click(if i.is("Audio") { .PlayHere(n) } else { .Open(i.id.clone()) })
-        v.describe(0, "${i.name}, ${i.card_detail()}")
+        v.describe(if here || s.has_pick(i.id) { ui.SELECTED } else { 0 }, i.spoken([i.name.clone(), i.card_detail()], !i.is_music()))
         let number = s.row_number(i, n)
         if picks { v.col("pick-place", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fill, align: .Center, justify: .Center }) { mut v => pick_mark(mut v, s.has_pick(i.id), 20.0) } }
         if !number.is_empty() && !picks {
@@ -392,7 +392,7 @@ fn program_cell(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, w: f32)
         let id = v.scope_id()
         if v.hover_within(id) { want.pointed = i.id.clone() }
         v.on_click(.Open(i.id.clone()))
-        v.describe(0, "${i.name}, ${s.air_text(i)}")
+        v.describe(0, i.spoken([i.name.clone(), s.air_text(i)]))
         // A short one has no room for words.
         if w >= 40.0 {
             v.row("top", ui.Box { gap: 5.0, align: .Center }) { mut v =>

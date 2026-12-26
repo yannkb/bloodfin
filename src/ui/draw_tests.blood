@@ -132,3 +132,20 @@ test "the show of an episode has a name to click on" {
         assert n == 2
     }
 }
+
+test "VoiceOver hears what the signs beside a title mean" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.search = Search { text: "a", answered: "a", shelves: [Shelf { key: "/Items", items: [
+            Item { id: "a", name: "Seen", kind: "Movie", production_year: .Some(2001), user_data: UserData { played: true, is_favorite: true } }
+            Item { id: "b", name: "Half", kind: "Movie", run_time_ticks: .Some(60000000000), user_data: UserData { playback_position_ticks: 15000000000 } }
+            Item { id: "c", name: "Show", kind: "Series", user_data: UserData { unplayed_item_count: .Some(3) } }
+            Item { id: "d", name: "New", kind: "Movie" }
+            Item { id: "e", name: "Record", kind: "MusicAlbum", user_data: UserData { played: true } }
+            Item { id: "f", name: "Song", kind: "Audio", user_data: UserData { played: true } }
+        ] }] }
+        let _ = s.push_page(Page { kind: .Search })
+        let all = drawn(move s, 1400.0, 700.0)
+        for x in ["Seen, 2001, watched, favorite", "Half, 25 % seen", "Show, 3 unwatched", "New", "Record, played", "Song, played"] { assert all.contains(x) }
+    }
+}

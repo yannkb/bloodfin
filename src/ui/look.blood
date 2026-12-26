@@ -358,7 +358,7 @@ fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w
         let id = v.scope_id()
         v.on_click(.Open(i.id.clone()))
         let (title, detail) = s.card_words(i)
-        v.describe(0, "$title, $detail")
+        v.describe(if s.has_pick(i.id) { ui.SELECTED } else { 0 }, i.spoken([title.clone(), detail.clone()]))
         let over = v.hover_within(id)
         if over { want.pointed = i.id.clone() }
         v.stack("top", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
@@ -430,6 +430,19 @@ fn marks(mut v: ui.View<Msg>, i: Item, w: f32, h: f32) {
         v.col("seen", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: .End, pad: ui.Insets.all(8.0) }) { mut v => progress_line(mut v, "bar", w - 16.0, seen) }
         v.decorative()
     }
+}
+
+/// What VoiceOver says of a title: `words`, and in place of the signs beside them what those mean. `ticks`: whether one says
+/// that it was played.
+fn Item.spoken(i: Item, words: Vec<str>, ticks: bool = true) -> str {
+    let all = [w.clone() for w in words if !w.is_empty()]
+    let left = i.user_data.unplayed_item_count ?? 0
+    if !ticks || i.is("Playlist") {} else if i.user_data.played { all.push(if i.shape() == .Square { "played" } else { "watched" }) } else if left > 0 { all.push("$left unwatched") }
+    let seen = i.progress()
+    if seen > 0.0 { all.push("${(seen * 100.0).ceil().to_u64()} % seen") }
+    if i.user_data.is_favorite { all.push("favorite") }
+    if i.timer_id.is_some() || i.series_timer_id.is_some() { all.push("will be recorded") }
+    std.text.join(all, ", ")
 }
 
 fn progress_line(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
