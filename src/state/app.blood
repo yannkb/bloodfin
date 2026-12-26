@@ -538,6 +538,9 @@ pub struct State {
     /// The time in seconds since 1970, and what local time adds to it.
     wall: i64 = 0
     zone: i64 = 0
+    /// When the clocks are put forward or back within the days the guide shows, and what local time adds from then on.
+    shift_at: i64 = std.i64.MAX
+    shift_zone: i64 = 0
     fullscreen: bool = false
     /// The window stays above those of other apps.
     on_top: bool = false

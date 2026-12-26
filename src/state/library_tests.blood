@@ -70,6 +70,31 @@ test "the list of downloads closes with the last one" {
     assert !s.has_menu()
 }
 
+test "times after the clocks were put back are told by them" {
+    // In France, a week before it: summer time ends on the 25th at three.
+    let s = State { wall: unix("2026-10-18T18:30:00Z"), zone: 7200, shift_at: unix("2026-10-25T01:00:00Z"), shift_zone: 3600 }
+    assert s.time_text(unix("2026-10-24T18:15:00Z")) == "20:15" && s.time_text(unix("2026-10-25T19:15:00Z")) == "20:15"
+    assert s.day_text(unix("2026-10-25T22:30:00Z")) == "Sunday, 25 Oct" && s.day_text(unix("2026-10-25T23:30:00Z")) == "Monday, 26 Oct"
+    // The guide keeps its hour from day to day.
+    for (day, at) in [(0i64, "2026-10-18T18:30:00Z"), (6, "2026-10-24T18:30:00Z"), (7, "2026-10-25T19:30:00Z"), (13, "2026-10-31T19:30:00Z")] { assert iso_time(s.same_hour(s.wall, day)) == at }
+    assert iso_time(s.same_hour(unix("2026-10-26T19:30:00Z"), 1)) == "2026-10-19T18:30:00Z"
+    // Where no clock is ever changed.
+    let t = State { wall: unix("2026-10-18T18:30:00Z"), zone: -36000 }
+    assert t.time_text(unix("2026-10-28T18:30:00Z")) == "8:30" && iso_time(t.same_hour(t.wall, 9)) == "2026-10-27T18:30:00Z"
+}
+
+test "the next change of the clocks is found to the second, where there is one" {
+    provide { std.sys.Host } {
+        // A year long, in whatever zone this runs.
+        for n in 0..27i64 {
+            let from = unix("2026-01-01T12:00:00Z") + n * 14 * 86400
+            let zone = zone_at(from, 0)
+            let (at, then) = next_shift(from, zone)
+            if at == std.i64.MAX { assert zone_at(from + 14 * 86400, 1) == zone } else { assert at > from && then != zone && zone_at(at - 1, 1) == zone && zone_at(at, 1) == then }
+        }
+    }
+}
+
 test "days there and back" {
     assert unix("2026-12-23T04:38:45.6012345Z") == 1798000725
     assert unix("1970-01-01T00:00:00Z") == 0 && unix("soon") == 0 && unix("2026-13-01T00:00:00Z") == 0

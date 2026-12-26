@@ -322,7 +322,7 @@ fn guide_when(mut v: ui.View<Msg>, s: State) {
             if p.menu == .Days {
                 // The same hour of the days the server usually knows.
                 let all: Vec<Choice> = [choice("Now", "", false, .GuideTo(s.wall))]
-                for d in 0..14i64 { let at = g.from + ((s.wall + s.zone) / 86400 - (g.from + s.zone) / 86400 + d) * 86400; all.push(choice(s.day_text(at), "", at == g.from, .GuideTo(at))) }
+                for d in 0..14i64 { let at = s.same_hour(g.from, d); all.push(choice(s.day_text(at), "", at == g.from, .GuideTo(at))) }
                 menu(mut v, move all, 210.0, s.h - 200.0, Anchor { w: 60.0, h: 30.0 })
             }
         }

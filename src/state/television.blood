@@ -209,9 +209,18 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
 }
 
+/// That time as the clocks here show it then, in seconds since they showed 1970.
+fn State.local(s: State, at: i64) -> i64 { at + (if at < s.shift_at { s.zone } else { s.shift_zone }) }
+
+/// The hour of `at`, so many days from today.
+fn State.same_hour(s: State, at: i64, day: i64) -> i64 {
+    let shown = (s.local(s.wall) / 86400 + day) * 86400 + s.local(at) % 86400
+    if shown - s.shift_zone < s.shift_at { shown - s.zone } else { shown - s.shift_zone }
+}
+
 /// `20:15` where this Mac is.
 pub fn State.time_text(s: State, at: i64) -> str {
-    let m = (at + s.zone) / 60
+    let m = s.local(at) / 60
     "${m / 60 % 24}:${two_digits((m % 60).to_u64())}"
 }
 
@@ -219,7 +228,7 @@ const WEEKDAYS: [str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday"
 const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 /// `Today`, `Tomorrow` or `Friday, 25 Dec`.
-pub fn State.day_text(s: State, at: i64) -> str { s.day_name((at + s.zone) / 86400) }
+pub fn State.day_text(s: State, at: i64) -> str { s.day_name(s.local(at) / 86400) }
 
 /// The same for a day, counted since 1970.
 fn State.day_name(s: State, day: i64) -> str {

@@ -78,6 +78,8 @@ pub struct Outside {
     locked: bool = false
     /// The settings changed in this turn.
     unkept: bool = false
+    /// The hour in which it last looked for a change of the clocks.
+    hour: i64 = 0
     /// The file opened last. For tests, which only pretend to open any.
     opened: str = ""
     pretends: bool = false
@@ -163,6 +165,12 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     let zone = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
     s.minutes = ((wall.ns / 1000000000 + zone) / 60 % 1440).to_u64()
     s.wall = wall.ns / 1000000000
+    if s.wall / 3600 != o.hour || zone != s.zone {
+        o.hour = s.wall / 3600
+        let (at, then) = next_shift(s.wall, zone)
+        s.shift_at = at
+        s.shift_zone = then
+    }
     s.zone = zone
     s.has_sheet = Native.has_sheet(r.window_handle(ui.app.MAIN)) != 0
     let screen = Native.window_fullscreen(r.window_handle(ui.app.MAIN))
@@ -260,6 +268,20 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     }
     changed
 }
+
+/// When the clocks are next put forward or back, if that is within the days a guide shows, and what local time adds from then on.
+fn next_shift(now: i64, zone: i64) -> (i64, i64) needs { std.sys.Clock } {
+    let (from, to) = (now, now + 15 * 86400)
+    let then = zone_at(to, zone)
+    if then == zone { return (std.i64.MAX, zone) }
+    while to - from > 1 {
+        let half = (from + to) / 2
+        if zone_at(half, zone) == zone { from = half } else { to = half }
+    }
+    (to, then)
+}
+
+fn zone_at(at: i64, otherwise: i64) -> i64 needs { std.sys.Clock } { (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: at * 1000000000 })).ok() ?? otherwise }
 
 // ---------------------------------------------------------------- network
 
