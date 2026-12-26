@@ -233,6 +233,8 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
             s.want_focus = .None
             changed = true
         }
+        let hangs = if s.pages.is_empty() { Option<ui.Rect>.None } else { slot.session.scene.rect_of(s.track_id()) }
+        if hangs != s.hangs { s.hangs = hangs; changed = true }
         if !s.player.fills() && !s.pages.is_empty() {
             let id = s.page_id()
             if slot.session.scene.scroll_range_for(id.bits) is .Some(range) {

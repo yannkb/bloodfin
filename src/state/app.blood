@@ -550,6 +550,8 @@ pub struct State {
     /// Where the pointer is in the window.
     pointer_x: f32 = 0.0
     pointer_y: f32 = 0.0
+    /// Where the button is that the open menu of a title's versions, audio or subtitles hangs from.
+    hangs: Option<ui.Rect> = .None
     /// A keyboard scroll for `Outside.look` to carry out: the toolkit owns the offsets.
     want_scroll: f32 = 0.0
     /// What gets the keyboard once it is there.

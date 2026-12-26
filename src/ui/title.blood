@@ -272,7 +272,10 @@ fn tracks(mut v: ui.View<Msg>, s: State) {
 fn track_menu(mut v: ui.View<Msg>, s: State, key: str, symbol: str, label: str, m: Menu, move choices: Vec<Choice>) {
     v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }) { mut v =>
         chip(mut v, "chip", symbol, label, false, .Menu(m))
-        if s.page().menu == m { menu(mut v, move choices, 320.0, 340.0, Anchor { w: 60.0, h: 30.0 }) }
+        if s.page().menu == m && s.hangs is .Some(at) {
+            let (a, most_h) = hung(at, 320.0, menu_height(choices, 340.0, false), s.w, s.h)
+            menu(mut v, move choices, 320.0, most_h, a)
+        }
     }
 }
 

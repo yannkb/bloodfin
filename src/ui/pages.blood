@@ -12,6 +12,12 @@ pub fn State.page_id(s: State) -> ui.Id {
 /// The page's long list, whose place on screen decides which rows are drawn.
 pub fn State.list_id(s: State) -> ui.Id { s.page_id().child("list") }
 
+/// The button on a title's page whose menu is open. Its place decides which way that opens.
+pub fn State.track_id(s: State) -> ui.Id {
+    let key = match s.page().menu { .Source => "version", .Audio => "audio", .Subtitle => "subtitles", _ => return ui.Id.none() }
+    s.page_id().child("hero").child("content").child("words").child("tracks").child(key)
+}
+
 /// Draws the window. `want` gets every picture the frame has a place for.
 pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Wants) {
     let playing = s.player.fills()
@@ -445,7 +451,9 @@ fn toasts(mut v: ui.View<Msg>, s: State) {
             })
             v.row("toast-${t.id}", ui.Box { style: st, w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
                 icon(mut v, "icon", if t.bad { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" }, 14.0, if t.bad { BAD } else { ACCENT_HOVER })
-                line(mut v, "text", t.text, 13.0, ui.FACE_MEDIUM, TEXT)
+                // On as many lines as it takes: what went wrong is said last.
+                let words = type_style(mut v, 13.0, ui.FACE_MEDIUM, TEXT)
+                v.col("words", ui.Box { w: .Hug, h: .Hug, max_w: s.w - 2.0 * PAD - 84.0 }) { mut v => v.text_box("text", t.text, .Hug, .Hug, words) }
                 icon_button(mut v, "close", "xmark", "Dismiss", IconLook { side: 26.0, size: 10.0, up: true }, .DismissToast(t.id))
             }
         }

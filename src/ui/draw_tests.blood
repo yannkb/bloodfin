@@ -33,6 +33,34 @@ fn drawn(move s: State, w: f32, h: f32) -> Vec<str> needs { ui.WindowHost } {
     out
 }
 
+/// Where the view `id` is in a window of `w` by `h` points, once the window has told what only it knows.
+fn placed(move s: State, w: f32, h: f32, id: ui.Id) -> Option<ui.Rect> needs { ui.WindowHost, Native, std.sys.Clock } {
+    s.prefs.width = w
+    s.prefs.height = h
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    let want = Wants {}
+    let o = Outside { pretends: true }
+    let frames: u64 = 0
+    while frames < 4 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+        frames += 1
+        let _ = o.look(mut s, mut r)
+        r.invalidate(ui.app.MAIN)
+    }
+    assert frames == 4 && s.w == w && s.h == h
+    let out: Option<ui.Rect> = .None
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lease) {
+            let slot = move lease
+            out = slot.session.scene.rect_of(id)
+            r.restore_slot(ix, move slot)
+        }
+    }
+    out
+}
+
 /// An audiobook that plays, with the pointer where its second chapter, called `name`, is on the timeline.
 fn at_a_chapter(name: str) -> State {
     let s = signed_in()
@@ -147,5 +175,38 @@ test "VoiceOver hears what the signs beside a title mean" {
         let _ = s.push_page(Page { kind: .Search })
         let all = drawn(move s, 1400.0, 700.0)
         for x in ["Seen, 2001, watched, favorite", "Half, 25 % seen", "Show, 3 unwatched", "New", "Record, played", "Song, played"] { assert all.contains(x) }
+    }
+}
+
+test "a menu on the page of a title stays in the window" {
+    provide { ui.WindowHost, Native, std.sys.Host } {
+        let all: Vec<Stream> = [Stream { index: 0, kind: "Audio", display_title: .Some("English") }, Stream { index: 1, kind: "Audio", display_title: .Some("French") }]
+        for n in 2i64..32 { all.push(Stream { index: n, kind: "Subtitle", display_title: .Some("Language $n") }) }
+        let i = Item { id: "m", name: "The Return of the King", kind: "Movie", overview: .Some("Gandalf and Aragorn lead the World of Men against Sauron's army."), media_sources: [Source { id: "a", name: .Some("Extended Edition in 2160p"), media_streams: all.clone() }, Source { id: "b", name: .Some("Theatrical Cut"), media_streams: move all }] }
+        for (w, h) in [(760.0f32, 520.0f32), (1240.0, 800.0)] {
+            for m in [Menu.Source, .Audio, .Subtitle] {
+                let s = signed_in()
+                let _ = s.push_page(Page { kind: .Detail, full: true, item: i.clone(), menu: m })
+                let button = s.track_id()
+                let .Some(at) = placed(s.clone(), w, h, button) else { assert false; return }
+                let .Some(menu) = placed(move s, w, h, button.child("menu").child("place").child("list")) else { assert false; return }
+                assert menu.x >= 0.0 && menu.x + menu.w <= w && menu.y >= BAR_H && menu.y + menu.h <= h && menu.h >= 2.0 * ROW_H
+                assert menu.y >= at.y + at.h || menu.y + menu.h <= at.y
+            }
+        }
+    }
+}
+
+test "a long notice is on several lines in a narrow window" {
+    provide { ui.WindowHost, Native, std.sys.Host } {
+        let one: f32 = 0.0
+        for (text, lines) in [("Saved", 1u64), ("“The Lord of the Rings: The Return of the King (Extended Edition)” couldn't be downloaded. The server doesn't have that.", 2)] {
+            let s = signed_in()
+            s.toast(text)
+            let id = ui.key("root").child("toasts").child("toast-${s.toasts[0].id}")
+            let .Some(at) = placed(move s, 760.0, 520.0, id) else { assert false; return }
+            if lines == 1 { one = at.h }
+            assert at.x >= PAD && at.x + at.w <= 760.0 - PAD && (lines == 1 || at.h > one)
+        }
     }
 }

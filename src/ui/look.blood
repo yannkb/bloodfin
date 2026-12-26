@@ -178,6 +178,14 @@ fn menu_with(mut v: ui.View<Msg>, move choices: Vec<Choice>, w: f32, most_h: f32
     hanging(mut v, w, a) { mut v => menu_panel(mut v, choices, w, most_h, filter) }
 }
 
+/// How a menu of `w` by `h` points hangs from the button at `at` without leaving a window of `win_w` by `win_h`, and how high it
+/// may be: under the button, or over it where that has more room.
+fn hung(at: ui.Rect, w: f32, h: f32, win_w: f32, win_h: f32) -> (Anchor, f32) {
+    let (over, under) = (at.y - BAR_H - 6.0, win_h - at.y - at.h - 18.0)
+    let up = under < h && over > under
+    (Anchor { w: at.w, h: at.h, up, left: at.x + w > win_w - 12.0 }, std.num.clamp<f32>(if up { over } else { under }, std.num.min<f32>(h, 2.0 * ROW_H), h))
+}
+
 /// Something `w` points wide that hangs from a button.
 fn hanging(mut v: ui.View<Msg>, w: f32, a: Anchor, content: |mut ui.View<Msg>| -> ()) {
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
