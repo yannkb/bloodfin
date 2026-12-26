@@ -62,8 +62,11 @@ echo "built $app"
 
 if [ "${1:-}" = "--install" ]; then
     dest="/Applications/$name.app"
+    # Copied beside it first, so that a full disk leaves the old one where it is.
+    rm -rf "$dest.new"
+    ditto "$app" "$dest.new" || { rm -rf "$dest.new"; exit 1; }
     if [ -e "$dest" ]; then mv "$dest" "$HOME/.Trash/$name $(date +%Y%m%d-%H%M%S).app"; fi
-    ditto "$app" "$dest"
+    mv "$dest.new" "$dest"
     echo "installed $dest"
 fi
 if [ "${1:-}" = "--dmg" ]; then
