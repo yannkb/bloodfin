@@ -443,7 +443,7 @@ pub fn State.info_rows(s: State) -> Vec<(str, str)> {
     let m = p.way.source
     out.push(("Playback", if p.way.transcoding { "Converted by the server" } else { "Direct, the file as it is" }))
     if p.way.transcoding { out.push(("Reason", m.reasons())) }
-    out.push(("File", together([(m.container ?? "").upper(), size_text(m.size ?? 0), rate_text("${m.bitrate ?? 0}")])))
+    out.push(("File", together([(m.container ?? "").upper(), if m.size is .Some(n) { size_text(n) } else { "" }, rate_text("${m.bitrate ?? 0}")])))
     if decoded<VideoParams>(std.bytes.of_str(p.fact("video-params"))) is .Some(x) {
         let hdr = match x.gamma { "pq" => "HDR10", "hlg" => "HLG", _ => "SDR" }
         let fps = (try std.num.parse_f64(p.fact("container-fps"))).ok() ?? 0.0

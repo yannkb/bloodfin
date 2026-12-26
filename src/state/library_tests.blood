@@ -68,8 +68,11 @@ test "days there and back" {
 }
 
 test "a server's message without its tags" {
-    assert without_tags("<p>Hello <b>you</b></p><p>1 &lt; 2</p>") == "Hello you\n1 &lt; 2"
-    assert without_tags("3 < 4") == "3 < 4"
+    assert without_tags("<p>Hello <b>you</b></p><p>1 &lt; 2</p>") == "Hello you\n1 < 2"
+    assert without_tags("3 < 4") == "3 < 4" && without_tags("a < b > c, a<3 >b") == "a < b > c, a<3 >b"
+    assert without_tags("one<br/>two<BR />three<br>four<!-- not this -->") == "one\ntwo\nthree\nfour"
+    // What it means, once: this is how one writes about it.
+    assert without_tags("Tom &amp; Jerry&#39;s &quot;day&quot;&nbsp;off, &amp;lt;") == "Tom & Jerry's \"day\" off, &lt;"
 }
 
 test "a downloaded file has a name that stays in its folder" {
@@ -77,6 +80,12 @@ test "a downloaded file has a name that stays in its folder" {
     assert file_name(Item { name: "x", path: .Some("D:\\Films\\Low Orbit.mkv") }) == "Low Orbit.mkv"
     assert file_name(Item { name: "../a:b", container: .Some("mov,mp4") }) == "_..-a-b.mov"
     assert file_name(Item { kind: "Episode", name: "Slack Water", series_name: .Some("Harbour Lights"), index_number: .Some(4), parent_index_number: .Some(2), container: .Some("mkv") }) == "Harbour Lights - S2:E4 - Slack Water.mkv".replace(":", "-")
+    // A disk takes 255 characters at most, and a second one of the same name gets a number.
+    for name in ["Slack Water ".repeat(40), "灯台の夜".repeat(80), "."] {
+        let long = file_name(Item { name: name.clone(), container: .Some("mkv") })
+        assert long.len() <= 240 && long.ends_with(".mkv")
+    }
+    assert file_name(Item { name: "a".repeat(300) }) == "a".repeat(240) && file_name(Item { name: "Mr. ${"a".repeat(300)}" }).len() == 240
 }
 
 /// The files that were asked for since the start, as `name token`.

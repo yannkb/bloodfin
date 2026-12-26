@@ -1031,12 +1031,15 @@ fn State.ask_to_leave(mut s: State, move m: Msg) {
     })
 }
 
-/// A moment in the past in few words, such as `5 min ago` or `23 Dec 2026`.
+/// A moment in the past in few words, such as `5 min ago` or `23 Dec 2026`. Its day is that of this Mac.
 pub fn State.when(s: State, iso: str) -> str {
     let at = unix(iso)
     if at <= 0 { return "never" }
     let gone = s.wall - at
-    if gone < 60 { "just now" } else if gone < 3600 { "${gone / 60} min ago" } else if gone < 86400 { "${gone / 3600} h ago" } else if gone < 172800 { "yesterday" } else { date_text(iso) }
+    if gone < 60 { return "just now" }
+    if gone < 3600 { return "${gone / 60} min ago" }
+    if gone < 86400 { return "${gone / 3600} h ago" }
+    if (at + s.zone) / 86400 + 1 == (s.wall + s.zone) / 86400 { "yesterday" } else { date_text(iso_time(at + s.zone)) }
 }
 
 // ---------------------------------------------------------------- answering

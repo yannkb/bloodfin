@@ -63,4 +63,19 @@ test "times and sizes read naturally" {
     assert runtime_text(8040.0) == "2h 14m" && runtime_text(7200.0) == "2h" && runtime_text(2880.0) == "48m" && runtime_text(20.0) == "1m" && runtime_text(0.0) == ""
     assert clock_text(3723.9) == "1:02:03" && clock_text(245.0) == "4:05" && clock_text(-3.0) == "0:00"
     assert size_text(1610612736) == "1.5 GB" && size_text(71177196) == "68 MB"
+    // Where one unit ends the next begins.
+    assert [size_text(n) for n in [0i64, 100, 1536, 1048575, 1048576, 1073741823, 1073741824]] == ["0 KB", "1 KB", "2 KB", "1 MB", "1 MB", "1.0 GB", "1.0 GB"]
+    assert size_text(std.i64.MAX) == "8589934592.0 GB" && size_text(-1) == "0 KB"
+    assert [interval_text(m * 60.0) for m in [1.0f64, 15.0, 60.0, 90.0, 120.0, 1440.0, 2880.0]] == ["minute", "15 minutes", "hour", "90 minutes", "2 hours", "24 hours", "2 days"]
+}
+
+test "a moment in the past is told by the days of this Mac" {
+    for (zone, all) in [(-36000i64, ["yesterday", "21 Dec 2026", "20 Dec 2026"]), (0, ["yesterday", "22 Dec 2026", "21 Dec 2026"]), (32400, ["yesterday", "22 Dec 2026", "21 Dec 2026"])] {
+        let s = State { wall: unix("2026-12-24T01:00:00Z"), zone }
+        // In Tahiti it is three in the afternoon of the 23rd.
+        assert [s.when(t) for t in ["2026-12-24T00:59:30Z", "2026-12-24T00:50:00Z", "2026-12-23T03:00:00Z"]] == ["just now", "10 min ago", "22 h ago"]
+        let seen: Vec<str> = [s.when(t) for t in ["2026-12-23T00:30:00Z", "2026-12-22T01:30:00Z", "2026-12-21T02:00:00Z"]]
+        assert seen == all
+    }
+    assert State {}.when("") == "never"
 }

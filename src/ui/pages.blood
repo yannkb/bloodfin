@@ -148,15 +148,19 @@ fn people_to_pick(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     }
 }
 
-/// `s` without the HTML tags a server's message may have.
+/// `s` without the HTML tags a text from the server may have, and with what its signs stand for.
 pub fn without_tags(s: str) -> str {
-    let (out, inside) = ("", false)
-    for part in s.replace("<br>", "\n").replace("</p>", "\n").replace("<", "\u{1}<").split("\u{1}") {
+    let out = ""
+    for part in s.replace("<", "\u{1}<").split("\u{1}") {
+        // A tag begins with its name. Anything else is less than something.
+        let next: u8 = if part.len() > 1 && part.starts_with("<") { part.byte(1) } else { ' ' }
         let end: u64 = 0
-        inside = part.starts_with("<")
-        if inside { for i in 0..part.len() { if part.byte(i) == '>' { end = i + 1; break } } }
-        if !inside || end > 0 { out.push(part[end..part.len()]) } else { out.push(part) }
+        if next == '/' || next == '!' || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') { for i in 0..part.len() { if part.byte(i) == '>' { end = i + 1; break } } }
+        let tag = part[0..end].lower()
+        if tag.starts_with("<br") || tag == "</p>" { out.push("\n") }
+        out.push(part[end..part.len()])
     }
+    for (sign, means) in [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] { out = out.replace(sign, means) }
     out.trim()
 }
 

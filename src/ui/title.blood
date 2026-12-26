@@ -259,7 +259,7 @@ fn tracks(mut v: ui.View<Msg>, s: State) {
     v.row("tracks", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
         if p.item.media_sources.len() > 1 {
             track_menu(mut v, s, "version", "rectangle.stack", source_name(from), .Source, [
-                choice(source_name(p.item.media_sources[n]), size_text(p.item.media_sources[n].size ?? 0), n == p.source, .PickSource(n)) for n in 0..p.item.media_sources.len()
+                choice(source_name(p.item.media_sources[n]), if p.item.media_sources[n].size is .Some(size) { size_text(size) } else { "" }, n == p.source, .PickSource(n)) for n in 0..p.item.media_sources.len()
             ])
         }
         if sound.len() > 1 { track_menu(mut v, s, "audio", "speaker.wave.2", stream_name(sound, ix, "Audio"), .Audio, [choice(t.name(), "", t.index == ix, .PickAudio(t.index)) for t in sound]) }
@@ -370,9 +370,8 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
 
 /// `2021-03-09T…` as `9 Mar 2021`.
 pub fn date_text(iso: str) -> str {
-    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     let month = (try std.num.parse_u64(cut(iso, 5, 7))).ok() ?? 0
     let day = (try std.num.parse_u64(cut(iso, 8, 10))).ok() ?? 0
     if month < 1 || month > 12 || day == 0 { return "" }
-    "$day ${names[month - 1]} ${cut(iso, 0, 4)}"
+    "$day ${MONTHS[month - 1]} ${cut(iso, 0, 4)}"
 }

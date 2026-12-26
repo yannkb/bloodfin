@@ -235,10 +235,12 @@ fn digits(s: str, a: u64, b: u64) -> i64 {
     n
 }
 
+/// `12 KB`, `68 MB` or `1.5 GB`. Only nothing at all is 0 KB.
 pub fn size_text(bytes: i64) -> str {
-    let gb = bytes.to_f64() / 1073741824.0
-    if bytes < 1048576 { return "${(bytes + 512) / 1024} KB" }
-    if gb >= 1.0 { "${one_decimal(gb)} GB" } else { "${(gb * 1024.0 + 0.5).to_u64()} MB" }
+    // Rounded without adding to it: the server may name any size.
+    let (kb, mb) = (bytes / 1024 + bytes % 1024 / 512, bytes / 1048576 + bytes % 1048576 / 524288)
+    if kb < 1024 { return "${if bytes > 0 { std.num.max<i64>(kb, 1) } else { 0 }} KB" }
+    if mb < 1024 { "$mb MB" } else { "${one_decimal(bytes.to_f64() / 1073741824.0)} GB" }
 }
 
 pub fn one_decimal(x: f64) -> str {

@@ -64,10 +64,20 @@ pub fn file_name(i: Item) -> str {
     safe_name(if kind.is_empty() { name } else { "$name.$kind" })
 }
 
-/// A name no folder can be left by.
+/// The longest name of a file, in bytes. A disk takes a little more, which leaves room for the number of a second one.
+const NAME_MOST: u64 = 240
+
+/// A name no folder can be left by, and no disk refuses.
 fn safe_name(s: str) -> str {
-    let t = s.replace("/", "-").replace(":", "-").replace("\u{0}", "")
-    if t.starts_with(".") { "_$t" } else if t.is_empty() { "Download" } else { t }
+    let clean = s.replace("/", "-").replace(":", "-").replace("\u{0}", "")
+    let t = if clean.starts_with(".") { "_$clean" } else if clean.is_empty() { "Download" } else { clean }
+    if t.len() <= NAME_MOST { return t }
+    // Its end stays: that says what kind of file it is.
+    let kind = last_piece(t, ".")
+    let end = if kind.len() <= 5 { ".$kind" } else { "" }
+    let n = NAME_MOST - end.len()
+    while !t.is_char_boundary(n) { n -= 1 }
+    "${t[0..n]}$end"
 }
 
 /// Files that only have something to show, by the ends of their names. Anything else may be a program: macOS

@@ -338,7 +338,7 @@ fn clock_of(seconds: f64) -> str { "${two_digits((seconds / 3600.0).to_u64())}:$
 
 fn interval_text(seconds: f64) -> str {
     let m = (seconds / 60.0).round().to_u64()
-    if m % 60 != 0 { "$m minutes" } else if m == 60 { "hour" } else if m % 1440 == 0 && m > 1440 { "${m / 1440} days" } else { "${m / 60} hours" }
+    if m == 1 { "minute" } else if m % 60 != 0 { "$m minutes" } else if m == 60 { "hour" } else if m % 1440 == 0 && m > 1440 { "${m / 1440} days" } else { "${m / 60} hours" }
 }
 
 const DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
