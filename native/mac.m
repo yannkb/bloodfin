@@ -116,7 +116,7 @@ static void follow_modifiers(void) {
 
 static bool right_clicked;
 
-// The toolkit passes on no right clicks, and one with Ctrl held is a plain click to it.
+// To the toolkit a click with Ctrl held is a plain one. So both kinds of right click are taken from it here.
 static void follow_right_clicks(void) {
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
         if (e.type == NSEventTypeLeftMouseDown && !(e.modifierFlags & NSEventModifierFlagControl)) return e;

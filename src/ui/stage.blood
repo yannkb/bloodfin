@@ -33,7 +33,8 @@ fn stage(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     v.rect("touch", ui.Box { w: .Fill, h: .Fill })
     v.on_input { move e =>
         match e.kind {
-            .Down { button, clicks } => if button == .Left { .Send(.StagePress(clicks)) } else { .Send(.Player(.Menu(.More))) }
+            .Down { button: .Left, clicks } => .Send(.StagePress(clicks))
+            .Down { button: .Right, .. } => .Send(.Player(.Menu(.More)))
             _ => .Pass
         }
     }
