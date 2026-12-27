@@ -256,6 +256,7 @@ int32_t jf_window_fullscreen(uint64_t window) {
 // takes frames for it only through a layer of its own kind, which lies over the film's usual one for as long.
 
 static AVSampleBufferDisplayLayer *small_layer;
+static __weak CALayer *small_film; // the part of it with the picture, which macOS moves to the small window
 static CALayer *small_old; // the one before: it stays until the usual layer has a frame, as that still shows the picture from before
 static atomic_bool small_lingers;
 static CMVideoDimensions small_size; // of its frames: as wide as macOS lets it become, half a screen
@@ -266,6 +267,29 @@ static bool small_ends; // the app puts it away, and not the user
 static double small_length, small_pace, small_shape; // what `jf_small_tell` said
 static bool small_paused, small_asked; // as its buttons have it, and as the app was asked last
 
+// While the film is small, macOS has it in a window of this app that nobody sees, and copies that into its own. It (27.3) leaves the film there as
+// large as it was here, and cuts off what lies beyond the edge, subtitles too. To be called when one of the sizes may have changed.
+static void small_fit(void) {
+    CALayer *l = small_film;
+    while (l && ![l.delegate isKindOfClass:NSView.class]) l = l.superlayer;
+    NSWindow *w = ((NSView *)l.delegate).window;
+    if (!w || w == video.window) return; // it isn't there yet, or not any more
+    CALayer *all = w.contentView.layer;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [small_layer setNeedsLayout]; // puts the film in the middle of `small_film` again
+    [small_layer layoutIfNeeded];
+    all.backgroundColor = NSColor.blackColor.CGColor;
+    all.sublayerTransform = CATransform3DIdentity;
+    CGRect film = AVMakeRectWithAspectRatioInsideRect(CGSizeMake(small_size.width, small_size.height), small_film.bounds), room = all.bounds;
+    film = [small_film convertRect:film toLayer:all];
+    CGFloat x = room.size.width / film.size.width, y = room.size.height / film.size.height;
+    if (fabs(x / y - 1) > 0.01) x = y = MIN(x, y); // less than that is only macOS rounding the size of its window: fill it
+    CATransform3D t = CATransform3DMakeTranslation(CGRectGetMidX(room), CGRectGetMidY(room), 0);
+    all.sublayerTransform = CATransform3DTranslate(CATransform3DScale(t, x, y, 1), -CGRectGetMidX(film), -CGRectGetMidY(film), 0);
+    [CATransaction commit];
+}
+
 static void small_gone(void) {
     atomic_store(&small_waits, false);
     small_there = small_out = false;
@@ -275,6 +299,7 @@ static void small_gone(void) {
 @interface JfSmall : NSObject <AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate>
 @end
 @implementation JfSmall
+- (void)windowDidResize:(NSNotification *)n { small_fit(); } // of the small one, or of the app's own, which the film goes by there
 // Its buttons work as media keys do. To skip, macOS pauses and plays on at once, which comes to nothing here.
 - (void)pictureInPictureController:(AVPictureInPictureController *)c setPlaying:(BOOL)on {
     small_paused = !on;
@@ -345,8 +370,13 @@ uint64_t jf_small_open(void) {
     jf_small_close();
     if (!video || !AVPictureInPictureController.isPictureInPictureSupported) return 0;
     static JfSmall *listener; // the controller doesn't keep it
-    if (!listener) listener = [JfSmall new];
+    if (!listener) {
+        listener = [JfSmall new];
+        [NSNotificationCenter.defaultCenter addObserver:listener selector:@selector(windowDidResize:) name:NSWindowDidResizeNotification object:nil];
+    }
     small_layer = [AVSampleBufferDisplayLayer layer];
+    small_film = small_layer.sublayers.firstObject;
+    small_film.zPosition = 1; // or a black layer of macOS's covers the top of it there
     small_layer.frame = video.bounds;
     small_layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
     small_layer.backgroundColor = NSColor.blackColor.CGColor;
@@ -418,6 +448,7 @@ void jf_small_close(void) {
     [small_old removeFromSuperlayer];
     small_old = small_layer;
     small_layer = nil;
+    small_film = nil;
     atomic_store(&small_lingers, true);
     small_gone();
     if (video) look_if_seen(video.window);
@@ -442,9 +473,10 @@ static void show_small(AVSampleBufferDisplayLayer *l, IOSurfaceRef surface) {
     if (sample) CFRelease(sample);
     if (format) CFRelease(format);
     CFRelease(frame);
-    if (!atomic_load(&small_waits)) return;
     int32_t w = (int32_t)IOSurfaceGetWidth(surface), h = (int32_t)IOSurfaceGetHeight(surface);
     dispatch_async(dispatch_get_main_queue(), ^{
+        // macOS changes the size of the film just after it has moved it, and whenever that of its frames changes.
+        if (!CGSizeEqualToSize(small_film.bounds.size, small_layer.bounds.size)) small_fit();
         // Its shape is that of the first frame.
         if (w == small_size.width && h == small_size.height && atomic_exchange(&small_waits, false)) [small startPictureInPicture];
     });
