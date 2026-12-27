@@ -274,6 +274,8 @@ static void small_fit(void) {
     while (l && ![l.delegate isKindOfClass:NSView.class]) l = l.superlayer;
     NSWindow *w = ((NSView *)l.delegate).window;
     if (!w || w == video.window) return; // it isn't there yet, or not any more
+    // An ordinary window would keep the user on its space when they come back to the app, and away from the one where the film is full screen.
+    w.collectionBehavior = NSWindowCollectionBehaviorTransient;
     CALayer *all = w.contentView.layer;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
