@@ -231,6 +231,38 @@ test "the button for the small window is there while it can do something" {
     }
 }
 
+/// An episode of 1000 s that plays, with another after it, an intro from 10 to 40 s and credits from 950 s.
+fn an_episode(at: f64) -> State {
+    let s = signed_in()
+    let e = Item { id: "e", name: "Part", kind: "Episode", series_name: .Some("Show") }
+    s.player = Player {
+        key: 1, item: e.clone(), next: .Some(e), started: true, loaded: true, ready: true, layered: true, duration: 1000.0, position: at
+        segments: [Segment { kind: "Intro", start_ticks: 100000000, end_ticks: 400000000 }, Segment { kind: "Outro", start_ticks: 9500000000, end_ticks: 10000000000 }]
+    }
+    s
+}
+
+test "buttons over the film name their keys" {
+    provide { ui.WindowHost } {
+        assert drawn(an_episode(20.0), 1000.0, 700.0).contains("Skip Intro (S)")
+        assert drawn(an_episode(960.0), 1000.0, 700.0).contains("Play Now (N)")
+        let s = an_episode(500.0)
+        s.elsewhere = true
+        assert drawn(move s, 1000.0, 700.0).contains("Back to This Window (⌃⌘P)")
+        for full in [false, true] {
+            let s = an_episode(500.0)
+            s.fullscreen = full
+            s.player.asks = true
+            let all = drawn(s.clone(), 1000.0, 700.0)
+            assert all.contains("Keep Watching (Space)") && all.contains(if full { "Stop" } else { "Stop (Esc)" })
+            s.player.asks = false
+            s.player.error = "Gone"
+            let all = drawn(move s, 1000.0, 700.0)
+            assert all.contains("Try Again (Space)") && all.contains(if full { "Close" } else { "Close (Esc)" })
+        }
+    }
+}
+
 test "all buttons of a film and the time fit into a narrow window" {
     provide { ui.WindowHost, Native, std.sys.Host } {
         let s = signed_in()

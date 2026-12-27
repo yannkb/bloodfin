@@ -505,7 +505,7 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                     fill_line(mut v, "name", if n.is("Episode") { n.card_detail() } else { n.card_title() }, 14.0, ui.FACE_SEMIBOLD, TEXT)
                     v.spacer("gap", .Fill, .Fixed { pt: 8.0 })
                     v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
-                        button(mut v, "now", .Primary, "play.fill", "Play Now", .Player(.Next))
+                        button(mut v, "now", .Primary, "play.fill", "Play Now (N)", .Player(.Next))
                         button(mut v, "hide", .Plain, "", "Hide", .Player(.Decline))
                     }
                 }
@@ -513,9 +513,10 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         } else {
             let st = v.style(ui.Style { bg: .Some(over(s, 0xffffff, 0.92)), hover_bg: .Some(ink(0xffffff)), pressed_bg: .Some(ink(0xffffff)), radius: 9.0, pad: ui.Insets.xy(18.0, 0.0), fade_enter: true, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35 })
             v.row("skip", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 42.0 }, gap: 8.0, align: .Center }) { mut v =>
+                let named = "$label (S)"
                 v.on_click(.Player(.Skip))
-                v.describe(0, label)
-                line(mut v, "label", label, 14.0, ui.FACE_SEMIBOLD, 0x111111)
+                v.describe(0, named)
+                line(mut v, "label", named, 14.0, ui.FACE_SEMIBOLD, 0x111111)
                 icon(mut v, "icon", "forward.end.fill", 12.0, 0x111111)
             }
         }
@@ -530,11 +531,11 @@ fn film_elsewhere(mut v: ui.View<Msg>, s: State) {
         // Both are as high, so that the words stay where they are.
         if s.player.shows_spinner(s.now) { spinner(mut v, "wait", 42.5) } else { icon(mut v, "icon", "pip", 34.0, MUTED) }
         v.col("words", ui.Box { w: .Fixed { pt: 460.0 } }) { mut v => centered(mut v, "title", "Playing in picture in picture", 18.0, ui.FACE_SEMIBOLD, TEXT) }
-        button(mut v, "back", .Plain, "pip.exit", "Back to This Window", .SmallWindow)
+        button(mut v, "back", .Plain, "pip.exit", "Back to This Window (⌃⌘P)", .SmallWindow)
     }
 }
 
-/// After several episodes without a sign of anyone.
+/// After several episodes without a sign of anyone. In full screen Esc only leaves that.
 fn still_there(mut v: ui.View<Msg>, s: State) {
     v.col("asks", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
         icon(mut v, "icon", "moon.zzz.fill", 34.0, MUTED)
@@ -543,8 +544,8 @@ fn still_there(mut v: ui.View<Msg>, s: State) {
             if s.player.next is .Some(n) { centered(mut v, "next", "Next: ${n.card_detail()}", 13.0, ui.FACE_REGULAR, MUTED) }
         }
         v.row("buttons", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-            button(mut v, "on", .Primary, "play.fill", "Keep Watching", .Player(.Next))
-            button(mut v, "close", .Plain, "", "Stop", .Player(.Stop))
+            button(mut v, "on", .Primary, "play.fill", "Keep Watching (Space)", .Player(.Next))
+            button(mut v, "close", .Plain, "", if s.fullscreen { "Stop" } else { "Stop (Esc)" }, .Player(.Stop))
         }
     }
 }
@@ -557,8 +558,8 @@ fn failure(mut v: ui.View<Msg>, s: State) {
             centered(mut v, "why", s.player.error, 13.0, ui.FACE_REGULAR, MUTED)
         }
         v.row("buttons", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
-            button(mut v, "again", .Primary, "", "Try Again", .Player(.Retry))
-            button(mut v, "close", .Plain, "", "Close", .Player(.Stop))
+            button(mut v, "again", .Primary, "", "Try Again (Space)", .Player(.Retry))
+            button(mut v, "close", .Plain, "", if s.fullscreen { "Close" } else { "Close (Esc)" }, .Player(.Stop))
         }
     }
 }
