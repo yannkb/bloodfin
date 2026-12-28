@@ -24,4 +24,6 @@ When they conflict: playing reliably, then speed and lightness, then new feature
 - Native only: no web view. The interface is drawn only when something in it changes.
 - `src/state` and `src/play` decide without any I/O; `src/io` acts.
 - A fix comes with a test that fails without it.
+- The app offers, the viewer decides. What skips, opens or changes a film by itself is a setting, off or on "Ask" by default (`8983fa9`, `89c7e9a`). Exception: the next episode plays by itself. Showing a file right needs no setting.
+- Support stable Jellyfin versions only. Decided against (28/12/2026): workarounds for bugs in preview versions.
 - Decided against: HDR output, a Homebrew cask, an LG TV version. iOS stays on `feat/ios`.
