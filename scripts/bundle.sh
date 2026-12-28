@@ -8,9 +8,24 @@ PATH="$HOME/.blood/bin:$PATH"
 name="Bloodfin"
 version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/state/api.blood)
 app="dist/$name.app"
+python3 scripts/mpv.py
 rm -rf dist
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist/icon.iconset
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks" dist/icon.iconset
 blood build --release -o "$app/Contents/MacOS/bloodfin"
+
+# mpv and what it needs come with the app, each with its licence.
+ditto mpv/lib "$app/Contents/Frameworks"
+ditto mpv/licences "$app/Contents/Resources/Licences"
+rm "$app/Contents/Frameworks/libmpv.dylib"
+built=$(otool -L "$app/Contents/MacOS/bloodfin" | sed -n 's|^[[:space:]]*\(/.*/libmpv\.[0-9]*\.dylib\) (.*|\1|p')
+install_name_tool -change "$built" "@executable_path/../Frameworks/$(basename "$built")" "$app/Contents/MacOS/bloodfin"
+for library in "$app/Contents/Frameworks/"*.dylib; do
+    install_name_tool -id "@rpath/$(basename "$library")" "$library"
+    codesign --force --sign - "$library"
+done
+if otool -L "$app/Contents/MacOS/bloodfin" "$app/Contents/Frameworks/"*.dylib | grep -E '^[[:space:]]+/' | grep -vE '^[[:space:]]+/(usr/lib|System)/'; then
+    echo "bundle: the app needs something that isn't in it" >&2; exit 1
+fi
 
 # The icon: one SVG, rendered by the system at each size.
 swift - assets/icon.svg dist/icon.iconset <<'SWIFT'

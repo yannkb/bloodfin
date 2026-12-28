@@ -15,9 +15,9 @@ Package {
         macos: Link {
             c_sources: ["native/mpv.c", "native/net.m", "native/mac.m"]
             include_dirs: ["native"]
-            c_flags: ["-O2", "-I/opt/homebrew/include", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-multichar", "-DGL_SILENCE_DEPRECATION"]
+            c_flags: ["-O2", "-Impv/include", "-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-multichar", "-DGL_SILENCE_DEPRECATION"]
             libs: ["mpv"]
-            ld_flags: ["-L/opt/homebrew/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+            ld_flags: ["-Lmpv/lib"]
             frameworks: ["AVFoundation", "AVKit", "AppKit", "AudioToolbox", "CoreAudio", "Foundation", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreServices", "CoreVideo", "ImageIO", "IOKit", "IOSurface", "MediaPlayer", "OpenGL", "QuartzCore", "Security"]
         }
     }
