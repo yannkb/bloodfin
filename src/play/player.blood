@@ -151,6 +151,9 @@ const SPOTS_MOST: u64 = 40
 @derive(Copy, Eq, Show)
 enum Place { Unknown, Asked, Known }
 
+/// Keeps mpv from opening the addresses a file names: `access-references` for its own lists, the other for FFmpeg's.
+pub const ONE_FILE: [(str, str); 2] = [("access-references", "no"), ("demuxer-lavf-o", "protocol_whitelist=none")]
+
 /// What to play: the file and where in it.
 @derive(Eq, Show)
 pub struct Load {
@@ -169,6 +172,8 @@ pub struct Load {
     follow: bool = false
     /// Stops at the first picture, until the others of a group are as far.
     paused: bool = false
+    /// May be a list that names other addresses: a converted stream, a channel or what the server gets from elsewhere.
+    list: bool = false
 }
 
 pub struct Player {
@@ -663,8 +668,12 @@ fn State.load(s: State, item: Item, way: Way, start: f64) -> Load {
     Load {
         url: way.url.clone(), start, audio: move audio, subtitle: way.own_subtitle(way.subtitle ?? -1), video: !item.is_music()
         size: way.source.size ?? 0, gain: if item.is_music() && s.prefs.same_loudness { item.normalization_gain ?? 0.0 } else { 0.0 }
+        list: way.may_be_list()
     }
 }
+
+/// May name other addresses; one of the server's own files may not.
+fn Way.may_be_list(w: Way) -> bool { w.transcoding || w.source.live_stream_id.is_some() || w.source.protocol != "File" }
 
 /// mpv's number for a subtitle when it lies inside the file, else `no`.
 fn Way.own_subtitle(w: Way, index: i64) -> str { if !w.transcoding && w.source.track_id(index) is .Some(n) { "$n" } else { "no" } }
@@ -744,6 +753,8 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
         .Loaded => if s.player.opened {
             s.player.loaded = true
             s.player.duration = s.player.told
+            // The list itself is open by now; the subtitle files beside it are none.
+            if s.player.way.may_be_list() { for (name, value) in ONE_FILE { s.set(name, value) } }
             s.show_subtitle(s.player.way.subtitle ?? -1, "sid")
             s.show_second()
         }

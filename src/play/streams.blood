@@ -19,6 +19,8 @@ pub struct Source {
     id: str = ""
     name: Option<str> = .None
     container: Option<str> = .None
+    /// `File` for one of the server's own, else how the server gets it from elsewhere.
+    protocol: str = "File"
     size: Option<i64> = .None
     bitrate: Option<i64> = .None
     @std.Json(rename: "ETag") etag: Option<str> = .None
