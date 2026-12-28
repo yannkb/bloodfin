@@ -94,6 +94,26 @@ test "voices are lifted only where the sound has a channel for them, and each ti
     assert told(s)[told(s).len() - 1] == "af="
 }
 
+test "only a converted stream, a channel or what the server gets from elsewhere may name other addresses" {
+    for (said, list) in [
+        ("\"Protocol\":\"File\"", false), ("\"Container\":\"mkv\"", false), ("\"Protocol\":\"Http\"", true), ("\"Protocol\":\"File\",\"LiveStreamId\":\"l\"", true)
+        ("\"Protocol\":\"File\",\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/m/master.m3u8\"", true)
+    ] {
+        let s = signed_in()
+        assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
+        act(mut s, .Play { id: "m", resume: false })
+        assert answer(mut s, "/PlaybackInfo", 200, "{\"MediaSources\":[{\"Id\":\"m\",$said}]}")
+        let found: Option<bool> = .None
+        for j in s.outbox { if j is .Load(l) { found = .Some(l.list) } }
+        assert found == .Some(list)
+        // A subtitle beside a list opens by the rules of what plays, so they get stricter once it is open.
+        s.on_news(.Opening)
+        s.outbox.clear()
+        s.on_news(.Loaded)
+        assert was_told(s, "access-references=no") == list && was_told(s, "demuxer-lavf-o=protocol_whitelist=none") == list
+    }
+}
+
 test "tracks inside the file are switched by mpv's own numbers, files beside it are added once" {
     let s = playing(0)
     s.outbox = []

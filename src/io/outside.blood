@@ -533,13 +533,19 @@ fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     let room = o.disk_room()
     o.far = s.prefs.read_ahead && !s.player.near && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < room && room > LEAST_ROOM && !o.dir.is_empty()
     let ahead = if o.far { "cache-on-disk=yes,cache-secs=1200,demuxer-max-bytes=100MiB,demuxer-max-back-bytes=30MiB" } else { "demuxer-max-bytes=150MiB,demuxer-max-back-bytes=50MiB" }
-    let options = "start=${if l.start > 0.0 { decimal(l.start) } else { "none" }},aid=${l.audio},sid=${l.subtitle},secondary-sid=no,vid=${if l.video { "auto" } else { "no" }},volume-gain=${decimal(l.gain)},$ahead"
+    // A list with the name of a film would send mpv to any address. What follows a real one mustn't be opened early:
+    // mpv does that by the rules of what plays.
+    let lists = if l.list { "access-references=yes,demuxer-lavf-o=,prefetch-playlist=no" } else { std.text.join(one_file(), ",") }
+    let options = "start=${if l.start > 0.0 { decimal(l.start) } else { "none" }},aid=${l.audio},sid=${l.subtitle},secondary-sid=no,vid=${if l.video { "auto" } else { "no" }},volume-gain=${decimal(l.gain)},$lists,$ahead"
     if !l.follow {
         o.mpv.set("sub-delay", decimal(s.player.subtitle_delay))
         o.mpv.set("pause", if l.paused { "yes" } else { "no" })
     }
     o.mpv.command(["loadfile", l.url.clone(), if l.follow { "append-play" } else { "replace" }, "-1", options])
 }
+
+/// `ONE_FILE` as mpv's options.
+fn one_file() -> Vec<str> { ["${name}=${value}" for (name, value) in ONE_FILE] }
 
 /// Starts and ends the song behind a page.
 fn Outside.sing(mut o: Outside, s: State) needs { Native } {
@@ -555,6 +561,7 @@ fn Outside.sing(mut o: Outside, s: State) needs { Native } {
     }
     if !o.singer.is_open() {
         let all = [x.clone() for x in o.mpv_options]
+        for x in one_file() { all.push(x.clone()) }
         for x in ["vid=no", "volume=${decimal(s.prefs.volume * THEME_VOLUME)}", "audio-device=${if has_output(s) && !s.prefs.audio_device.is_empty() { s.prefs.audio_device.clone() } else { "auto" }}"] { all.push(x.clone()) }
         o.singer = Mpv.open_quiet(all)
     }
