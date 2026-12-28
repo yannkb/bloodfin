@@ -19,7 +19,8 @@ It is an unofficial client, not part of the Jellyfin project.
 - **Player**: resume, audio and subtitle tracks, a second subtitle, their look and timing, speed, quality, chapters,
   previews on the timeline, intros and credits to skip, the next episode without a gap, trailers, playback info, a window
   that stays on top, picture in picture, if you like by itself when another app covers the film, a choice of sound
-  device, clearer voices in surround films, even sound at night, media keys.
+  device, clearer voices in surround films, even sound at night, a lower quality offered when the connection is too slow,
+  media keys.
 - **Music**: a queue to rearrange, shuffle, repeat, lyrics, instant mixes, equal loudness, songs without gaps.
 - **Live TV**: channels, guide, recordings and series to record.
 - **Photos** full screen, as a slideshow too. **Books** open in the app the Mac has for them.

@@ -499,7 +499,8 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.player
     let label = s.skip_label()
     let next: Option<Item> = if s.offers_next() { p.next.clone() } else { .None }
-    if label.is_empty() && next.is_none() { return }
+    let limit = s.offers_limit()
+    if label.is_empty() && next.is_none() && limit == 0 { return }
     let up: f32 = if p.shows_controls(s.now) { 118.0 } else { 40.0 }
     v.row("offers", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: PAD, bottom: up } }) { mut v =>
         if next is .Some(n) {
@@ -514,6 +515,17 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                         button(mut v, "now", .Primary, "play.fill", "Play Now (N)", .Player(.Next))
                         button(mut v, "hide", .Plain, "", "Hide", .Player(.Decline))
                     }
+                }
+            }
+        } else if label.is_empty() {
+            let st = v.style(ui.Style { bg: .Some(over(s, PANEL, 0.96)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 12.0, pad: ui.Insets.all(14.0), fade_enter: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+            v.col("slow", ui.Box { style: st, w: .Hug, gap: 2.0 }) { mut v =>
+                line(mut v, "head", "The connection is too slow for this quality", 14.0, ui.FACE_SEMIBOLD, TEXT)
+                line(mut v, "why", "It carries ${rate_text("${p.line}")}, the film needs ${rate_text("${p.way.source.bitrate ?? 0}")}", 12.0, ui.FACE_REGULAR, MUTED)
+                v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+                v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
+                    button(mut v, "lower", .Primary, "", "Play at ${limit_text(limit)}", .Player(.Limit(limit)))
+                    button(mut v, "keep", .Plain, "", "Hide", .Player(.KeepQuality))
                 }
             }
         } else {

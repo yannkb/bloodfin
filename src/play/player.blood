@@ -78,6 +78,8 @@ pub enum Control {
     CloseMenu
     /// Hides the offer of the next episode and stays after the end.
     Decline
+    /// Hides the offer of a lower quality.
+    KeepQuality
     /// Past the intro, or on to the next episode during the credits.
     Skip
     Next
@@ -246,6 +248,11 @@ pub struct Player {
     cached: f64 = 0.0
     paused: bool = false
     stalled: bool = false
+    /// How often it stood still to load, and how fast the connection was the last time, in bits per second.
+    stalls: i64 = 0
+    line: f64 = 0.0
+    /// The offer of a lower quality was turned down.
+    keeps_quality: bool = false
     seeking: bool = false
     speed: f64 = 1.0
     subtitle_delay: f64 = 0.0
@@ -369,6 +376,18 @@ pub fn State.offers_next(s: State) -> bool {
     for x in p.segments { if x.kind == "Outro" && s.prefs.outro != .Nothing { return p.position >= x.starts() } }
     // A short clip is no reason to interrupt itself.
     p.duration >= 300.0 && p.position >= p.duration - OFFER_NEXT
+}
+
+/// The limit to offer when the connection is too slow for the file, or 0. On lines of 2, 4 and 8 Mbit/s mpv measured 6 to
+/// 14 % too little. HDR is left alone: few servers can convert it as fast as it plays. So is a film that is converted
+/// already: there the server may be what is slow.
+pub fn State.offers_limit(s: State) -> i64 {
+    let p = s.player
+    if p.stalls < 2 || p.keeps_quality || !p.fills() || !p.error.is_empty() || p.asks || p.way.transcoding || p.is_live() { return 0 }
+    if p.line >= (p.way.source.bitrate ?? 0).to_f64() { return 0 }
+    for t in p.way.source.media_streams { if t.kind == "Video" && t.video_range == .Some("HDR") { return 0 } }
+    for n in LIMITS { if n > 0 && n.to_f64() <= p.line * 0.9 { return n } }
+    0
 }
 
 // ---------------------------------------------------------------- starting
@@ -800,6 +819,11 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             "volume" => s.prefs.volume = value
             "speed" => s.player.speed = value
             "sub-delay" => s.player.subtitle_delay = value
+            // Comes just before it goes on. After a jump it has to load on any connection.
+            "cache-speed" => if s.player.stalled && s.player.started && !s.player.seeking {
+                s.player.stalls += 1
+                s.player.line = value * 8.0
+            }
             _ => {}
         }
         .Flag { name, value } => match name {
@@ -1543,6 +1567,7 @@ pub fn State.control(mut s: State, c: Control) {
             s.player.declined = true
             s.drop_ahead()
         }
+        .KeepQuality => s.player.keeps_quality = true
         .Skip => if s.offers_next() || s.queue.is_before() { s.go_on() } else if s.player.segment() is .Some(x) { s.skip_segment(x) }
         .Next => s.go_on()
         // Like a CD player: first back to the start, then to the one before.
