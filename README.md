@@ -56,7 +56,8 @@ them in the browser as well.
 
 mpv decodes on the graphics chip and draws straight into a layer of the window that lies behind the interface. The
 interface is drawn only when something in it changes, so a film doesn't redraw the window with each frame. Files are played
-as they are; the server converts only what is above the quality limit.
+as they are; the server converts only what is above the quality limit,
+and Dolby Vision profile 5, whose colours mpv gets wrong (a server that converts in hardware needs tone mapping on).
 
 ## Install
 
