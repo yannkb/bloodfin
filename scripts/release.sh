@@ -22,6 +22,7 @@ sed -i '' "s/^    version: \".*\"$/    version: \"$new\"/" package.blood
 sed -i '' "s/^pub const VERSION: str = \".*\"$/pub const VERSION: str = \"$new\"/" src/state/api.blood
 grep -q "^    version: \"$new\"$" package.blood || fail "no version in package.blood"
 grep -q "^pub const VERSION: str = \"$new\"$" src/state/api.blood || fail "no version in src/state/api.blood"
+python3 scripts/mpv.py
 blood check
 blood test
 scripts/bundle.sh --dmg
