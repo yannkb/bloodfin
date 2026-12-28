@@ -70,6 +70,44 @@ test "answers for a closed playback are ignored" {
     assert waiting(s, "/Sessions/Playing") == 0
 }
 
+/// Two sound tracks, of which the second plays.
+fn sound_tracks(channels: str) -> MpvNews {
+    .Text { name: "track-list", value: "[{\"id\":1,\"type\":\"audio\",\"selected\":false,\"demux-channel-count\":6},{\"id\":2,\"type\":\"audio\",\"selected\":true,\"demux-channel-count\":$channels}]" }
+}
+
+test "voices are lifted only where the sound has a channel for them, and each title is told again" {
+    let s = playing(0)
+    s.outbox.clear()
+    act(mut s, .Player(.ClearVoices(true)))
+    s.on_news(sound_tracks("2"))
+    assert was_told(s, "af=")
+    s.outbox.clear()
+    s.on_news(sound_tracks("6"))
+    assert was_told(s, "af=$VOICES")
+    s.outbox.clear()
+    s.on_news(sound_tracks("6"))
+    assert told(s).is_empty()
+    act(mut s, .Player(.NightSound(true)))
+    assert was_told(s, "af=$VOICES,$NIGHT")
+    act(mut s, .Player(.ClearVoices(false)))
+    act(mut s, .Player(.NightSound(false)))
+    assert told(s)[told(s).len() - 1] == "af="
+}
+
+test "a choice of sound made before mpv has the title reaches it once it does" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
+    act(mut s, .Play { id: "m", resume: false })
+    act(mut s, .Player(.NightSound(true)))
+    assert !was_told(s, "af=$NIGHT")
+    assert answer(mut s, "/PlaybackInfo", 200, "{\"MediaSources\":[{\"Id\":\"m\",\"Protocol\":\"File\"}]}")
+    s.outbox.clear()
+    s.on_news(.Opening)
+    s.on_news(.Loaded)
+    s.on_news(sound_tracks("2"))
+    assert was_told(s, "af=$NIGHT")
+}
+
 test "only a converted stream, a channel or what the server gets from elsewhere may name other addresses" {
     for (said, list) in [
         ("\"Protocol\":\"File\"", false), ("\"Container\":\"mkv\"", false), ("\"Protocol\":\"Http\"", true), ("\"Protocol\":\"File\",\"LiveStreamId\":\"l\"", true)
@@ -758,6 +796,7 @@ test "a paused film stays paused when its stream is opened anew" {
 
 test "a second subtitle shows beside the first" {
     let s = playing(0)
+    s.on_news(.Text { name: "track-list", value: "[]" })
     s.outbox = []
     press(mut s, .Second(0))
     assert told(s) == ["secondary-sid=no", "sub-add http://srv/sub/0.srt auto"]
