@@ -316,7 +316,13 @@ fn State.menu_choices(s: State, m: Menu) -> Vec<Choice> {
         }
         .Audio => {
             let out = [choice(t.name(), "", p.way.audio == .Some(t.index), .Player(.Audio(t.index))) for t in p.way.source.streams("Audio")]
-            if !s.remote.is_on() { out.push(leads("Sound output", s.device_name(), .Device)) }
+            if !s.remote.is_on() {
+                if p.fills() && !s.prefs.passthrough {
+                    if p.has_voices() { out.push(choice("Clear voices", "", s.prefs.clear_voices, .Player(.ClearVoices(!s.prefs.clear_voices)))) }
+                    out.push(choice("Night sound", "", s.prefs.night_sound, .Player(.NightSound(!s.prefs.night_sound))))
+                }
+                out.push(leads("Sound output", s.device_name(), .Device))
+            }
             out
         }
         .Device => {

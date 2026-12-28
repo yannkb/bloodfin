@@ -36,6 +36,8 @@ pub struct Prefs {
     preview: Skip = .Ask
     commercial: Skip = .Ask
     fit: Fit = .Whole
+    clear_voices: bool = false
+    night_sound: bool = false
 
     subtitle_scale: f64 = 1.0
     /// The system's font when empty.

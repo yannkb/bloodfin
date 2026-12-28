@@ -64,6 +64,10 @@ pub enum Control {
     SpeedBy(i64)
     Limit(i64)
     Fit(Fit)
+    /// Voices above the rest of a film in surround sound.
+    ClearVoices(bool)
+    /// Quiet parts louder and loud ones quieter.
+    NightSound(bool)
     Repeat(Repeat)
     Shuffle(bool)
     /// Numbers about the playback, over the picture.
@@ -111,6 +115,8 @@ struct Track {
     @std.Json(rename: "type") kind: str = ""
     external: bool = false
     @std.Json(rename: "external-filename") file: Option<str> = .None
+    selected: bool = false
+    @std.Json(rename: "demux-channel-count") channels: i64 = 0
 }
 
 /// Somewhere sound can go.
@@ -150,6 +156,10 @@ const SPOTS_MOST: u64 = 40
 /// What is known about where to start.
 @derive(Copy, Eq, Show)
 enum Place { Unknown, Asked, Known }
+
+/// The centre channel, where a film has its voices, over the others. The limiter keeps loud films from clipping.
+const VOICES: str = "lavfi=[pan=stereo|FL=1.4*FC+0.56*FL+0.42*SL+0.42*BL|FR=1.4*FC+0.56*FR+0.42*SR+0.42*BR,alimiter=limit=0.9:level=0:attack=5:release=50]"
+const NIGHT: str = "format=channels=stereo,lavfi=[dynaudnorm=f=250:g=15:p=0.7:m=6]"
 
 /// What to play: the file and where in it.
 @derive(Eq, Show)
@@ -203,6 +213,8 @@ pub struct Player {
     was: Way = Way {}
     follows: bool = false
     tracks: Vec<Track> = []
+    /// How mpv was last told to change the sound of this title.
+    filter: Option<str> = .None
     segments: Vec<Segment> = []
     /// Parts that were skipped by themselves, by where they start: whoever goes back into one wants to see it.
     skipped: Vec<i64> = []
@@ -795,6 +807,7 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
         .Text { name, value } => match name {
             "track-list" => if decoded<Vec<Track>>(std.bytes.of_str(value)) is .Some(tracks) {
                 s.player.tracks = move tracks
+                s.shape_sound()
                 // A file added for the second subtitle has its number now.
                 if s.player.second_waits && s.beside_url(s.player.second) is .Some(url) && s.player.added(url).is_some() { s.show_second() }
             }
@@ -806,6 +819,26 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             let _ = s.player.facts.remove(name)
         }
     }
+}
+
+/// Whether the sound that plays has a channel of its own for the voices.
+pub fn Player.has_voices(p: Player) -> bool {
+    for t in p.tracks { if t.kind == "audio" && t.selected && t.channels >= 5 { return true } }
+    false
+}
+
+/// Tells mpv how to change the sound, when that isn't what it does already.
+fn State.shape_sound(mut s: State) {
+    let all: Vec<str> = []
+    // A receiver gets the sound as it is.
+    if s.player.fills() && !s.prefs.passthrough {
+        if s.prefs.clear_voices && s.player.has_voices() { all.push(VOICES.clone()) }
+        if s.prefs.night_sound { all.push(NIGHT.clone()) }
+    }
+    let filter = std.text.join(all, ",")
+    if s.player.filter == .Some(filter.clone()) { return }
+    s.set("af", filter)
+    s.player.filter = .Some(move filter)
 }
 
 /// Whether there is a picture that could move to the small window.
@@ -1462,6 +1495,14 @@ pub fn State.control(mut s: State, c: Control) {
         .Fit(fit) => {
             s.player.menu = .None
             s.change_prefs { mut p => p.fit = fit }
+        }
+        .ClearVoices(on) => {
+            s.change_prefs { mut p => p.clear_voices = on }
+            s.shape_sound()
+        }
+        .NightSound(on) => {
+            s.change_prefs { mut p => p.night_sound = on }
+            s.shape_sound()
         }
         .Repeat(how) => {
             s.player.menu = .None
