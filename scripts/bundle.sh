@@ -71,7 +71,10 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint -s "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+# With a certificate of our own (scripts/identity.sh) the Keychain knows the next build for the same app. Without it, it asks.
+sign=-
+if security find-identity -p codesigning | grep -q '"Bloodfin"'; then sign=Bloodfin; fi
+codesign --force --sign "$sign" "$app"
 codesign --verify --strict "$app"
 echo "built $app"
 

@@ -8,6 +8,7 @@ PATH="$HOME/.blood/bin:$PATH"
 fail() { echo "release: $1" >&2; exit 1; }
 new="${1:-}"
 echo "$new" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "which version? Such as 0.2.0"
+security find-identity -p codesigning | grep -q '"Bloodfin"' || fail "the certificate is missing, and everyone's Keychain would ask again: scripts/identity.sh, or import its backup"
 [ "$(git branch --show-current)" = dev ] || fail "releases are made on dev"
 [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed"
 git merge-base --is-ancestor main dev || fail "main has commits that dev lacks: merge it into dev first"

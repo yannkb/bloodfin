@@ -80,7 +80,8 @@ scripts/bundle.sh --dmg        # also makes a disk image
 ```
 
 After each rebuild macOS asks once whether the app may read its saved session, because a locally signed
-app counts as a new one. Choose Always Allow, or Deny and sign in again.
+app counts as a new one. Choose Always Allow, or Deny and sign in again. `scripts/identity.sh BACKUP` ends that: it makes a
+certificate of your own, with which later builds are signed.
 
 A server on https needs a certificate from a public authority. With one that is only trusted in your Keychain the pages
 work, but nothing plays: mpv doesn't look there.
