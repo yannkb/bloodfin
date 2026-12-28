@@ -157,9 +157,10 @@ const SPOTS_MOST: u64 = 40
 @derive(Copy, Eq, Show)
 enum Place { Unknown, Asked, Known }
 
-/// The centre channel, where a film has its voices, over the others. The limiter keeps loud films from clipping.
-const VOICES: str = "lavfi=[pan=stereo|FL=1.4*FC+0.56*FL+0.42*SL+0.42*BL|FR=1.4*FC+0.56*FR+0.42*SR+0.42*BR,alimiter=limit=0.9:level=0:attack=5:release=50]"
-const NIGHT: str = "format=channels=stereo,lavfi=[dynaudnorm=f=250:g=15:p=0.7:m=6]"
+/// The centre channel, where a film has its voices, over the others. The limiter keeps loud films from clipping, if the
+/// sum comes to it as floats: whole numbers clip before.
+const VOICES: str = "lavfi=[aformat=sample_fmts=dblp,pan=stereo|FL=1.4*FC+0.56*FL+0.56*FLC+0.42*SL+0.42*BL+0.3*BC|FR=1.4*FC+0.56*FR+0.56*FRC+0.42*SR+0.42*BR+0.3*BC,alimiter=limit=0.9:level=0:attack=5:release=50]"
+const NIGHT: str = "format=channels=stereo:format=floatp,lavfi=[dynaudnorm=f=250:g=15:p=0.7:m=6]"
 
 /// Keeps mpv from opening the addresses a file names: `access-references` for its own lists, the other for FFmpeg's.
 pub const ONE_FILE: [(str, str); 2] = [("access-references", "no"), ("demuxer-lavf-o", "protocol_whitelist=none")]
@@ -840,6 +841,7 @@ pub fn Player.has_voices(p: Player) -> bool {
 
 /// Tells mpv how to change the sound, when that isn't what it does already.
 fn State.shape_sound(mut s: State) {
+    if !s.player.opened { return }
     let all: Vec<str> = []
     // A receiver gets the sound as it is.
     if s.player.fills() && !s.prefs.passthrough {

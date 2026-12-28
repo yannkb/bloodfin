@@ -19,7 +19,7 @@ It is an unofficial client, not part of the Jellyfin project.
 - **Player**: resume, audio and subtitle tracks, a second subtitle, their look and timing, speed, quality, chapters,
   previews on the timeline, intros and credits to skip, the next episode without a gap, trailers, playback info, a window
   that stays on top, picture in picture, if you like by itself when another app covers the film, a choice of sound
-  device, media keys.
+  device, clearer voices in surround films, even sound at night, media keys.
 - **Music**: a queue to rearrange, shuffle, repeat, lyrics, instant mixes, equal loudness, songs without gaps.
 - **Live TV**: channels, guide, recordings and series to record.
 - **Photos** full screen, as a slideshow too. **Books** open in the app the Mac has for them.
@@ -56,8 +56,8 @@ them in the browser as well.
 
 mpv decodes on the graphics chip and draws straight into a layer of the window that lies behind the interface. The
 interface is drawn only when something in it changes, so a film doesn't redraw the window with each frame. Files are played
-as they are; the server converts only what is above the quality limit,
-and Dolby Vision profile 5, whose colours mpv gets wrong (a server that converts in hardware needs tone mapping on).
+as they are; the server converts only what is above the quality limit, and Dolby Vision profile 5, whose colours mpv gets
+wrong (a server that converts in hardware needs tone mapping on).
 
 ## Install
 
