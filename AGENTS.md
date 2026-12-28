@@ -17,7 +17,7 @@ Scripts in brackets belong to the owner's local test bench (skill `bloodfin-test
 3. **The app opens at once.** Median first frame under 300 ms (`launch.py`; 201 to 228 ms on 28/12/2026, the first start of a new binary left out).
 4. **Light while it plays.** With its window covered, a 4K film takes at most 10 % of a core (`back.py`; 2 to 8 % on 23/12/2026).
 
-When they conflict (guess): playing reliably, then speed and lightness, then new features.
+When they conflict: playing reliably, then speed and lightness, then new features.
 
 ## Principles
 - Play files as they are. The server converts only what mpv can't show right, or what is above the quality limit.
