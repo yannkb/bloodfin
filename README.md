@@ -6,8 +6,6 @@ A native macOS client for a [Jellyfin](https://jellyfin.org) server, written in
 [Blood](https://github.com/anomalyco/blood). Films play through mpv's library; there is no web view.
 It is an unofficial client, not part of the Jellyfin project.
 
-*Written with AI.*
-
 ## What it does
 
 - **Sign in** with a password or Quick Connect, or get a new password with a PIN. Several accounts, on one or more
