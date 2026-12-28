@@ -82,6 +82,11 @@ test "only a converted stream, a channel or what the server gets from elsewhere 
         let found: Option<bool> = .None
         for j in s.outbox { if j is .Load(l) { found = .Some(l.list) } }
         assert found == .Some(list)
+        // A subtitle beside a list opens by the rules of what plays, so they get stricter once it is open.
+        s.on_news(.Opening)
+        s.outbox.clear()
+        s.on_news(.Loaded)
+        assert was_told(s, "access-references=no") == list && was_told(s, "demuxer-lavf-o=protocol_whitelist=none") == list
     }
 }
 
