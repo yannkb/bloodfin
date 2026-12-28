@@ -503,6 +503,10 @@ uint64_t jf_video_open(uint64_t window) {
 
 void jf_video_close(void) {
     jf_small_close();
+    // The layer outlives its view here, and the window server's copy of it too: every film would leave its last frame in
+    // memory. The server only hears of a change while the layer is still in the window.
+    video.layer.contents = nil;
+    [CATransaction flush];
     [video removeFromSuperview];
     video = nil;
     small_old = nil;
