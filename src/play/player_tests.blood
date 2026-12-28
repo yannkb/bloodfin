@@ -178,6 +178,77 @@ test "a limit converts the stream from the same point" {
     assert waiting(s, "/PlaybackInfo") == 1 && sent(s, "/PlaybackInfo").contains("\"SubtitleStreamIndex\":-1")
 }
 
+/// Stands still to load, and goes on once `line` bytes a second brought enough.
+fn stall(mut s: State, line: f64) {
+    s.on_news(.Flag { name: "paused-for-cache", value: true })
+    s.on_news(.Number { name: "cache-speed", value: line })
+    s.on_news(.Flag { name: "paused-for-cache", value: false })
+}
+
+/// A film that plays, of ten million bits a second and this range of light.
+fn heavy(range: str) -> State {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":0,\"Played\":false}")], 1))
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE.replace("\"Container\":\"mkv\"", "\"Container\":\"mkv\",\"Bitrate\":10000000").replace("\"Type\":\"Video\"", "\"Type\":\"Video\",\"VideoRange\":\"$range\""))
+    start_film(mut s, 6000.0)
+    s
+}
+
+test "a film that keeps standing still is offered at what the connection carries" {
+    let s = heavy("SDR")
+    // mpv says at the start that it doesn't wait.
+    s.on_news(.Number { name: "cache-speed", value: 100000.0 })
+    s.on_news(.Flag { name: "paused-for-cache", value: false })
+    stall(mut s, 446000.0)
+    assert s.offers_limit() == 0
+    stall(mut s, 446000.0)
+    assert s.offers_limit() == 3000000
+    // On a faster connection it was something else.
+    s.player.line = 11000000.0
+    assert s.offers_limit() == 0
+    s.player.line = 500000.0
+    assert s.offers_limit() == 0
+    s.player.line = 1880000.0
+    assert s.offers_limit() == 1500000
+    s.outbox = []
+    press(mut s, .Limit(1500000))
+    assert s.offers_limit() == 0 && sent(s, "/PlaybackInfo").contains("\"MaxStreamingBitrate\":1500000")
+}
+
+test "no lower quality is offered after a jump, for HDR, or once turned down" {
+    let s = heavy("SDR")
+    // mpv says that it loads only once the jump is done.
+    for _ in 0..3 {
+        s.on_news(.Flag { name: "seeking", value: true })
+        s.on_news(.Flag { name: "seeking", value: false })
+        s.now += SECOND / 2
+        stall(mut s, 446000.0)
+    }
+    assert s.offers_limit() == 0
+    s.now += 2 * SECOND
+    for _ in 0..2 { stall(mut s, 446000.0) }
+    assert s.offers_limit() == 3000000
+    // It has gone well since.
+    s.now += 200 * SECOND
+    assert s.offers_limit() == 0
+    stall(mut s, 446000.0)
+    assert s.offers_limit() == 3000000
+    // The server sent the file as it is in spite of this limit.
+    s.prefs.bitrate = 3000000
+    assert s.offers_limit() == 0
+    s.prefs.bitrate = 0
+    press(mut s, .KeepQuality)
+    assert s.offers_limit() == 0
+    // The same film from a new stream.
+    s.restart()
+    assert s.player.keeps_quality && s.player.stalls == 0
+    let h = heavy("HDR")
+    for _ in 0..3 { stall(mut h, 446000.0) }
+    assert h.offers_limit() == 0
+}
+
 /// Episode 2 of 3 plays; the third was left at ten seconds.
 fn episode_two() -> State {
     let s = signed_in()

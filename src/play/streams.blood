@@ -12,6 +12,8 @@ pub struct Stream {
     is_external: bool = false
     delivery_method: Option<str> = .None
     delivery_url: Option<str> = .None
+    /// Of a picture: `SDR` or `HDR`.
+    video_range: Option<str> = .None
 }
 
 @derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")

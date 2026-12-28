@@ -265,7 +265,13 @@ static void tell_property(Player *v, mpv_event_property *p) {
     if (quiet) atomic_store(quiet, p->data ? *(double *)p->data : NAN);
     else if (!p->data) tell(v, JF_EV_UNSET, p->name, 0, "");
     else if (p->format == MPV_FORMAT_DOUBLE) tell(v, JF_EV_NUMBER, p->name, *(double *)p->data, "");
-    else if (p->format == MPV_FORMAT_FLAG) tell(v, JF_EV_FLAG, p->name, *(int *)p->data, "");
+    else if (p->format == MPV_FORMAT_FLAG) {
+        // The connection's speed, asked for only here, as it has just been the only thing to wait for: followed, it would
+        // wake the app all the time.
+        double speed;
+        if (!strcmp(p->name, "paused-for-cache") && !*(int *)p->data && mpv_get_property(v->mpv, "cache-speed", MPV_FORMAT_DOUBLE, &speed) >= 0) tell(v, JF_EV_NUMBER, "cache-speed", speed, "");
+        tell(v, JF_EV_FLAG, p->name, *(int *)p->data, "");
+    }
     else if (p->format == MPV_FORMAT_STRING) tell(v, JF_EV_TEXT, p->name, 0, *(char **)p->data);
 }
 

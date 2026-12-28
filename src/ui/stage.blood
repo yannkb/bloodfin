@@ -494,12 +494,16 @@ fn playback_info(mut v: ui.View<Msg>, s: State) {
     v.decorative()
 }
 
-/// "Skip Intro", or the next episode while the credits run.
+/// A press beside the buttons of the card that was just made isn't one on the film below, which would pause.
+fn keep_presses(mut v: ui.View<Msg>) { v.on_input { move e => match e.kind { .Down { .. } => .Take, _ => .Pass } } }
+
+/// "Skip Intro", the next episode while the credits run, or a lower quality on a slow connection.
 fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.player
     let label = s.skip_label()
     let next: Option<Item> = if s.offers_next() { p.next.clone() } else { .None }
-    if label.is_empty() && next.is_none() { return }
+    let limit = s.offers_limit()
+    if label.is_empty() && next.is_none() && limit == 0 { return }
     let up: f32 = if p.shows_controls(s.now) { 118.0 } else { 40.0 }
     v.row("offers", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: PAD, bottom: up } }) { mut v =>
         if next is .Some(n) {
@@ -516,6 +520,19 @@ fn offers(mut v: ui.View<Msg>, s: State, mut want: Wants) {
                     }
                 }
             }
+            keep_presses(mut v)
+        } else if label.is_empty() {
+            let st = v.style(ui.Style { bg: .Some(over(s, PANEL, 0.96)), border_w: 1.0, border: .Some(ink(BORDER)), radius: 12.0, pad: ui.Insets.all(14.0), fade_enter: true, shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+            v.col("slow", ui.Box { style: st, w: .Hug, gap: 2.0 }) { mut v =>
+                line(mut v, "head", "The connection is too slow for this quality", 14.0, ui.FACE_SEMIBOLD, TEXT)
+                line(mut v, "why", "It carries ${rate_text("${p.line}")}, the film needs ${rate_text("${p.way.source.bitrate ?? 0}")}", 12.0, ui.FACE_REGULAR, MUTED)
+                v.spacer("gap", .Fill, .Fixed { pt: 10.0 })
+                v.row("buttons", ui.Box { gap: 6.0 }) { mut v =>
+                    button(mut v, "lower", .Primary, "", "Play at ${limit_text(limit)}", .Player(.Limit(limit)))
+                    button(mut v, "keep", .Plain, "", "Hide", .Player(.KeepQuality))
+                }
+            }
+            keep_presses(mut v)
         } else {
             let st = v.style(ui.Style { bg: .Some(over(s, 0xffffff, 0.92)), hover_bg: .Some(ink(0xffffff)), pressed_bg: .Some(ink(0xffffff)), radius: 9.0, pad: ui.Insets.xy(18.0, 0.0), fade_enter: true, shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.35 })
             v.row("skip", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 42.0 }, gap: 8.0, align: .Center }) { mut v =>
