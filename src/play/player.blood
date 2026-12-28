@@ -8,6 +8,10 @@ const CONTROLS_FOR: u64 = 3 * SECOND
 const REPORT_EVERY: u64 = 10 * SECOND
 /// Short waits, such as a seek inside the cache, show no spinner.
 const PATIENCE: u64 = 400000000
+/// After a jump mpv has to load on any connection, and says so up to 0.6 s after the jump is done.
+const AFTER_JUMP: u64 = 2 * SECOND
+/// The offer of a lower quality goes once the film hasn't stood still for this long.
+const SMOOTH: u64 = 180 * SECOND
 /// The next episode is offered this many seconds before the end when the server knows no credits.
 const OFFER_NEXT: f64 = 30.0
 /// From this part of its length on something counts as watched, and up to that one as not begun, as it does
@@ -248,9 +252,13 @@ pub struct Player {
     cached: f64 = 0.0
     paused: bool = false
     stalled: bool = false
-    /// How often it stood still to load, and how fast the connection was the last time, in bits per second.
+    /// How often it stood still to load, when it last did, and how fast the connection was then, in bits per second.
     stalls: i64 = 0
+    stalled_at: u64 = 0
     line: f64 = 0.0
+    /// Loading up to then is because of a jump.
+    settles: u64 = 0
+    jumped: bool = false
     /// The offer of a lower quality was turned down.
     keeps_quality: bool = false
     seeking: bool = false
@@ -383,10 +391,11 @@ pub fn State.offers_next(s: State) -> bool {
 /// already: there the server may be what is slow.
 pub fn State.offers_limit(s: State) -> i64 {
     let p = s.player
-    if p.stalls < 2 || p.keeps_quality || !p.fills() || !p.error.is_empty() || p.asks || p.way.transcoding || p.is_live() { return 0 }
+    if p.stalls < 2 || s.now >= p.stalled_at + SMOOTH || p.keeps_quality || !p.fills() || !p.error.is_empty() || p.asks || p.way.transcoding || p.is_live() { return 0 }
     if p.line >= (p.way.source.bitrate ?? 0).to_f64() { return 0 }
     for t in p.way.source.media_streams { if t.kind == "Video" && t.video_range == .Some("HDR") { return 0 } }
-    for n in LIMITS { if n > 0 && n.to_f64() <= p.line * 0.9 { return n } }
+    // The server may send a file as it is in spite of a limit.
+    for n in LIMITS { if n > 0 && n.to_f64() <= p.line * 0.9 { return if s.prefs.bitrate == 0 || n < s.prefs.bitrate { n } else { 0 } } }
     0
 }
 
@@ -460,6 +469,7 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
         s.player.next = old.next.clone()
         s.player.duration = old.duration
         s.player.declined = old.declined
+        s.player.keeps_quality = old.keeps_quality
         s.player.broke_at = old.broke_at
         s.player.subtitle_delay = old.subtitle_delay
         s.player.near = old.near
@@ -819,9 +829,10 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             "volume" => s.prefs.volume = value
             "speed" => s.player.speed = value
             "sub-delay" => s.player.subtitle_delay = value
-            // Comes just before it goes on. After a jump it has to load on any connection.
-            "cache-speed" => if s.player.stalled && s.player.started && !s.player.seeking {
+            // Comes just before it goes on.
+            "cache-speed" => if s.player.stalled && s.player.started && !s.player.jumped {
                 s.player.stalls += 1
+                s.player.stalled_at = s.now
                 s.player.line = value * 8.0
             }
             _ => {}
@@ -832,9 +843,13 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
                 s.player.controls_until = s.now + CONTROLS_FOR
                 if s.player.started { s.report(.Progress) }
             }
-            "paused-for-cache" => s.player.stalled = value
+            "paused-for-cache" => {
+                s.player.stalled = value
+                if value { s.player.jumped = s.player.seeking || s.now < s.player.settles }
+            }
             "seeking" => {
                 s.player.seeking = value
+                if value { s.player.jumped = true } else { s.player.settles = s.now + AFTER_JUMP }
                 if !value && s.player.started { s.report(.Progress) }
             }
             "mute" => s.prefs.muted = value
@@ -1585,7 +1600,7 @@ pub fn State.control(mut s: State, c: Control) {
 
 /// What the window shows that changes by itself as time passes. Only when it does is the window drawn again.
 @derive(Copy, Eq)
-pub struct Face { controls: bool = false, spinner: bool = false, at: i64 = 0, left: u64 = 0, skip: i64 = -1, line: u64 = 0, small: Small = .Off, elsewhere: bool = false }
+pub struct Face { controls: bool = false, spinner: bool = false, at: i64 = 0, left: u64 = 0, skip: i64 = -1, line: u64 = 0, small: Small = .Off, elsewhere: bool = false, limit: i64 = 0 }
 
 pub fn State.face(s: State) -> Face {
     let p = s.deck()
@@ -1598,7 +1613,7 @@ pub fn State.face(s: State) -> Face {
     Face {
         controls, spinner: p.shows_spinner(s.now), at: if controls || p.stats { (p.position / step).to_i64() } else { 0 }
         left: if next { p.seconds_left() + 1 } else { 0 }, skip: if !next && p.segment() is .Some(x) { x.start_ticks } else { -1 }, line: p.lyric_at() ?? 0
-        small: s.small, elsewhere: s.elsewhere
+        small: s.small, elsewhere: s.elsewhere, limit: s.offers_limit()
     }
 }
 
