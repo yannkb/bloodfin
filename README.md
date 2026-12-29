@@ -62,17 +62,17 @@ wrong (a server that converts in hardware needs tone mapping on).
 
 For a Mac with Apple silicon and macOS 15 or later.
 
-1. Install mpv with [Homebrew](https://brew.sh): `brew install mpv`. Without it the app doesn't start.
-2. Open the disk image from the [releases](https://github.com/yannkb/bloodfin/releases) and drag Bloodfin to Applications.
-3. Open Bloodfin. macOS blocks it, because Apple hasn't checked it. Go to System Settings → Privacy & Security, scroll
+1. Open the disk image from the [releases](https://github.com/yannkb/bloodfin/releases) and drag Bloodfin to Applications.
+2. Open Bloodfin. macOS blocks it, because Apple hasn't checked it. Go to System Settings → Privacy & Security, scroll
    down and click Open Anyway. The button is there for about an hour after the attempt.
 
 ## Build it yourself
 
-It needs macOS 15, Blood 0.0.25 and Homebrew's mpv (`brew install mpv`), which the app uses in place and
-doesn't contain. Only built and tested on Apple silicon.
+It needs macOS 15, Blood 0.0.25 and Apple's command line tools (`xcode-select --install`). Only built and tested on Apple
+silicon.
 
 ```sh
+scripts/mpv.py                 # fetches mpv, once and after scripts/mpv.lock changed
 blood build && ./bloodfin      # dev build
 scripts/bundle.sh              # dist/Bloodfin.app, signed for this Mac only
 scripts/bundle.sh --install    # also replaces /Applications/Bloodfin.app (the old one goes to the Trash)
@@ -80,7 +80,8 @@ scripts/bundle.sh --dmg        # also makes a disk image
 ```
 
 After each rebuild macOS asks once whether the app may read its saved session, because a locally signed
-app counts as a new one. Choose Always Allow, or Deny and sign in again.
+app counts as a new one. Choose Always Allow, or Deny and sign in again. `scripts/identity.sh BACKUP` ends that: it makes a
+certificate of your own, with which later builds are signed.
 
 A server on https needs a certificate from a public authority. With one that is only trusted in your Keychain the pages
 work, but nothing plays: mpv doesn't look there.
@@ -116,4 +117,6 @@ Tests sit next to what they test. Every file is in `namespace bloodfin`, whateve
 
 ## Licence
 
-[MIT](LICENSE). mpv, which the app uses but does not contain, has its own: GPL, as Homebrew builds it.
+Bloodfin's own code is under the [MIT licence](LICENSE). The app you download also contains mpv and the libraries it needs, as
+Homebrew built them, so as a whole it is under the GPL, version 3. Their licences and where to find their sources are in
+`Bloodfin.app/Contents/Resources/Licences`, their versions in `scripts/mpv.lock`.
