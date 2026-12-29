@@ -1,6 +1,7 @@
 #!/bin/sh
 # release.sh X.Y.Z: makes a release out of `dev`, on this Mac only: sets the version, tests, builds the disk image, moves
 # `main` up to it and tags it. Publishing is up to you: it ends with the commands for that.
+# It wants the proof that all scenarios and speed goals passed on this very commit, which the owner's test bench leaves in .git/bench.
 set -eu
 cd "$(dirname "$0")/.."
 PATH="$HOME/.blood/bin:$PATH"
@@ -13,6 +14,9 @@ security find-identity -p codesigning | grep -q 'CC81C7E80D6943C9671F1E711401647
 [ "$(git branch --show-current)" = dev ] || fail "releases are made on dev"
 [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed"
 git merge-base --is-ancestor main dev || fail "main has commits that dev lacks: merge it into dev first"
+proof="$(git rev-parse --git-common-dir)/bench/$(git rev-parse HEAD)"
+[ -s "$proof" ] || fail "no proof that the scenarios and speed goals pass on $(git rev-parse --short HEAD): run prove.sh of the test bench first"
+cat "$proof"
 last=$(git tag --list 'v*' --sort=-v:refname | head -1)
 if [ -n "$last" ]; then
     [ "$(printf '%s\n' "${last#v}" "$new" | sort -V | tail -1)" = "$new" ] && [ "v$new" != "$last" ] || fail "$new isn't above ${last#v}"
