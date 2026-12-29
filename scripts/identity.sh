@@ -13,6 +13,6 @@ printf '[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=B
 password=$(/usr/bin/openssl rand -hex 16)
 printf '%s' "$password" > "$tmp/password"
 /usr/bin/openssl pkcs12 -export -name Bloodfin -inkey "$tmp/key" -in "$tmp/cert" -out "$tmp/p12" -passout "file:$tmp/password"
-security import "$tmp/p12" -f pkcs12 -P "$password" -T /usr/bin/codesign >/dev/null
 cp "$tmp/p12" "$backup"
+security import "$tmp/p12" -f pkcs12 -P "$password" -T /usr/bin/codesign >/dev/null || { rm -f "$backup"; exit 1; }
 echo "The certificate is in the Keychain, a backup in $backup. The password of the backup, to be kept elsewhere: $password"

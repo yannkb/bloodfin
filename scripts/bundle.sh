@@ -16,6 +16,8 @@ blood build --release -o "$app/Contents/MacOS/bloodfin"
 # mpv and what it needs come with the app, each with its licence.
 ditto mpv/lib "$app/Contents/Frameworks"
 ditto mpv/licences "$app/Contents/Resources/Licences"
+ditto licences "$app/Contents/Resources/Licences"
+cp LICENSE "$app/Contents/Resources/Licences/bloodfin LICENSE"
 rm "$app/Contents/Frameworks/libmpv.dylib"
 built=$(otool -L "$app/Contents/MacOS/bloodfin" | sed -n 's|^[[:space:]]*\(/.*/libmpv\.[0-9]*\.dylib\) (.*|\1|p')
 install_name_tool -change "$built" "@executable_path/../Frameworks/$(basename "$built")" "$app/Contents/MacOS/bloodfin"
