@@ -10,6 +10,7 @@ recipes and all sources they name in one file, to be offered beside the app as t
 What is built here finds libmpv by its full path, so that tests run from anywhere. scripts/bundle.sh gives the app its own."""
 import hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, urllib.request
 MACOS = "arm64_sequoia"
+BUILT_IN = ["fast_float"]  # no library of its own: compiled into libplacebo
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 here, lock = f"{root}/mpv", f"{root}/scripts/mpv.lock"
 
@@ -71,6 +72,8 @@ def assemble(find):
         run("codesign", "--force", "--sign", "-", path)
         return library
     os.symlink(take("mpv", "libmpv.dylib"), f"{here}/lib/libmpv.dylib")
+    libraries_from = len(packages)
+    for name in BUILT_IN: used[name] = find(name)
     for path in done.values():
         for p in needs(path)[1:]:
             if not is_system(p) and not (p.startswith("@loader_path/") and os.path.exists(f"{here}/lib/{os.path.basename(p)}")): raise SystemExit(f"{path} still needs {p}")
@@ -82,7 +85,7 @@ def assemble(find):
                 "Where each release can be downloaded, https://github.com/yannkb/bloodfin/releases, there are also Bloodfin's own source\n"
                 "and one file with the sources of all that is named here. The recipe by which each was built, with where its source is from:\n\n")
         for name, (version, _, where) in sorted(used.items()): f.write(f"{name} {version}: https://github.com/Homebrew/homebrew-core/blob/{where}\n")
-    return used, sum(os.path.getsize(p) for p in done.values()), len(done)
+    return used, libraries_from, sum(os.path.getsize(p) for p in done.values()), len(done)
 
 def recipe(where): return get(f"https://raw.githubusercontent.com/Homebrew/homebrew-core/{where}").decode()
 
@@ -90,7 +93,7 @@ def newest(name):
     d = json.loads(get(f"https://formulae.brew.sh/api/formula/{name}.json"))
     v = d["versions"]["stable"] + (f"_{d['revision']}" if d["revision"] else "")
     files = d["bottle"]["stable"]["files"]
-    sha, path = files[MACOS]["sha256"], d["ruby_source_path"]
+    sha, path = (files.get(MACOS) or files["all"])["sha256"], d["ruby_source_path"]
     if sha in recipe(f"{d['tap_git_head']}/{path}"): return v, sha, f"{d['tap_git_head']}/{path}"
     for c in json.loads(get(f"https://api.github.com/repos/Homebrew/homebrew-core/commits?path={path}&per_page=30")):
         if sha in recipe(f"{c['sha']}/{path}"): return v, sha, f"{c['sha']}/{path}"
@@ -111,6 +114,11 @@ def sources(known, out):
             named = re.findall(r'\burl "(https://(?:github\.com|code\.videolan\.org)/[^"]+?)(?:\.git)?",\s*(?:tag:\s*"[^"]+",\s*)?revision:\s*"([0-9a-f]{40})"', text)
             first = re.search(r'\burl "([^"]+)"', text)[1]
             if first.removesuffix(".git") not in [u for u, _ in found + named]: raise SystemExit(f"{name}: no checksum for its source, {first}")
+            # A patch is an address as above, a file beside the recipes, or stands at the end of the recipe itself.
+            files = re.findall(r'^\s*file "(Patches/[^"]+)"', text, re.M)
+            for block in re.findall(r"(?ms)^( *patch\b[^\n]*\bdo$.*?^ *end$)", text):
+                if not re.search(r'^\s*file "Patches/', block, re.M) and not any(f'"{u}"' in block for u, _ in found): raise SystemExit(f"{name}: a patch whose source isn't clear:\n{block}")
+            for f in files: add(f"{name}/{os.path.basename(f)}", get(f"https://raw.githubusercontent.com/Homebrew/homebrew-core/{where.split('/')[0]}/{f}")); count += 1
             for u, s in found:
                 data = get(u, **{"User-Agent": "curl/8"})
                 if hashlib.sha256(data).hexdigest() != s: raise SystemExit(f"{u}: wrong checksum")
@@ -130,10 +138,10 @@ def main():
     else:
         if os.path.exists(f"{here}/made") and open(f"{here}/made").read() == mark(): return
         find = known.__getitem__
-    used, size, count = assemble(find)
+    used, packages, size, count = assemble(find)
     if update:
         with open(lock, "w") as f: f.writelines(f"{n} {v} {s} {w}\n" for n, (v, s, w) in sorted(used.items()))
     with open(f"{here}/made", "w") as f: f.write(mark())
-    print(f"mpv {used['mpv'][0]}: {count} libraries from {len(used)} packages, {size / 1e6:.1f} MB")
+    print(f"mpv {used['mpv'][0]}: {count} libraries from {packages} packages, {size / 1e6:.1f} MB")
 
 main()
