@@ -58,6 +58,32 @@ interface is drawn only when something in it changes, so a film doesn't redraw t
 as they are; the server converts only what is above the quality limit, and Dolby Vision profile 5, whose colours mpv gets
 wrong (a server that converts in hardware needs tone mapping on).
 
+## Next to the official client
+
+Measured on 29/12/2026 with Bloodfin 0.5.0 and the official client for the Mac, in its latest stable version (Jellyfin Media
+Player 1.12.0) and its latest preview (Jellyfin Desktop 2.1.0-pre2).
+
+| | Bloodfin | Official, stable | Official, preview |
+| --- | --- | --- | --- |
+| Window on the screen | 0.3 s | 0.9 s | 0.7 s |
+| Data of the home page loaded | 0.5 s | 3.5 s | 3.5 s |
+| From the click on Play to the first picture | 0.4 s | 0.4 s | 0.3 to 0.5 s |
+| Memory on the home page | 136 MB | 396 MB | 485 MB |
+| Memory with a 4K film | 627 MB | 998 MB | 1120 MB |
+| CPU with a 1080p film: the app, with macOS's share | 18 %, 52 % | 31 %, 58 % | 30 %, 62 % |
+| CPU with a 4K film | 20 %, 54 % | 39 %, 64 % | 38 %, 61 % |
+| CPU with a 4K film behind another window | 6 %, 27 % | 11 %, 28 % | 12 %, 30 % |
+| Size of the app | 70 MB | 459 MB | 744 MB |
+
+- CPU is in percent of one core. macOS's share is what its video decoder and its window server take meanwhile, the rest of the
+  screen included. Bloodfin leaves more of the work to them, so its lead is smaller once they count.
+- All three start a film about equally fast: a second series put them in another order.
+- Bloodfin takes up to 0.5 s more to draw the home page once its data is there. That wasn't measured for the official client.
+- How: MacBook Air M1 with 8 GB, macOS 27.3.1, a Jellyfin 12.4.0 server on the same Mac, default settings, windows of 1240 x 800
+  points, one app at a time and in turns, already signed in. Medians of 4 to 10 runs. All played the original files with mpv:
+  1080p HEVC at 3 Mbit/s and 4K HEVC 10 bit at 20 Mbit/s, both made for the test. Other films, Macs and networks give other
+  numbers.
+
 ## Install
 
 For a Mac with Apple silicon and macOS 15 or later.
