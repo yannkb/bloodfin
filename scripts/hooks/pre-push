@@ -1,0 +1,16 @@
+#!/bin/sh
+# A fix comes with a test that fails without it. One that can't have a test says why, on a line of its own: "No-test: reason".
+# Looks at each commit that no remote has yet. Turned on once per clone: git config core.hooksPath scripts/hooks
+set -eu
+none=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
+commits=$(while read -r _ sha _ _; do [ "$sha" = "$none" ] || git rev-list --no-merges "$sha" --not --remotes; done | sort -u)
+bad=0
+for c in $commits; do
+    git log -1 --format=%s "$c" | grep -Eiq '^fix(\([^)]*\))?!?:' || continue
+    if git log -1 --format=%B "$c" | grep -Eq '^No-test: *[^ ]'; then continue; fi
+    # A test that only moved, or was removed, doesn't count.
+    if git diff-tree --root --no-commit-id --name-only -r -M --diff-filter=AM "$c" | grep -q '_tests\.blood"\{0,1\}$'; then continue; fi
+    git log -1 --format='pre-push: no test in %h %s' "$c" >&2
+    bad=1
+done
+[ $bad = 0 ] || { echo 'pre-push: nothing was pushed. Add to each a test (*_tests.blood) that fails without it, or a line "No-test: reason".' >&2; exit 1; }

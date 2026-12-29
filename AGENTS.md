@@ -8,7 +8,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - Each task has a branch of its own from `dev`, `feat/…` or `fix/…`, in a worktree of its own: several sessions work here at once.
   Merge it into `dev` once `blood check` and `blood test` pass on both together, then delete it.
 - Versions: `feat` raises the middle number, `fix` and `perf` the last. `scripts/release.sh X.Y.Z` sets them; don't edit them by hand.
-- `scripts/release.sh` refuses a commit that `prove.sh` of the test bench hasn't passed: any commit after the proof needs a new one.
+- `scripts/release.sh` refuses a commit that `prove.py` of the test bench hasn't passed: any commit after the proof needs a new one.
 - After cloning: `git config core.hooksPath scripts/hooks`.
 - Pushing `main` or a tag, and publishing a release, need the owner's go each time.
 
@@ -25,7 +25,7 @@ When they conflict: playing reliably, then speed and lightness, then new feature
 - Play files as they are. The server converts only what mpv can't show right, or what is above the quality limit.
 - Native only: no web view. The interface is drawn only when something in it changes.
 - `src/state` and `src/play` decide without any I/O; `src/io` acts.
-- A fix comes with a test that fails without it. The commit hook wants a changed `*_tests.blood`, or a line `No-test: reason`.
+- A fix comes with a test that fails without it. The push hook wants a changed `*_tests.blood` in its commit, or a line `No-test: reason`.
 - The app offers, the viewer decides. What skips, opens or changes a film by itself is a setting, off or on "Ask" by default (`8983fa9`, `89c7e9a`). Exception: the next episode plays by itself. Showing a file right needs no setting.
 - Support stable Jellyfin versions only. Decided against (28/12/2026): workarounds for bugs in preview versions.
 - Decided against: HDR output, a Homebrew cask, an LG TV version. For now also an iPhone version, as there is no free way to publish it (28/12/2026).

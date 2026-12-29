@@ -15,7 +15,7 @@ security find-identity -p codesigning | grep -q 'CC81C7E80D6943C9671F1E711401647
 [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed"
 git merge-base --is-ancestor main dev || fail "main has commits that dev lacks: merge it into dev first"
 proof="$(git rev-parse --git-common-dir)/bench/$(git rev-parse HEAD)"
-[ -s "$proof" ] || fail "no proof that the scenarios and speed goals pass on $(git rev-parse --short HEAD): run prove.sh of the test bench first"
+grep -qs "^$(git rev-parse HEAD) " "$proof" || fail "no proof that the scenarios and speed goals pass on $(git rev-parse --short HEAD): run prove.py of the test bench first"
 cat "$proof"
 last=$(git tag --list 'v*' --sort=-v:refname | head -1)
 if [ -n "$last" ]; then
