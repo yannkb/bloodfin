@@ -8,6 +8,13 @@ fn opened(s: State) -> u64 {
     n
 }
 
+/// How often pictures that failed were to be asked for again.
+fn retried(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .RetryPictures { n += 1 } }
+    n
+}
+
 test "a lost connection is opened again, later each time but soon enough" {
     let s = signed_in()
     assert opened(s) == 1
@@ -22,7 +29,7 @@ test "a lost connection is opened again, later each time but soon enough" {
     assert waits == [2, 4, 5, 5, 5, 5, 5, 5] && opened(s) == 9
     // Once it is up again, what changed meanwhile is fetched, and the next loss is a first one.
     line_is_back(mut s)
-    assert s.wire.tries == 0 && s.wire.renew_at.is_some()
+    assert s.wire.tries == 0 && s.wire.renew_at.is_some() && retried(s) == 1
     assert sent(s, "/Sessions/Capabilities/Full").contains("\"SupportsMediaControl\":true")
 }
 
@@ -66,7 +73,7 @@ test "a server that is still starting is left alone until it answers" {
     // One that was there all the time is asked for nothing twice.
     let t = signed_in()
     line_is_back(mut t)
-    assert t.wire.renew_at.is_none() && waiting(t, "/Sessions/Capabilities/Full") == 1
+    assert t.wire.renew_at.is_none() && waiting(t, "/Sessions/Capabilities/Full") == 1 && retried(t) == 0
 }
 
 test "what the line of another account still says isn't for this one" {

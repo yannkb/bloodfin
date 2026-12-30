@@ -1,0 +1,10 @@
+/// What the app does outside itself.
+namespace bloodfin
+
+test "pictures that failed are asked for again at once when the server is back" {
+    let o = Outside {}
+    o.asked.insert("/failed", 30 * SECOND)
+    o.asked.insert("/on-its-way", std.u64.MAX)
+    o.retry_pictures()
+    assert !o.asked.contains("/failed") && o.asked.contains("/on-its-way")
+}
