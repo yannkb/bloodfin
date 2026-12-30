@@ -8,7 +8,7 @@ fn opened(s: State) -> u64 {
     n
 }
 
-test "a lost connection is opened again, later each time" {
+test "a lost connection is opened again, later each time but soon enough" {
     let s = signed_in()
     assert opened(s) == 1
     let waits: Vec<u64> = []
@@ -19,7 +19,7 @@ test "a lost connection is opened again, later each time" {
         s.now = at
         s.tick()
     }
-    assert waits == [2, 4, 8, 16, 32, 60, 60, 60] && opened(s) == 9
+    assert waits == [2, 4, 5, 5, 5, 5, 5, 5] && opened(s) == 9
     // Once it is up again, what changed meanwhile is fetched, and the next loss is a first one.
     line_is_back(mut s)
     assert s.wire.tries == 0 && s.wire.renew_at.is_some()
@@ -41,7 +41,7 @@ test "a server that is still starting is left alone until it answers" {
         s.now = at
         s.tick()
     }
-    assert waits == [2, 4, 6] && waiting(s, "/Sessions/Capabilities/Full") == 0 && waiting(s, "/Users/Me") == 0
+    assert waits == [2, 4, 5] && waiting(s, "/Sessions/Capabilities/Full") == 0 && waiting(s, "/Users/Me") == 0
     // The connection broke meanwhile. An answer to an older question says nothing about the new one.
     let early = s.clone()
     let _ = s.on_wire(0, [])
