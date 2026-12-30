@@ -164,6 +164,42 @@ test "what was watched elsewhere shows here" {
     assert s.wire.renew_at.is_none()
 }
 
+/// The news about many titles, within a count of steps that going over the list once for each of them breaks many times over.
+@budget(max_steps: 2000000)
+fn seen_within(mut s: State, move all: Vec<Seen>) { s.on_seen(all) }
+
+test "news about many titles goes over what shows once" {
+    let s = in_a_list()
+    s.pages[1].items = [film("f$n") for n in 0u64..1000]
+    seen_within(mut s, [Seen { item_id: "f$n", played: true } for n in 600u64..900])
+    assert [i.id.clone() for i in s.pages[1].items if i.user_data.played] == ["f$n" for n in 600u64..900] && s.wire.renew_at.is_some()
+}
+
+/// News that this title was seen. True when the shelves are to be fetched again for it.
+fn renews(mut s: State, id: str) -> bool {
+    s.wire.renew_at = .None
+    s.on_seen([Seen { item_id: id.clone(), played: true }])
+    s.wire.renew_at.is_some()
+}
+
+test "every copy is put right, also behind one that is up to date" {
+    let s = in_a_list()
+    let done = film("m")
+    done.user_data.played = true
+    s.home.shelves = [Shelf { key: "a", items: [film("m")] }]
+    s.pages[1].items = [move done]
+    assert renews(mut s, "m") && s.home.shelves[0].items[0].user_data.played
+    assert !renews(mut s, "m")
+    // One the app has nowhere may be new to a shelf. One that only the cast of a title has is looked up there.
+    assert renews(mut s, "new")
+    let who = Item { id: "p", name: "Somebody", kind: "Person", user_data: UserData { played: true } }
+    s.pages[1].people = [move who]
+    assert !renews(mut s, "p")
+    // What plays here keeps its own word, and the shelves are fetched all the same.
+    let t = playing(0)
+    assert renews(mut t, "m") && !t.player.item.user_data.played
+}
+
 test "another device controls what plays here, if it may" {
     let s = playing(0)
     hears(mut s, "{\"MessageType\":\"Playstate\",\"Data\":{\"Command\":\"Pause\"}}")

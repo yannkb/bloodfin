@@ -471,29 +471,34 @@ pub fn Search.found(x: Search, kind: str) -> Vec<Item> {
 
 // ---------------------------------------------------------------- watched and favourite
 
-/// Changes an item wherever it shows, ahead of the server's answer.
-fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
+/// Goes over every item that shows what a user has seen of it, once.
+fn State.every_copy(mut s: State, change: |mut Item| -> ()) {
     for p in mut s.pages {
-        if p.item.id == id { change(mut p.item.user_data) }
-        if p.main.id == id { change(mut p.main.user_data) }
-        for i in mut p.items { if i.id == id { change(mut i.user_data) } }
-        for i in mut p.episodes { if i.id == id { change(mut i.user_data) } }
-        for x in mut p.shelves { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-        for x in mut p.groups { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-        for i in mut p.guide.channels { if i.id == id { change(mut i.user_data) } }
+        change(mut p.item)
+        change(mut p.main)
+        for i in mut p.items { change(mut i) }
+        for i in mut p.episodes { change(mut i) }
+        for x in mut p.shelves { for i in mut x.items { change(mut i) } }
+        for x in mut p.groups { for i in mut x.items { change(mut i) } }
+        for i in mut p.guide.channels { change(mut i) }
     }
-    for x in mut s.home.shelves { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-    for x in mut s.search.shelves { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-    for i in mut s.photos.items { if i.id == id { change(mut i.user_data) } }
-    for i in mut s.queue.items { if i.id == id { change(mut i.user_data) } }
-    for i in mut s.remote.queue.items { if i.id == id { change(mut i.user_data) } }
-    if s.player.item.id == id { change(mut s.player.item.user_data) }
-    if s.remote.player.item.id == id { change(mut s.remote.player.item.user_data) }
-    if s.title_menu is .Some(m) && m.item.id == id {
+    for x in mut s.home.shelves { for i in mut x.items { change(mut i) } }
+    for x in mut s.search.shelves { for i in mut x.items { change(mut i) } }
+    for i in mut s.photos.items { change(mut i) }
+    for i in mut s.queue.items { change(mut i) }
+    for i in mut s.remote.queue.items { change(mut i) }
+    change(mut s.player.item)
+    change(mut s.remote.player.item)
+    if s.title_menu is .Some(m) {
         let next = m.clone()
-        change(mut next.item.user_data)
+        change(mut next.item)
         s.title_menu = .Some(move next)
     }
+}
+
+/// Changes an item wherever it shows, ahead of the server's answer.
+fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
+    s.every_copy { mut i => if i.id == id { change(mut i.user_data) } }
 }
 
 /// Sends a mark, once the one before it about the same is answered: side by side they might reach the server the other way round.
