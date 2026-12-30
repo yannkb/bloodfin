@@ -450,6 +450,22 @@ test "a list that has only one title left isn't mixed" {
     assert answer(mut t, "/Items/m/Intros", 200, list_json([trailer("t1")], 1)) && t.player.item.id == "t1" && !t.is_shuffled()
 }
 
+test "an album is asked for its own songs, not for all there is below it" {
+    let s = signed_in()
+    s.home.shelves = [Shelf { key: "x", items: [Item { id: "r", name: "Record", kind: "MusicAlbum" }, Item { id: "a", name: "Band", kind: "MusicArtist" }, Item { id: "l", name: "Films", kind: "CollectionFolder" }] }]
+    // To the server the songs in its disc folders are its own too. Asked recursively, it lists the folders as well.
+    for how in [Purpose.All, .Shuffled, .Next, .Last, .Download] {
+        act(mut s, .PlayAs { id: "r", how })
+        assert sent(s, "parentId=r").contains("&recursive=false&")
+    }
+    act(mut s, .PlayAs { id: "a", how: .All })
+    assert sent(s, "artistIds=a").contains("&recursive=true&")
+    act(mut s, .PlayAs { id: "l", how: .All })
+    assert sent(s, "parentId=l").contains("&recursive=true&")
+    act(mut s, .Open("r"))
+    assert sent(s, "parentId=r&").contains("&recursive=false&sortBy=ParentIndexNumber")
+}
+
 test "an album played in any order can go back to its own" {
     let s = signed_in()
     s.home.shelves = [Shelf { key: "x", items: [Item { id: "r", name: "Record", kind: "MusicAlbum" }, Item { id: "l", name: "Films", kind: "CollectionFolder" }] }]
