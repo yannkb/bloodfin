@@ -103,6 +103,22 @@ pub struct Outside {
     on_top: bool = false
 }
 
+/// The state the app starts with. It has the time at once: `enter` builds the first requests before the first turn.
+pub fn State.at_start(move prefs: Prefs) -> State needs { std.sys.Clock } {
+    // Without `now` a notice would be over before it shows.
+    let s = State { now: std.perf.now_ns(), prefs: move prefs }
+    s.read_clock()
+    s
+}
+
+/// The time of day, and what local time adds to it.
+fn State.read_clock(mut s: State) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    s.zone = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
+    s.minutes = ((wall.ns / 1000000000 + s.zone) / 60 % 1440).to_u64()
+    s.wall = wall.ns / 1000000000
+}
+
 /// One turn. `want` is what the last frame drawn left behind. False once the app should end.
 pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Wants) -> bool needs { ui.WindowHost, Native, ui.desktop.CredentialHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock } {
     o.turns += 1
@@ -169,17 +185,14 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
 /// Reads what only the window knows: its size, the pointer, and where the long list is.
 fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, Native, std.sys.Clock } {
     let changed = false
-    let wall = std.sys.Clock.wall()
-    let zone = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
-    s.minutes = ((wall.ns / 1000000000 + zone) / 60 % 1440).to_u64()
-    s.wall = wall.ns / 1000000000
-    if s.wall / 3600 != o.hour || zone != s.zone {
+    let zone = s.zone
+    s.read_clock()
+    if s.wall / 3600 != o.hour || s.zone != zone {
         o.hour = s.wall / 3600
-        let (at, then) = next_shift(s.wall, zone)
+        let (at, then) = next_shift(s.wall, s.zone)
         s.shift_at = at
         s.shift_zone = then
     }
-    s.zone = zone
     s.has_sheet = Native.has_sheet(r.window_handle(ui.app.MAIN)) != 0
     let away = Native.is_away() != 0
     s.look_small(away, away && s.shrinks_by_itself() && Native.is_covered(r.window_handle(ui.app.MAIN)) != 0, o.small != 0)
