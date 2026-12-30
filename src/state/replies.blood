@@ -220,6 +220,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Search { text, path }, UNREADABLE, problem(UNREADABLE)); return }
             s.on_search(text, path, r.items.clone())
         }
+        .Outrun(_) => {}
         .Marked { path, before, on } => { s.back_to_start(before, on); s.next_mark(path); s.after_mark() }
         .Me => if decoded<User>(body) is .Some(u) { s.me = u.clone() }
         .Wishes => if decoded<std.json.Value>(body) is .Some(v) {
@@ -363,6 +364,6 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         .Found(page) | .Spoken(page) => if s.page_index(page) is .Some(ix) { s.pages[ix].asked_found = false }
         .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) => if status < 0 || status == 503 { s.player.missed = true }
         // Extras: the page works without them.
-        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Me | .Wishes | .People | .Greeting | .Ignored => {}
+        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Me | .Wishes | .People | .Greeting | .Outrun(_) | .Ignored => {}
     }
 }

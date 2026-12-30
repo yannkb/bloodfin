@@ -435,7 +435,7 @@ fn State.reload(mut s: State) {
 /// Asks for what the search box says. Only the newest question matters.
 fn State.ask_search(mut s: State) {
     s.search.ask_at = .None
-    s.forget { _, t => t is .Search { .. } }
+    s.outrun_searches()
     s.search.fresh = []
     for p in mut s.pages { if p.kind == .Search { p.error = "" } }
     let text = s.search.text.trim()
@@ -446,6 +446,20 @@ fn State.ask_search(mut s: State) {
     }
     for path in ["/Items", "/Artists", "/Persons"] { s.send(.Search { text: text.clone(), path: path.clone() }, Request.search(s.uid(), text, path)) }
 }
+
+/// Calling off a request closes its connection, so that the next one has to open another, and the server works out
+/// the answer all the same. So at each place the oldest one under way runs to its end. The others are called off:
+/// no queue builds up, and connections stay free.
+fn State.outrun_searches(mut s: State) {
+    for path in ["/Items", "/Artists", "/Persons"] {
+        let oldest = std.u64.MAX
+        s.tags.for_each { id, t => if id < oldest && t.looks_at(path) { oldest = id } }
+        s.forget { id, t => id != oldest && t.looks_at(path) }
+        if oldest != std.u64.MAX { s.tags.insert(oldest, .Outrun(path.clone())) }
+    }
+}
+
+fn Tag.looks_at(t: Tag, place: str) -> bool { match t { .Search { path, .. } => path == place, .Outrun(path) => path == place, _ => false } }
 
 fn State.on_search(mut s: State, text: str, path: str, move found: Vec<Item>) {
     // Titles make the old results go. Artists and people join in, whenever they come, but not those of another question.

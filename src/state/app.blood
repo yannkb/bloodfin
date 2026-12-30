@@ -264,6 +264,8 @@ pub enum Tag {
     SeriesNext(u64)
     /// What was found for a text at one of the places to look.
     Search { text: str, path: str }
+    /// A search at this place that newer text has overtaken. Whatever it finds is dropped.
+    Outrun(str)
     /// Played or favourite was set, by the request to `path`. `before` are the last words that are older; see `back_to_start`.
     Marked { path: str, before: Vec<str>, on: bool }
     Playback(u64)
