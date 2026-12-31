@@ -258,6 +258,12 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .PartyTitles(ids) => if s.party.is_on() { s.on_party_titles(ids, body) }
         .Clock(sent) => if s.party.is_on() { s.on_clock_said(sent, body) }
         .Playing(item) => s.on_playing(item, body)
+        .Onward(series) => {
+            if s.starts != id { return }
+            let .Some(all) = titles_in(body) else { s.on_failure(id, .Onward(series), UNREADABLE, problem(UNREADABLE)); return }
+            // One that was watched to its end starts anew.
+            if all.is_empty() { s.play_all(Item { id: series.clone(), kind: "Series" }) } else { s.play_one(all[0].clone(), true) }
+        }
         .Gathered(how) => {
             if how.starts() && s.starts != id { return }
             let .Some(all) = titles_in(body) else { s.on_failure(id, .Gathered(how), UNREADABLE, problem(UNREADABLE)); return }
@@ -357,6 +363,7 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         .Awake => s.on_awake(id, status)
         // Something else was started since.
         .Gathered(how) => if !how.starts() || s.starts == id { s.toast(why) }
+        .Onward(_) => if s.starts == id { s.toast(why) }
         .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) | .Listings(_) => s.toast(why)
         .PeerQueue => s.on_no_peer_queue(id)
         // Opened again, the menu asks once more.

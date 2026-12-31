@@ -262,6 +262,8 @@ pub enum Tag {
     Seasons(u64)
     Episodes { page: u64, season: str }
     SeriesNext(u64)
+    /// The episode to go on with in this series, to play it.
+    Onward(str)
     /// What was found for a text at one of the places to look.
     Search { text: str, path: str }
     /// Played or favourite was set, by the request to `path`. `before` are the last words that are older; see `back_to_start`.

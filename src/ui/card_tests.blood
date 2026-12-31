@@ -44,7 +44,7 @@ test "a card's buttons keep clear of the line that says how far it got" {
         for (ticks, room) in [(0i64, 7.0f32), (30000000000, 18.0)] {
             let s = home_with(movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false}"))
             let title = s.home.shelves[0].items[0].spoken(["Movie m"])
-            let (at, _) = over_card(move s, title, ["More about Movie m", "Mark Movie m as watched"], "")
+            let (at, _) = over_card(move s, title, ["More, Movie m", "Mark as watched, Movie m"], "")
             let .Some(card) = at[0] else { assert false; return }
             let .Some(menu) = at[1] else { assert false; return }
             let .Some(mark) = at[2] else { assert false; return }
@@ -58,14 +58,101 @@ test "a card's buttons keep clear of the line that says how far it got" {
 test "a click on a card's tick marks it as watched and opens nothing" {
     provide { ui.WindowHost } {
         let s = home_with(movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":0,\"Played\":false}"))
-        let (_, then) = over_card(move s, "Movie m", [], "Mark Movie m as watched")
+        let (_, then) = over_card(move s, "Movie m", [], "Mark as watched, Movie m")
         assert then.home.shelves[0].items[0].user_data.played && then.pages.len() == 1 && waiting(then, "/UserPlayedItems/m") == 1
-        let (_, back) = over_card(move then, "Movie m, watched", [], "Mark Movie m as unwatched")
+        let (_, back) = over_card(move then, "Movie m, watched", [], "Mark as unwatched, Movie m")
         assert !back.home.shelves[0].items[0].user_data.played
     }
 }
 
-test "only what can be watched offers the tick on its card" {
-    for kind in ["Movie", "Episode", "Series", "Season", "BoxSet", "Book", "Recording", "Video"] { assert Item { id: "x", kind: kind.clone() }.marks_on_card() }
-    for kind in ["Audio", "MusicAlbum", "MusicArtist", "MusicGenre", "Playlist", "Person", "Photo", "PhotoAlbum", "TvChannel", "Program", "Genre", "Studio", "Folder", "UserView"] { assert !Item { id: "x", kind: kind.clone() }.marks_on_card() }
+/// What a title offers first, its own quick action and its heart, as `Play|Mark as watched|Add to favorites`.
+fn offered(s: State, i: Item) -> str {
+    let (first, heart) = s.quick_actions(i)
+    std.text.join([if c is .Some(x) { x.label.clone() } else { "" } for c in [s.main_action(i), first, heart]], "|")
+}
+
+test "every kind of title offers what it is about, in the same places" {
+    let idle = signed_in()
+    let plays = playing(0)
+    let watched = "|Mark as watched|Add to favorites"
+    for kind in ["Movie", "Episode", "Video", "MusicVideo", "Recording", "Series", "Season", "BoxSet"] { for s in [idle.clone(), plays.clone()] { assert offered(s, Item { id: "x", kind: kind.clone() }) == "Play$watched" } }
+    for kind in ["Audio", "AudioBook", "MusicAlbum", "MusicArtist", "MusicGenre", "Playlist"] {
+        let i = Item { id: "x", kind: kind.clone() }
+        // With nothing on, the last place is the first.
+        assert offered(idle, i) == "Play||Add to favorites" && offered(plays, i) == "Play|Play last|Add to favorites"
+    }
+    for (kind, all) in [("Book", watched), ("TvChannel", "Watch||Add to favorites"), ("Person", "||Add to favorites"), ("Photo", "||Add to favorites"), ("PhotoAlbum", "Slideshow||Add to favorites")] { assert offered(plays, Item { id: "x", kind: kind.clone() }) == all }
+    for kind in ["Genre", "Studio", "Folder", "UserView", "CollectionFolder"] { assert offered(plays, Item { id: "x", kind: kind.clone() }) == "||" && !Item { id: "x", kind: kind.clone() }.has_menu() }
+    let i = Item { id: "x", kind: "Movie" }
+    i.user_data.played = true
+    i.user_data.is_favorite = true
+    assert offered(idle, i) == "Play|Mark as unwatched|Remove from favorites"
+}
+
+test "a programme offers to watch it while it is on, and to record it for those who may" {
+    let s = signed_in()
+    s.wall = 1000000
+    let p = Item { id: "p", kind: "Program", channel_id: .Some("c"), start_date: .Some(iso_time(999000)), end_date: .Some(iso_time(1003600)) }
+    s.me.policy.enable_live_tv_management = false
+    assert offered(s, p) == "Watch||"
+    s.me.policy.enable_live_tv_management = true
+    assert offered(s, p) == "Watch|Record|"
+    let later = Item { start_date: .Some(iso_time(1003600)), end_date: .Some(iso_time(1007200)), ..p.clone() }
+    assert offered(s, later) == "|Record|" && offered(s, Item { timer_id: .Some("t"), ..later.clone() }) == "|Don't record it|"
+    // Over, and part of a series: its rest is for the menu.
+    let over = Item { start_date: .Some(iso_time(990000)), end_date: .Some(iso_time(993600)), is_series: .Some(true), ..p.clone() }
+    assert offered(s, over) == "||"
+}
+
+test "a card's buttons touch neither its edge nor its play button, however small it is" {
+    for shape in [Shape.Poster, .Still, .Square] {
+        for w in 760..2600u64 {
+            for card in [cells_across(w.to_f32(), shape).w, shape.shelf_w()] {
+                // Three of 28 points in the corner, above the line that says how far it got, and one of 50 in the middle.
+                let left = card - 7.0 - 3.0 * 28.0 - 2.0 * 6.0
+                let (x, y) = (left + 14.0 - card / 2.0, shape.height(card) / 2.0 - 18.0 - 14.0)
+                assert left >= 7.0 && (x * x + y * y).sqrt() >= 14.0 + 25.0 + 6.0
+            }
+        }
+    }
+}
+
+test "play on a show's card goes on where the viewer is in it" {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json(["{\"Id\":\"s\",\"Name\":\"Show\",\"Type\":\"Series\"}", movie_json("m", "")], 2))
+    act(mut s, .Play { id: "s", resume: true })
+    assert !s.player.is_open() && waiting(s, "seriesId=s") == 1
+    let t = s.clone()
+    assert answer(mut s, "seriesId=s", 200, list_json([episode_json(4, 6000000000)], 1))
+    assert s.player.is_open() && s.player.item.id == "e4" && s.starts == 0
+    // Watched to its end: from the first again.
+    let anew = t.clone()
+    assert answer(mut anew, "seriesId=s", 200, list_json([], 0))
+    assert !anew.player.is_open() && waiting(anew, "parentId=s") == 1
+    // Something else was started while the server looked.
+    let late = t.clone()
+    act(mut late, .Play { id: "m", resume: true })
+    assert answer(mut late, "seriesId=s", 200, list_json([episode_json(4, 0)], 1))
+    assert late.player.item.id == "m"
+    assert answer(mut t, "seriesId=s", 500, "")
+    assert !t.player.is_open() && t.toasts.len() == 1
+}
+
+test "the cast of a title has no heart, as nobody knows whether it is set" {
+    let s = signed_in()
+    let who = Item { id: "x", name: "Ann", kind: "Person" }
+    assert offered(s, who) == "||Add to favorites"
+    act(mut s, .OpenNamed { id: "m", name: "Movie m", kind: "Movie" })
+    s.pages[s.top()].people = [who.clone()]
+    assert offered(s, who) == "||" && offered(s, Item { id: "y", kind: "Person" }) == "||Add to favorites"
+}
+
+test "a row still says what nobody may change from it" {
+    let s = signed_in()
+    let p = Item { id: "p", kind: "Program", timer_id: .Some("t") }
+    assert offered(s, p) == "||" && p.sign_at_rest() == "record.circle.fill"
+    let a = Item { id: "a", kind: "MusicAlbum" }
+    assert a.sign_at_rest() == ""
+    a.user_data.played = true
+    assert a.sign_at_rest() == "checkmark.circle.fill" && Item { kind: "Audio", ..a.clone() }.sign_at_rest() == ""
 }

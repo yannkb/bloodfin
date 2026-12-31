@@ -381,8 +381,8 @@ fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w
             if s.is_picking() {
                 if i.can_pick() { v.row("pick-corner", ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.all(7.0) }) { mut v => pick_mark(mut v, s.has_pick(i.id), 24.0) } }
             } else {
-                if over && i.plays_from_card() { play_overlay(mut v, i) }
-                if over && i.has_menu() { card_buttons(mut v, i, w, h) }
+                if over && s.main_action(i) is .Some(c) { play_overlay(mut v, c, i.name) }
+                if over && i.has_menu() { card_buttons(mut v, s, i, w, h) }
             }
         }
         v.col("words", ui.Box { gap: 0.0 }) { mut v =>
@@ -392,42 +392,61 @@ fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w
     }
 }
 
-/// Whether pointing at its card offers to play it.
-fn Item.plays_from_card(i: Item) -> bool { i.is_playable() || i.is("MusicAlbum") || i.is("Playlist") || i.is("MusicArtist") || i.is("BoxSet") }
-
 fn Item.has_menu(i: Item) -> bool { match i.kind { "Genre" | "Studio" | "Folder" | "UserView" | "CollectionFolder" | "ManualPlaylistsFolder" => false, _ => true } }
 
-/// Whether its card offers to mark it as watched.
-fn Item.marks_on_card(i: Item) -> bool { (i.is_playable() || i.is_list() || i.is("Book")) && i.can_be_seen() && !i.is("MusicGenre") }
-
-/// In the lower corner of a title's picture, clear of the line that says how far it got: marks it as watched, and opens its menu.
-fn card_buttons(mut v: ui.View<Msg>, i: Item, w: f32, h: f32) {
+/// In the lower corner of a title's picture, clear of the line that says how far it got: its quick actions and its menu.
+fn card_buttons(mut v: ui.View<Msg>, s: State, i: Item, w: f32, h: f32) {
     let under: f32 = if i.progress() > 0.0 { 8.0 + PROGRESS_H + 6.0 } else { 7.0 }
+    let (first, heart) = s.quick_actions(i)
     v.row("menu-corner", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 6.0, align: .End, justify: .End, pad: ui.Insets { left: 7.0, right: 7.0, top: 7.0, bottom: under } }) { mut v =>
-        if i.marks_on_card() {
-            let seen = i.user_data.played
-            card_button(mut v, "seen", if seen { "checkmark" } else { "checkmark.circle" }, if seen { "Mark ${i.name} as unwatched" } else { "Mark ${i.name} as watched" }, seen, .SetPlayed { id: i.id.clone(), on: !seen })
+        if first is .Some(c) { card_button(mut v, "first", c, i.name) }
+        if heart is .Some(c) { card_button(mut v, "heart", c, i.name) }
+        card_button(mut v, "disc", pictured("ellipsis", "More", .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }), i.name)
+    }
+}
+
+fn card_button(mut v: ui.View<Msg>, key: str, c: Choice, name: str) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let id = v.scope_id().child("hit")
+        let st = v.style(ui.Style { bg: .Some(if c.on { ink(ACCENT) } else { veil(0x000000, 0.62) }), hover_bg: .Some(ink(if c.on { ACCENT_HOVER } else { ACCENT })), pressed_bg: .Some(ink(ACCENT_HOVER)), corners: .Circle, fade_enter: true })
+        v.col("hit", ui.Box { style: st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(c.msg.clone())
+            v.describe(0, "${c.label}, $name")
+            icon(mut v, "icon", c.symbol, if c.symbol == "ellipsis" { 13.0 } else { 15.0 }, 0xffffff)
         }
-        card_button(mut v, "disc", "ellipsis", "More about ${i.name}", false, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })
+        if v.is_hovered(id) { tooltip(mut v, c.label, IconLook { side: 28.0 }) }
     }
 }
 
-fn card_button(mut v: ui.View<Msg>, key: str, symbol: str, help: str, on: bool, move msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(if on { ink(ACCENT) } else { veil(0x000000, 0.62) }), hover_bg: .Some(ink(if on { ACCENT_HOVER } else { ACCENT })), pressed_bg: .Some(ink(ACCENT_HOVER)), corners: .Circle, fade_enter: true })
-    v.col(key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-        v.on_click(move msg)
-        v.describe(0, help)
-        icon(mut v, "icon", symbol, if symbol == "checkmark.circle" { 16.0 } else { 13.0 }, 0xffffff)
+/// The same at the end of a row, from its first quick action to its heart. Without the pointer only what is set shows. The places
+/// are kept free, so nothing moves when it comes.
+fn row_buttons(mut v: ui.View<Msg>, s: State, i: Item, over: bool) {
+    let (first, heart) = s.quick_actions(i)
+    let says = i.sign_at_rest()
+    if first.is_none() && !says.is_empty() { v.col("first", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v => rest_icon(mut v, says) } }
+    else { row_button(mut v, "first", first, over) }
+    row_button(mut v, "heart", heart, over)
+}
+
+fn row_button(mut v: ui.View<Msg>, key: str, what: Option<Choice>, over: bool) {
+    v.col(key, ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+        let .Some(c) = what else { return }
+        if over { icon_button(mut v, "button", c.symbol, c.label, IconLook { side: 28.0, size: 14.0, on: c.on, left: true }, c.msg.clone()) }
+        else if c.on { rest_icon(mut v, c.symbol) }
     }
 }
 
-fn play_overlay(mut v: ui.View<Msg>, i: Item) {
+fn rest_icon(mut v: ui.View<Msg>, symbol: str) { icon(mut v, "icon", symbol, 14.0, if symbol == "checkmark.circle.fill" { MUTED } else { ACCENT }) }
+
+fn row_menu(mut v: ui.View<Msg>, i: Item, over: bool) { row_button(mut v, "more", if i.has_menu() { .Some(pictured("ellipsis", "More", .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })) } else { .None }, over) }
+
+fn play_overlay(mut v: ui.View<Msg>, c: Choice, name: str) {
     v.col("play", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
         let st = v.style(ui.Style { bg: .Some(veil(0x000000, 0.62)), hover_bg: .Some(ink(ACCENT)), pressed_bg: .Some(ink(ACCENT_HOVER)), corners: .Circle, fade_enter: true })
         v.col("disc", ui.Box { style: st, w: .Fixed { pt: 50.0 }, h: .Fixed { pt: 50.0 }, align: .Center, justify: .Center }) { mut v =>
-            v.on_click(.Play { id: i.id.clone(), resume: true })
-            v.describe(0, "Play ${i.name}")
-            icon(mut v, "icon", "play.fill", 20.0, 0xffffff)
+            v.on_click(c.msg.clone())
+            v.describe(0, "${c.label} $name")
+            icon(mut v, "icon", c.symbol, 20.0, 0xffffff)
         }
     }
 }

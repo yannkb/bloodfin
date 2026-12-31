@@ -114,13 +114,13 @@ test "a title removed from the list is no longer opened early" {
 test "playing a series plays what is in it" {
     let s = signed_in()
     s.home.shelves = [Shelf { key: "resume", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
-    act(mut s, .Play { id: "s", resume: true })
+    act(mut s, .PlayAs { id: "s", how: .All })
     assert sent(s, "/Items?").contains("parentId=s") && sent(s, "/Items?").contains("sortBy=ParentIndexNumber")
     assert answer(mut s, "/Items?", 200, list_json([episode_json(1, 0), episode_json(2, 0)], 2))
     assert s.player.item.id == "e1" && s.queue.is_list() && s.player.next.is_some()
     let empty = signed_in()
     empty.home.shelves = [Shelf { key: "resume", items: [Item { id: "s", name: "Show", kind: "Series" }] }]
-    act(mut empty, .Play { id: "s", resume: true })
+    act(mut empty, .PlayAs { id: "s", how: .All })
     assert answer(mut empty, "/Items?", 200, list_json([], 0)) && !empty.player.is_open() && empty.toasts.len() == 1
 }
 

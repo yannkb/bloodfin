@@ -349,7 +349,7 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
         v.stack("top", ui.Box { w: .Fixed { pt: STILL_W }, h: .Fixed { pt: h } }) { mut v =>
             picture_box(mut v, s, mut want, "picture", e.still(), ui.Size { w: STILL_W, h }, 8.0, "tv")
             marks(mut v, e, STILL_W, h)
-            if v.hover_within(id) { play_overlay(mut v, e) }
+            if v.hover_within(id) && s.main_action(e) is .Some(c) { play_overlay(mut v, c, e.name) }
         }
         // Three lines of the plot; the rest is on the episode's own page.
         let clip = v.style(ui.Style { clip_children: true })
@@ -363,8 +363,11 @@ fn episode_row(mut v: ui.View<Msg>, s: State, mut want: Wants, e: Item, here: bo
                 v.col("plot", ui.Box { style: clip, h: .Fixed { pt: 57.0 }, max_w: 760.0 }) { mut v => para(mut v, "text", without_tags(text), 13.0, ui.FACE_REGULAR, MUTED) }
             }
         }
-        let seen = e.user_data.played
-        icon_button(mut v, "seen", if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, IconLook { on: seen, left: true }, .SetPlayed { id: e.id.clone(), on: !seen })
+        let over = v.hover_within(id) && !s.is_picking()
+        v.row("tools", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            row_buttons(mut v, s, e, over)
+            row_menu(mut v, e, over)
+        }
     }
 }
 
