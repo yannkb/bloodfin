@@ -1,0 +1,41 @@
+/// Night sound, and previews from the film itself. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+/// Plays 6 s of a steady tone of `level` through `filter`, and gives its loudest sample of the last seconds, 1.0 being the most.
+fn heard(dir: str, level: str, filter: str) -> f64 needs { Native, std.sys.Clock, std.sys.Fs } {
+    let path = "$dir/$level.wav"
+    let m = Mpv.open_quiet(["ao=pcm", "ao-pcm-file=$path", "audio-format=s16", "vid=no", "af=$filter"])
+    assert m.is_open()
+    m.command(["loadfile", "av://lavfi:aevalsrc=$level*sin(2*PI*440*t)|$level*sin(2*PI*440*t):s=48000:d=6"])
+    let over = false
+    for _ in 0..1000 {
+        while !over && m.next() is .Some(e) { if e is .Ended { .. } { over = true } }
+        if over { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+    }
+    m.close()
+    Native.mpv_finish()
+    assert over
+    let all = (try std.sys.Fs.read(path)).ok() ?? std.Vec.new()
+    // Four bytes for each moment.
+    assert all.len() > 4 * 48000 * 5
+    let most: f64 = 0.0
+    let n = (all.len() - 4 * 48000 * 2) / 2 * 2
+    while n + 1 < all.len() {
+        let x = all[n].to_i32() + all[n + 1].to_i32() * 256
+        most = std.num.max<f64>(most, (if x > 32767 { 65536 - x } else { x }).to_f64() / 32768.0)
+        n += 2
+    }
+    most
+}
+
+test "night sound holds down what is loud and makes nothing louder" {
+    provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        std.test.with_temp_dir("night") { dir =>
+            // A tone at -40 dB, and one at -26 dB as of voices.
+            for (level, was) in [("0.01", 0.01f64), ("0.05", 0.05)] { assert (heard(dir, level, NIGHT) / was - 1.0).abs() < 0.03 }
+            // One at -1 dB loses at least 10 dB.
+            assert heard(dir, "0.9", NIGHT) < 0.28
+        }?
+    }
+}

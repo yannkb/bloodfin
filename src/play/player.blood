@@ -166,7 +166,9 @@ enum Place { Unknown, Asked, Known }
 /// The centre channel, where a film has its voices, over the others. The limiter keeps loud films from clipping, if the
 /// sum comes to it as floats: whole numbers clip before.
 const VOICES: str = "lavfi=[aformat=sample_fmts=dblp,pan=stereo|FL=1.4*FC+0.56*FL+0.56*FLC+0.42*SL+0.42*BL+0.3*BC|FR=1.4*FC+0.56*FR+0.56*FRC+0.42*SR+0.42*BR+0.3*BC,alimiter=limit=0.9:level=0:attack=5:release=50]"
-const NIGHT: str = "format=channels=stereo:format=floatp,lavfi=[dynaudnorm=f=250:g=15:p=0.7:m=6]"
+/// Holds down what is loud and never makes anything louder. Most voices lie below the threshold of -20 dB, and what is above it comes
+/// out at an eighth of the distance; the limiter takes the start of a bang, at -9 dB. `level=0`, or it would fill up the rest.
+const NIGHT: str = "format=channels=stereo:format=floatp,lavfi=[acompressor=threshold=0.1:ratio=8:attack=10:release=400:knee=2:detection=rms:link=maximum,alimiter=limit=0.355:level=0:attack=5:release=100:latency=1]"
 
 /// Keeps mpv from opening the addresses a file names: `access-references` for its own lists, the other for FFmpeg's.
 pub const ONE_FILE: [(str, str); 2] = [("access-references", "no"), ("demuxer-lavf-o", "protocol_whitelist=none")]
