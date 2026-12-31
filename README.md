@@ -105,9 +105,10 @@ scripts/bundle.sh --install    # also replaces /Applications/Bloodfin.app (the o
 scripts/bundle.sh --dmg        # also makes a disk image
 ```
 
-After each rebuild macOS asks once whether the app may read its saved session, because a locally signed
-app counts as a new one. Choose Always Allow, or Deny and sign in again. `scripts/identity.sh BACKUP` ends that: it makes a
-certificate of your own, with which later builds are signed.
+The first start after an update asks for the Keychain password: macOS ties the entry to the very build that made it. Choose
+Always Allow, or Deny and sign in again. `--install` avoids that where it finds an "Apple Development" certificate, which Xcode
+makes for free: from the second such build on, macOS knows the app. `scripts/identity.sh BACKUP` makes the certificate that the
+disk images are signed with.
 
 A server on https needs a certificate from a public authority. With one that is only trusted in your Keychain the pages
 work, but nothing plays: mpv doesn't look there.

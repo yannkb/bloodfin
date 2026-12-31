@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes the certificate that signs Bloodfin, once, in this Mac's Keychain. It is our own, not Apple's: macOS still blocks the
-# first start of a download, but it knows each later build for the same app, so the Keychain doesn't ask again after an update.
-# Keep the file it writes, and its password: with another certificate everyone is asked once more.
+# first start of a download, and the Keychain asks once after each update (tried on 31/12/2026).
+# Keep the file it writes, and its password: it is how a later build shows that it comes from the same hands.
 set -eu
 backup="${1:?where to write the backup, such as ~/bloodfin-signing.p12}"
 if security find-identity -p codesigning | grep -q '"Bloodfin"'; then echo "identity: there is one already" >&2; exit 1; fi
