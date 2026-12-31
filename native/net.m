@@ -268,9 +268,9 @@ void jf_picture_start(uint64_t ident, const uint8_t *url, size_t url_len, const 
     @autoreleasepool {
         setup();
         fetch(ident, request(url, url_len, headers, headers_len, @[ @"https", @"http" ]), ^(NSData *data) {
+            uint32_t ow = w, oh = h;
             // Cancelled after its data had come: nobody waits for it, so it isn't unpacked.
             @synchronized(replies) { if (!live[@(ident)]) return; }
-            uint32_t ow = w, oh = h;
             NSData *px = w && h ? decoded(data, whole, &ow, &oh) : data;
             finish(ident, px ? 200 : JF_BAD_PICTURE, px, ow, oh);
         });
