@@ -28,4 +28,5 @@ When they conflict: playing reliably, then speed and lightness, then new feature
 - A fix comes with a test that fails without it. The push hook wants a changed `*_tests.blood` in its commit, or a line `No-test: reason`.
 - The app offers, the viewer decides. What skips, opens or changes a film by itself is a setting, off or on "Ask" by default (`8983fa9`, `89c7e9a`). Exception: the next episode plays by itself. Showing a file right needs no setting.
 - Support stable Jellyfin versions only. Decided against (28/12/2026): workarounds for bugs in preview versions.
-- Decided against: HDR output, a Homebrew cask, an LG TV version. For now also an iPhone version, as there is no free way to publish it (28/12/2026).
+- Decided against: the Keychain or a security chip for who is signed in, as a private file asks nothing and is the same on every
+  system (31/12/2026). HDR output, a Homebrew cask, an LG TV version. For now also an iPhone version, as there is no free way to publish it (28/12/2026).

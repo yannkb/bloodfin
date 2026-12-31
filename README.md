@@ -9,7 +9,7 @@ It is an unofficial client, not part of the Jellyfin project.
 ## What it does
 
 - **Sign in** with a password or Quick Connect, or get a new password with a PIN. Several accounts, on one or more
-  servers, are kept in the Keychain.
+  servers, stay signed in.
 - **Home**: what to continue, Next Up, live TV and the latest titles, in the order the server keeps for all your apps.
 - **Libraries** of films, shows, music, music videos, books, photos, collections, playlists and live TV, each with its
   own tabs, filters, orders and layouts. Search covers all of them.
@@ -105,16 +105,16 @@ scripts/bundle.sh --install    # also replaces /Applications/Bloodfin.app (the o
 scripts/bundle.sh --dmg        # also makes a disk image
 ```
 
-The first start after an update asks for the Keychain password: macOS ties the entry to the very build that made it. Choose
-Always Allow, or Deny and sign in again. `--install` avoids that where it finds an "Apple Development" certificate, which Xcode
-makes for free: from the second such build on, macOS knows the app. `scripts/identity.sh BACKUP` makes the certificate that the
-disk images are signed with.
+`scripts/identity.sh BACKUP` makes a certificate of your own, with which later builds are signed.
 
 A server on https needs a certificate from a public authority. With one that is only trusted in your Keychain the pages
 work, but nothing plays: mpv doesn't look there.
 
-Settings are in `~/Library/Application Support/Bloodfin/settings.json`. On disk the app caches pictures and, while
-something plays, what it read ahead.
+Settings are in `~/Library/Application Support/Bloodfin/settings.json`. Beside it, `accounts.json` keeps who is signed in: the
+access tokens of your servers, never a password. Other users of the Mac can't read it, but any program you run can, and so can
+whoever gets a copy, such as a backup. To make a token useless, sign out while the server can be reached, or remove the device on the server.
+Versions up to 0.5.0 used the Keychain, and the first start after them may ask for its password a last time.
+On disk the app also caches pictures and, while something plays, what it read ahead.
 
 ## Development
 
@@ -134,7 +134,7 @@ throwaway server: playing changes the watch history of the account.
 | `src/play/` | The same for playing: `player`, `queue`, `streams` (which file and tracks), `wire` (the live connection), `remote` (other devices), `party` (watching together) |
 | `src/panels/` | Settings, management and editing: pages of rows made from the server's JSON documents. `panel` is the machinery, `pages` says which documents a page needs, the rest are the pages |
 | `src/ui/` | Draws the state: `pages`, `library`, `title`, `music`, `photos`, `picks` (several chosen titles), `panel`, `stage` (the player) and `look` (shared parts) |
-| `src/io/` | Everything with an effect: `outside` (network, pictures, settings, Keychain), `mpv` (the player core) and `native` (bindings to `native/`) |
+| `src/io/` | Everything with an effect: `outside` (network, pictures, settings, accounts), `mpv` (the player core) and `native` (bindings to `native/`) |
 | `native/` | C and Objective-C: `mpv.c` runs the player and draws its picture, `net.m` does HTTP, downloads and the live connection through URLSession, `mac.m` media keys, full screen, picture in picture, right clicks, dialogs for long texts, display sleep |
 
 `src/main.blood` ties them to a window. The state queues jobs, `outside.blood` carries them out once per turn

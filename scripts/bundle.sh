@@ -73,15 +73,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint -s "$app/Contents/Info.plist"
-# What we hand out has a certificate of our own (scripts/identity.sh). The Keychain ties an entry to the very build that made it,
-# unless Apple issued the certificate: only then the next build gets in without asking. So a copy for this Mac takes one of
-# those if there is one. Never one to hand out: it has its owner's email address in it.
+# With a certificate of our own (scripts/identity.sh) macOS knows the next build for the same app.
 sign=-
 if security find-identity -p codesigning | grep -q '"Bloodfin"'; then sign=Bloodfin; fi
-if [ "${1:-}" = "--install" ]; then
-    apple=$(security find-identity -v -p codesigning | sed -n 's/.*) \([0-9A-F]\{40\}\) "Apple Development: .*/\1/p' | head -1)
-    if [ -n "$apple" ]; then sign=$apple; fi
-fi
 codesign --force --sign "$sign" "$app"
 codesign --verify --strict "$app"
 echo "built $app"

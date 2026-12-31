@@ -1,10 +1,11 @@
-/// Everything the app does outside itself: requests, pictures, the player core, settings and the
-/// Keychain. `Outside.turn` runs once per turn of the window's loop, brings news into the state and
+/// Everything the app does outside itself: requests, pictures, the player core, settings and who
+/// is signed in. `Outside.turn` runs once per turn of the window's loop, brings news into the state and
 /// carries out the jobs it queued.
 namespace bloodfin
 
-pub const KEYCHAIN: str = "Bloodfin"
-const ACCOUNT: str = "session"
+/// Where versions up to 0.5.0 kept who is signed in: this entry of the Keychain.
+const KEYCHAIN: str = "Bloodfin"
+const KEYCHAIN_ACCOUNT: str = "session"
 // What `window_fullscreen` answers; the third is the way in or out.
 const WINDOWED: i32 = 0
 const FULL: i32 = 1
@@ -20,7 +21,7 @@ const PICTURE_BYTES: u64 = 160000000
 /// Copying a poster to the graphics card takes a fraction of a millisecond; many at once would drop a frame.
 const UPLOADS_PER_TURN: u64 = 16
 const PICTURE_RETRY: u64 = 30 * SECOND
-const NOT_KEPT: str = "The Keychain refused to keep your sign-in, so you will have to sign in again next time."
+const NOT_KEPT: str = "The change to who is signed in couldn't be saved."
 /// The longest the window's loop sleeps when nothing is due.
 const LONGEST_SLEEP: u64 = 60 * SECOND
 /// So much of the disk's free space may a film take while it plays, one part in ...
@@ -95,7 +96,7 @@ pub struct Outside {
     used: Map<str, u64> = Map.new()
     turns: u64 = 0
 
-    /// The Keychain didn't say who is signed in.
+    /// Who is signed in couldn't be read.
     locked: bool = false
     /// The settings changed in this turn.
     unkept: bool = false
@@ -687,20 +688,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             Native.http_start(id, std.bytes.of_str(request.method), std.bytes.of_str(url), std.bytes.of_str(headers), std.bytes.of_str(request.body), request.seconds)
         }
         .Cancel(id) => Native.http_cancel(id)
-        .KeepAccounts => {
-            // Who couldn't be read at the start mustn't get lost now.
-            if o.locked {
-                let .Some(all) = load_accounts() else { s.toast(NOT_KEPT); return }
-                o.locked = false
-                s.know_also(all)
-            }
-            // Removed before it is written: updated in place, an entry from an earlier build would still belong
-            // to that build, and macOS would ask for a password at every start.
-            let removed = try ui.desktop.CredentialHost.delete(KEYCHAIN, ACCOUNT)
-            if removed is .Err(.Failed) { Native.keychain_remove(std.bytes.of_str(KEYCHAIN), std.bytes.of_str(ACCOUNT)) }
-            let saved = s.accounts.is_empty() || (try ui.desktop.CredentialHost.set(KEYCHAIN, ACCOUNT, std.bytes.of_str(std.json.encode(s.accounts)))).is_ok()
-            if !saved { s.toast(NOT_KEPT) }
-        }
+        .KeepAccounts => o.keep_accounts(mut s)
         .KeepPrefs => o.unkept = true
         .Load(l) => o.load(mut s, mut r, l)
         .Command(args) => o.mpv.command(args)
@@ -825,17 +813,52 @@ fn read_prefs(text: str) -> Prefs {
     decoded<Prefs>(std.bytes.of_str("{${std.text.join(good, ",")}}")) ?? Prefs {}
 }
 
-/// Everyone who signed in, the one who used the app last at the end. None when the Keychain didn't say.
-pub fn load_accounts() -> Option<Vec<Session>> needs { ui.desktop.CredentialHost } {
-    match (try ui.desktop.CredentialHost.get(KEYCHAIN, ACCOUNT)) {
+fn Outside.keep_accounts(mut o: Outside, mut s: State) needs { std.sys.Fs, ui.desktop.CredentialHost, Native } {
+    if o.dir.is_empty() { return }
+    if o.locked {
+        // Who couldn't be read at the start mustn't get lost now: they come along, or their file is put aside.
+        // An entry the Keychain won't give stays there.
+        if load_accounts(o.dir) is .Some(all) { s.know_also(all) } else { let _ = try std.sys.Fs.rename("${o.dir}/accounts.json", "${o.dir}/accounts.json.unread") }
+        o.locked = false
+    }
+    if !(try save_accounts(o.dir, s.accounts)).is_ok() { s.toast(NOT_KEPT) }
+}
+
+/// A file of its own that only this user of the computer can read: `write` makes a new one so, but leaves an old one
+/// as open as it was. So each is written anew and swapped in.
+/// Not the Keychain: that ties an entry to one build of the app, so macOS asked for a password after each update.
+fn save_accounts(dir: str, all: Vec<Session>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/accounts.json.new", std.json.encode(all))?
+    std.sys.Fs.rename("$dir/accounts.json.new", "$dir/accounts.json")?
+}
+
+/// Everyone who signed in, the one who used the app last at the end. None when they couldn't be read.
+pub fn load_accounts(dir: str) -> Option<Vec<Session>> needs { std.sys.Fs, ui.desktop.CredentialHost, Native } {
+    match (try std.sys.Fs.read("$dir/accounts.json")) {
+        .Ok(bytes) => decoded<Vec<Session>>(bytes)
+        .Err(e) => if e.kind == .NotFound { move_from_keychain(dir) } else { .None }
+    }
+}
+
+/// Brings along who signed in with a version up to 0.5.0. macOS may ask for a password here, once.
+fn move_from_keychain(dir: str) -> Option<Vec<Session>> needs { std.sys.Fs, ui.desktop.CredentialHost, Native } {
+    match (try ui.desktop.CredentialHost.get(KEYCHAIN, KEYCHAIN_ACCOUNT)) {
         .Ok(secret) => {
-            if decoded<Vec<Session>>(secret) is .Some(all) { return .Some(all.clone()) }
-            // Earlier versions knew one.
-            .Some(if decoded<Session>(secret) is .Some(x) { [x.clone()] } else { [] })
+            // The earliest versions knew one.
+            let all = decoded<Vec<Session>>(secret) ?? (if decoded<Session>(secret) is .Some(x) { [x.clone()] } else { [] })
+            if (try save_accounts(dir, all)).is_ok() { forget_keychain() }
+            .Some(move all)
         }
-        .Err(.NotFound) => .Some([])
+        .Err(.NotFound | .Unsupported) => .Some([])
         .Err(_) => .None
     }
+}
+
+fn forget_keychain() needs { ui.desktop.CredentialHost, Native } {
+    // An entry that another build made can only be removed the old way.
+    let removed = try ui.desktop.CredentialHost.delete(KEYCHAIN, KEYCHAIN_ACCOUNT)
+    if removed is .Err(.Failed) { Native.keychain_remove(std.bytes.of_str(KEYCHAIN), std.bytes.of_str(KEYCHAIN_ACCOUNT)) }
 }
 
 // ---------------------------------------------------------------- system
