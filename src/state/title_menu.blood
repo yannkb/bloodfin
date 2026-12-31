@@ -132,6 +132,52 @@ fn Item.can_be_collected(i: Item) -> bool { (i.can_queue() || i.is_list() || i.i
 /// Whether the menu may offer to delete it.
 fn State.may_delete(s: State, i: Item) -> bool { i.can_delete == .Some(true) && !i.is_program() && !i.is_channel() }
 
+/// Whether its watched mark is one to set from a list.
+fn Item.takes_mark(i: Item) -> bool { (i.is_playable() || i.is_list() || i.is("Book")) && i.can_be_seen() && !i.is("MusicGenre") }
+
+/// Whether it can be a favourite.
+fn Item.can_be_loved(i: Item) -> bool { i.is_playable() || i.is_list() || among(["Person", "Book", "Photo", "PhotoAlbum"], i.kind) }
+
+/// What pointing at a title offers first: to play it, whatever that means for its kind.
+pub fn State.main_action(s: State, i: Item) -> Option<Choice> {
+    if s.is_on(i) && i.channel_id is .Some(c) { return .Some(pictured("play.fill", "Watch", .WatchChannel { id: c.clone(), name: (i.channel_name ?? "").clone() })) }
+    if i.is("PhotoAlbum") { return .Some(pictured("play.fill", "Slideshow", .Slides { id: i.id.clone(), mixed: false })) }
+    if i.is_playable() || i.is_list() { return .Some(pictured("play.fill", if i.is_channel() { "Watch" } else { "Play" }, .Play { id: i.id.clone(), resume: true })) }
+    .None
+}
+
+/// The two quick actions of a title, the same wherever it is listed: the one its kind is about, then its heart. One that would
+/// do nothing is left out; its place stays empty.
+pub fn State.quick_actions(s: State, i: Item) -> (Option<Choice>, Option<Choice>) {
+    let id = i.id.clone()
+    let first: Option<Choice> = if i.takes_mark() {
+        let seen = i.user_data.played
+        .Some(Choice { on: seen, ..pictured(if seen { "checkmark.circle.fill" } else { "checkmark.circle" }, if seen { "Mark as unwatched" } else { "Mark as watched" }, .SetPlayed { id, on: !seen }) })
+    } else if i.is_program() { s.quick_record(i) } else if (i.can_queue() || i.is_list()) && (s.player.is_open() || s.remote.is_on()) {
+        .Some(pictured("text.append", "Play last", .PlayAs { id, how: .Last }))
+    } else { .None }
+    // The cast of a title comes without word of who is a favourite.
+    let cast = i.is("Person") && !s.pages.is_empty() && in_list(s.page().people, i.id).is_some()
+    if !i.can_be_loved() || cast { return (first, .None) }
+    let main = s.main_of(i)
+    let loved = main.user_data.is_favorite
+    (first, .Some(Choice { on: loved, ..pictured(if loved { "heart.fill" } else { "heart" }, if loved { "Remove from favorites" } else { "Add to favorites" }, .SetFavorite { id: main.id.clone(), on: !loved }) }))
+}
+
+/// The sign a row shows of it where nothing can be done about it: that it will be recorded, or was played.
+fn Item.sign_at_rest(i: Item) -> str { if i.is_program() && i.timer_id.is_some() { "record.circle.fill" } else if i.user_data.played && !i.is_music() { "checkmark.circle.fill" } else { "" } }
+
+/// Records a programme, or no longer. Its series is a matter for the menu.
+fn State.quick_record(s: State, i: Item) -> Option<Choice> {
+    let set = i.timer_id is .Some(t) && !t.is_empty()
+    if !s.me.policy.records() || (!set && unix(i.end_date ?? "") <= s.wall) { return .None }
+    let all: Vec<Choice> = []
+    s.record_choices(mut all, i)
+    if all.is_empty() { return .None }
+    let label = if !set { "Record" } else if i.status == .Some("InProgress") { "Stop recording" } else { "Don't record it" }
+    .Some(Choice { label, on: set, symbol: if set { "record.circle.fill" } else { "record.circle" }, ..all[0].clone() })
+}
+
 /// What can be done with the title whose menu is open.
 pub fn State.title_choices(s: State, m: TitleMenu) -> Vec<Choice> {
     let i = m.item

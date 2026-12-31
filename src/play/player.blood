@@ -418,11 +418,22 @@ pub fn State.offers_limit(s: State) -> i64 {
 fn State.play(mut s: State, id: str, resume: bool) {
     let .Some(item) = s.find(id) else { return }
     s.starts = 0
+    if item.is("Series") {
+        // Not from its first episode, but where the viewer is in it.
+        s.send(.Onward(id.clone()), Request.next_in(s.uid(), id))
+        s.starts = s.last_id
+        return
+    }
     if !item.is_playable() {
         if item.is_list() { s.play_all(item) }
         return
     }
-    let how = s.chosen(id)
+    s.play_one(move item, resume)
+}
+
+fn State.play_one(mut s: State, move item: Item, resume: bool) {
+    s.starts = 0
+    let how = s.chosen(item.id)
     let (at, from): (f64, Option<f64>) = if resume { (s.last_known(item, how), .None) } else { (0.0, .Some(0.0)) }
     if s.in_party() { s.play_for_all([move item], 0, at, how); return }
     if !s.remote.is_on() && s.wants_trailers(item, at) { s.ask_trailers([move item], [], how, from); return }

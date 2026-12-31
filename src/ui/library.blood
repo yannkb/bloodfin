@@ -257,11 +257,11 @@ fn item_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, h: 
             let w = match shape { .Still => (side * 16.0 / 9.0).round(), .Poster => (side / 1.5).round(), _ => side }
             v.stack("art", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: side } }) { mut v =>
                 picture_box(mut v, s, mut want, "picture", i.art(shape), ui.Size { w, h: side }, 5.0, i.symbol())
-                if over && i.plays_from_card() && !picks {
+                if over && !picks && s.main_action(i) is .Some(c) {
                     let dim = v.style(ui.Style { bg: .Some(veil(0x000000, 0.55)), radius: 5.0 })
                     v.col("play", ui.Box { style: dim, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                        v.on_click(if i.is("Audio") { .PlayHere(n) } else { .Play { id: i.id.clone(), resume: true } })
-                        v.describe(0, "Play ${i.name}")
+                        v.on_click(if i.is("Audio") { .PlayHere(n) } else { c.msg.clone() })
+                        v.describe(0, "${c.label} ${i.name}")
                         icon(mut v, "icon", "play.fill", 14.0, 0xffffff)
                     }
                 }
@@ -277,15 +277,12 @@ fn item_row(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, h: 
             let more = s.row_facts(i)
             if !more.is_empty() { let words = type_style(mut v, 12.0, ui.FACE_REGULAR, MUTED); v.text_box("facts", more, .Fixed { pt: std.num.min<f32>(s.w * 0.3, 340.0) }, .Fixed { pt: line_h(12.0) }, words) }
         }
-        if i.is_program() && i.timer_id.is_some() { icon(mut v, "records", "record.circle.fill", 13.0, BAD) }
-        if i.user_data.is_favorite { icon(mut v, "loved", "heart.fill", 12.0, ACCENT) }
-        if i.user_data.played && !i.is_music() { icon(mut v, "seen", "checkmark", 11.0, MUTED) }
+        v.row("quick", ui.Box { w: .Hug, gap: 2.0 }) { mut v => row_buttons(mut v, s, i, over && !s.is_picking()) }
         if i.seconds() > 0.0 && !i.is_program() {
             let time = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Right), color: .Some(ink(MUTED)) })
             v.text_box("length", if i.is_music() { clock_text(i.seconds()) } else { runtime_text(i.seconds()) }, .Fixed { pt: 58.0 }, .Fixed { pt: line_h(12.0) }, time)
         }
-        // Its place is kept free, so nothing moves when the pointer comes.
-        v.stack("more", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v => if over && i.has_menu() { icon_button(mut v, "menu", "ellipsis", "More", IconLook { side: 28.0, size: 13.0, left: true }, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 }) } }
+        row_menu(mut v, i, over && !s.is_picking())
     }
 }
 
