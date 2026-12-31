@@ -9,8 +9,9 @@ const BORDER: u32 = 0x33363d
 const TEXT: u32 = 0xf3f4f6
 const MUTED: u32 = 0xa7aab3
 const FAINT: u32 = 0x73767f
-const ACCENT: u32 = 0x00a4dc
-const ACCENT_HOVER: u32 = 0x2fbdec
+/// The red of the Blood language, and of its website where something is pointed at.
+const ACCENT: u32 = 0xdc1f3a
+const ACCENT_HOVER: u32 = 0xf23652
 const BAD: u32 = 0xff8a82
 const GOLD: u32 = 0xf2b63c
 
