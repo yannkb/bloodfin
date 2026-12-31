@@ -248,6 +248,15 @@ static NSData *decoded(NSData *data, bool whole, uint32_t *w, uint32_t *h) {
     return out;
 }
 
+// An answer that can't be shown mustn't stay where nothing asks about it again.
+static void forget(uint64_t ident) {
+    NSURLSessionTask *t;
+    @synchronized(replies) { t = live[@(ident)]; }
+    if (t.originalRequest.cachePolicy != NSURLRequestReturnCacheDataElseLoad) return;
+    [pictures.configuration.URLCache removeCachedResponseForRequest:t.originalRequest];
+    [pictures.configuration.URLCache removeCachedResponseForRequest:t.currentRequest]; // after a redirect
+}
+
 static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
     if (!r) { finish(ident, (int32_t)NSURLErrorBadURL, nil, 0, 0); return; }
     // The cache keeps a request's headers beside its picture, in clear.
@@ -258,8 +267,8 @@ static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
             return;
         }
         int32_t status = (int32_t)((NSHTTPURLResponse *)resp).statusCode;
-        if (err) finish_error(ident, err);
-        else if (status < 200 || status >= 300) finish(ident, status, nil, 0, 0);
+        if (err) { forget(ident); finish_error(ident, err); } // nothing was kept, or a redirect that leads nowhere
+        else if (status < 200 || status >= 300) { forget(ident); finish(ident, status, nil, 0, 0); }
         else @autoreleasepool { done(data); }
     }]);
 }
@@ -267,9 +276,14 @@ static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
 void jf_picture_start(uint64_t ident, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, uint32_t w, uint32_t h, int32_t whole) {
     @autoreleasepool {
         setup();
-        fetch(ident, request(url, url_len, headers, headers_len, @[ @"https", @"http" ]), ^(NSData *data) {
+        NSMutableURLRequest *r = request(url, url_len, headers, headers_len, @[ @"https", @"http" ]);
+        // A tagged picture never changes. A stable Jellyfin calls it stale once its file is a year old.
+        // Only what is unpacked here is checked, so only that is kept for good.
+        if (w && h && [r.URL.query containsString:@"tag="]) r.cachePolicy = NSURLRequestReturnCacheDataElseLoad;
+        fetch(ident, r, ^(NSData *data) {
             uint32_t ow = w, oh = h;
             NSData *px = w && h ? decoded(data, whole, &ow, &oh) : data;
+            if (!px) forget(ident);
             finish(ident, px ? 200 : JF_BAD_PICTURE, px, ow, oh);
         });
     }
