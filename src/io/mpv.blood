@@ -55,6 +55,12 @@ priv const DEFAULTS: [str; 16] = [
     "demuxer-hysteresis-secs=60",
 ]
 
+/// For a player that only shows single pictures of a file: no sound, no text, and nothing read that isn't needed for them.
+pub const PEEK_OPTIONS: [str; 10] = [
+    "pause=yes", "keep-open=yes", "aid=no", "sid=no", "hr-seek=no", "prefetch-playlist=no",
+    "cache=no", "demuxer-readahead-secs=0", "demuxer-max-bytes=16MiB", "demuxer-max-back-bytes=0",
+]
+
 pub fn Mpv.is_open(m: Mpv) -> bool { m.handle != 0 }
 
 /// Starts a core. `options` are mpv's, as `name=value`, applied after the defaults. The result is not

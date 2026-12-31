@@ -3,6 +3,8 @@ namespace bloodfin
 
 /// The window's texture slot that mpv's frames go to when they have no layer of their own.
 pub const VIDEO_SLOT: u32 = 1
+/// The one for the previews above the timeline that a second player makes.
+pub const PEEK_SLOT: u32 = 2
 const VOLUME_W: f32 = 84.0
 /// How much of the window's bottom the controls take, which subtitles stay out of.
 pub const CONTROLS_H: f32 = 96.0

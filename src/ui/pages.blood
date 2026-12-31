@@ -321,7 +321,7 @@ fn download_row(mut v: ui.View<Msg>, d: Download) {
         // Clear of the buttons beside it, which do something else.
         v.on_click(if done { .OpenFile { path: d.path.clone(), in_finder: false } } else { .Menu(.Downloads) })
         v.describe(0, if done { "Open ${d.item.name}" } else { "${d.item.name}, ${d.detail()}" })
-        icon(mut v, "icon", if d.how == .Failed { "exclamationmark.triangle.fill" } else if done { "checkmark.circle.fill" } else { d.item.symbol() }, 15.0, if d.how == .Failed { BAD } else if done { ACCENT } else { MUTED })
+        icon(mut v, "icon", if d.how == .Failed { "exclamationmark.triangle.fill" } else if done { "checkmark.circle.fill" } else { d.item.symbol() }, 15.0, if d.how == .Failed { BAD } else if done { TEXT } else { MUTED })
         v.col("words", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
             fill_line(mut v, "name", d.name, 13.0, ui.FACE_MEDIUM, TEXT)
             if d.how == .Running && d.all > 0.0 { progress_line(mut v, "far", DOWNLOADS_W - 110.0, (d.done / d.all).to_f32()) }
@@ -450,7 +450,7 @@ fn toasts(mut v: ui.View<Msg>, s: State) {
                 shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.35, fade_enter: true
             })
             v.row("toast-${t.id}", ui.Box { style: st, w: .Hug, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-                icon(mut v, "icon", if t.bad { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" }, 14.0, if t.bad { BAD } else { ACCENT_HOVER })
+                icon(mut v, "icon", if t.bad { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" }, 14.0, if t.bad { BAD } else { TEXT })
                 // On as many lines as it takes: what went wrong is said last.
                 let words = type_style(mut v, 13.0, ui.FACE_MEDIUM, TEXT)
                 v.col("words", ui.Box { w: .Hug, h: .Hug, max_w: s.w - 2.0 * PAD - 84.0 }) { mut v => v.text_box("text", t.text, .Hug, .Hug, words) }

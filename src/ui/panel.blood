@@ -180,7 +180,7 @@ fn line_row(mut v: ui.View<Msg>, s: State, mut want: Wants, x: Line, i: u64, w: 
 /// How much of something is done or used.
 fn part_line(mut v: ui.View<Msg>, w: f32, part: f32, bad: bool) {
     let track = v.style(ui.Style { bg: .Some(veil(0xffffff, 0.3)), corners: .Capsule, clip_children: true })
-    let full = v.style(ui.Style { bg: .Some(ink(if bad { BAD } else { ACCENT })), corners: .Capsule })
+    let full = v.style(ui.Style { bg: .Some(ink(if bad { GOLD } else { ACCENT })), corners: .Capsule })
     v.stack("bar", ui.Box { style: track, w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 } }) { mut v =>
         v.rect("full", ui.Box { style: full, w: .Fixed { pt: std.num.clamp<f32>(w * part, 3.0, w) }, h: .Fill })
     }
@@ -519,12 +519,13 @@ fn short(text: str, n: u64) -> str {
     "${text[0..end]}…"
 }
 
+/// For what can't be taken back. Pale with dark words, as the accent is a red too.
 fn bad_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(ink(0xc4353a)), hover_bg: .Some(ink(0xd9484d)), pressed_bg: .Some(ink(0xd9484d)), radius: 8.0, pad: ui.Insets.xy(16.0, 0.0) })
+    let st = v.style(ui.Style { bg: .Some(ink(BAD)), hover_bg: .Some(ink(0xffaba5)), pressed_bg: .Some(ink(0xffaba5)), radius: 8.0, pad: ui.Insets.xy(16.0, 0.0) })
     v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
         v.on_click(move msg)
         v.describe(0, label)
-        line(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, 0xffffff)
+        line(mut v, "label", label, 13.0, ui.FACE_SEMIBOLD, BG)
     }
 }
 

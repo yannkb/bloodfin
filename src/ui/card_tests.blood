@@ -1,0 +1,71 @@
+/// The buttons on a card. The helpers are in `app_tests.blood` and `drive_tests.blood`.
+namespace bloodfin
+
+/// Points at the card called `title` on Home, then clicks what is called `press`, unless that is "". Gives where the card and the
+/// things called `names` are while the mouse rests on it, and the state after the click.
+fn over_card(move s: State, title: str, names: Vec<str>, press: str) -> (Vec<Option<ui.Rect>>, State) needs { ui.WindowHost } {
+    s.prefs.width = 1000.0
+    s.prefs.height = 700.0
+    s.w = 1000.0
+    s.h = 700.0
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    let want = Wants {}
+    let frames: u64 = 0
+    let out: Vec<Option<ui.Rect>> = []
+    // The undermost: the words on the card can be the same.
+    while frames < 12 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+        frames += 1
+        if frames == 3 { if where_is(mut r, s, "^$title") is .Some(b) { point(mut r, ui.engine.EV_MOVE, (b.x + b.w / 2.0).to_f64(), (b.y + 20.0).to_f64()) } }
+        if frames == 7 {
+            out.push(where_is(mut r, s, "^$title"))
+            for n in names { out.push(where_is(mut r, s, "=$n")) }
+            if !press.is_empty() && where_is(mut r, s, "=$press") is .Some(b) {
+                let (x, y) = ((b.x + b.w / 2.0).to_f64(), (b.y + b.h / 2.0).to_f64())
+                point(mut r, ui.engine.EV_MOVE, x, y)
+                point(mut r, ui.engine.EV_DOWN, x, y)
+                point(mut r, ui.engine.EV_UP, x, y)
+            }
+        }
+        r.invalidate(ui.app.MAIN)
+    }
+    (out, s.clone())
+}
+
+fn home_with(item: str) -> State {
+    let s = signed_in()
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([item.clone()], 1))
+    s
+}
+
+test "a card's buttons keep clear of the line that says how far it got" {
+    provide { ui.WindowHost } {
+        for (ticks, room) in [(0i64, 7.0f32), (30000000000, 18.0)] {
+            let s = home_with(movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false}"))
+            let title = s.home.shelves[0].items[0].spoken(["Movie m"])
+            let (at, _) = over_card(move s, title, ["More about Movie m", "Mark Movie m as watched"], "")
+            let .Some(card) = at[0] else { assert false; return }
+            let .Some(menu) = at[1] else { assert false; return }
+            let .Some(mark) = at[2] else { assert false; return }
+            // Under the picture come the words.
+            assert (card.y + card.h - CAPTION_H - (menu.y + menu.h) - room).abs() < 0.6
+            assert mark.y == menu.y && mark.x + mark.w < menu.x && mark.x >= card.x && menu.x + menu.w <= card.x + card.w
+        }
+    }
+}
+
+test "a click on a card's tick marks it as watched and opens nothing" {
+    provide { ui.WindowHost } {
+        let s = home_with(movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":0,\"Played\":false}"))
+        let (_, then) = over_card(move s, "Movie m", [], "Mark Movie m as watched")
+        assert then.home.shelves[0].items[0].user_data.played && then.pages.len() == 1 && waiting(then, "/UserPlayedItems/m") == 1
+        let (_, back) = over_card(move then, "Movie m, watched", [], "Mark Movie m as unwatched")
+        assert !back.home.shelves[0].items[0].user_data.played
+    }
+}
+
+test "only what can be watched offers the tick on its card" {
+    for kind in ["Movie", "Episode", "Series", "Season", "BoxSet", "Book", "Recording", "Video"] { assert Item { id: "x", kind: kind.clone() }.marks_on_card() }
+    for kind in ["Audio", "MusicAlbum", "MusicArtist", "MusicGenre", "Playlist", "Person", "Photo", "PhotoAlbum", "TvChannel", "Program", "Genre", "Studio", "Folder", "UserView"] { assert !Item { id: "x", kind: kind.clone() }.marks_on_card() }
+}

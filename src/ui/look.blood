@@ -9,8 +9,9 @@ const BORDER: u32 = 0x33363d
 const TEXT: u32 = 0xf3f4f6
 const MUTED: u32 = 0xa7aab3
 const FAINT: u32 = 0x73767f
-const ACCENT: u32 = 0x00a4dc
-const ACCENT_HOVER: u32 = 0x2fbdec
+/// The red of the Blood language, and of its website where something is pointed at.
+const ACCENT: u32 = 0xdc1f3a
+const ACCENT_HOVER: u32 = 0xf23652
 const BAD: u32 = 0xff8a82
 const GOLD: u32 = 0xf2b63c
 
@@ -381,7 +382,7 @@ fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w
                 if i.can_pick() { v.row("pick-corner", ui.Box { w: .Fixed { pt: w }, h: .Hug, pad: ui.Insets.all(7.0) }) { mut v => pick_mark(mut v, s.has_pick(i.id), 24.0) } }
             } else {
                 if over && i.plays_from_card() { play_overlay(mut v, i) }
-                if over && i.has_menu() { menu_corner(mut v, i, w, h) }
+                if over && i.has_menu() { card_buttons(mut v, i, w, h) }
             }
         }
         v.col("words", ui.Box { gap: 0.0 }) { mut v =>
@@ -396,15 +397,27 @@ fn Item.plays_from_card(i: Item) -> bool { i.is_playable() || i.is("MusicAlbum")
 
 fn Item.has_menu(i: Item) -> bool { match i.kind { "Genre" | "Studio" | "Folder" | "UserView" | "CollectionFolder" | "ManualPlaylistsFolder" => false, _ => true } }
 
-/// The button for a title's menu, in the lower corner of its picture.
-fn menu_corner(mut v: ui.View<Msg>, i: Item, w: f32, h: f32) {
-    v.row("menu-corner", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .End, justify: .End, pad: ui.Insets.all(7.0) }) { mut v =>
-        let st = v.style(ui.Style { bg: .Some(veil(0x000000, 0.62)), hover_bg: .Some(ink(ACCENT)), pressed_bg: .Some(ink(ACCENT_HOVER)), corners: .Circle, fade_enter: true })
-        v.col("disc", ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
-            v.on_click(.TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })
-            v.describe(0, "More about ${i.name}")
-            icon(mut v, "icon", "ellipsis", 13.0, 0xffffff)
+/// Whether its card offers to mark it as watched.
+fn Item.marks_on_card(i: Item) -> bool { (i.is_playable() || i.is_list() || i.is("Book")) && i.can_be_seen() && !i.is("MusicGenre") }
+
+/// In the lower corner of a title's picture, clear of the line that says how far it got: marks it as watched, and opens its menu.
+fn card_buttons(mut v: ui.View<Msg>, i: Item, w: f32, h: f32) {
+    let under: f32 = if i.progress() > 0.0 { 8.0 + PROGRESS_H + 6.0 } else { 7.0 }
+    v.row("menu-corner", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 6.0, align: .End, justify: .End, pad: ui.Insets { left: 7.0, right: 7.0, top: 7.0, bottom: under } }) { mut v =>
+        if i.marks_on_card() {
+            let seen = i.user_data.played
+            card_button(mut v, "seen", if seen { "checkmark" } else { "checkmark.circle" }, if seen { "Mark ${i.name} as unwatched" } else { "Mark ${i.name} as watched" }, seen, .SetPlayed { id: i.id.clone(), on: !seen })
         }
+        card_button(mut v, "disc", "ellipsis", "More about ${i.name}", false, .TitleMenu { id: i.id.clone(), x: -1.0, y: 0.0 })
+    }
+}
+
+fn card_button(mut v: ui.View<Msg>, key: str, symbol: str, help: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(if on { ink(ACCENT) } else { veil(0x000000, 0.62) }), hover_bg: .Some(ink(if on { ACCENT_HOVER } else { ACCENT })), pressed_bg: .Some(ink(ACCENT_HOVER)), corners: .Circle, fade_enter: true })
+    v.col(key, ui.Box { style: st, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, help)
+        icon(mut v, "icon", symbol, if symbol == "checkmark.circle" { 16.0 } else { 13.0 }, 0xffffff)
     }
 }
 
@@ -453,10 +466,12 @@ fn Item.spoken(i: Item, words: Vec<str>, ticks: bool = true) -> str {
     std.text.join(all, ", ")
 }
 
+const PROGRESS_H: f32 = 4.0
+
 fn progress_line(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
     let track = v.style(ui.Style { bg: .Some(veil(0x000000, 0.55)), corners: .Capsule, clip_children: true })
     let full = v.style(ui.Style { bg: .Some(ink(ACCENT)), corners: .Capsule })
-    v.stack(key, ui.Box { style: track, w: .Fixed { pt: w }, h: .Fixed { pt: 4.0 } }) { mut v =>
+    v.stack(key, ui.Box { style: track, w: .Fixed { pt: w }, h: .Fixed { pt: PROGRESS_H } }) { mut v =>
         v.rect("full", ui.Box { style: full, w: .Fixed { pt: std.num.max<f32>(w * part, 4.0) }, h: .Fill })
     }
 }

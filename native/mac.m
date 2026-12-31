@@ -129,12 +129,13 @@ static void follow_right_clicks(void) {
 
 // In full screen the title bar is a window of macOS's own over the top of ours. Even while it is hidden, macOS sends it all moves
 // once the mouse has touched its place, however far away the mouse goes, until it enters our window anew. The toolkit only hears of
-// moves sent to its own windows, so the last tab stayed lit. They are sent again, to our window if that is what is really under
-// the mouse.
+// moves sent to its own windows, so the last tab stayed lit. After full screen macOS may go on naming the window that was under the
+// mouse on the way out, often one of another app: such moves come without a window, until the next click. All of these are sent
+// again, to our window if that is what is really under the mouse.
 static void follow_moves(void) {
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved handler:^NSEvent *(NSEvent *e) {
-        if (!e.window || ui_view(e.window)) return e;
-        NSPoint at = [e.window convertPointToScreen:e.locationInWindow];
+        if (ui_view(e.window)) return e;
+        NSPoint at = e.window ? [e.window convertPointToScreen:e.locationInWindow] : NSEvent.mouseLocation;
         NSWindow *under = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:at belowWindowWithWindowNumber:0]];
         if (ui_view(under))
             [NSApp postEvent:[NSEvent mouseEventWithType:e.type location:[under convertPointFromScreen:at] modifierFlags:e.modifierFlags
