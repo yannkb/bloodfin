@@ -74,6 +74,20 @@ pub struct Outside {
     /// Those of them that are there, oldest first: the last two, as in `net.m`.
     unpacked: Vec<str> = []
 
+    /// A second player for films the server has no such sheets of: it stands still at the point under the pointer.
+    peeker: Mpv = Mpv {}
+    /// The title it has open, and the one whose file it couldn't open.
+    peeks: u64 = 0
+    peeks_not: u64 = 0
+    /// Where it was sent last, whether it is still on its way, and whether its picture is one to show.
+    peek_at: f64 = 0.0
+    peek_runs: bool = false
+    peek_sent: u64 = 0
+    peek_came: bool = false
+    /// Its frame that shows, and when it closes if nobody points by then.
+    peeked: u64 = 0
+    peek_until: u64 = 0
+
     /// When each picture may be asked for (again): never while it is on its way.
     asked: Map<str, u64> = Map.new()
     waiting: Map<u64, Picture> = Map.new()
@@ -123,6 +137,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     if o.media_keys(mut s) { changed = true }
     if o.player_news(mut s, mut r) { changed = true }
     if o.show_preview(mut s, mut r) { changed = true }
+    if o.peek(mut s, mut r) { changed = true }
     if o.written(mut s) { changed = true }
     if o.far_of_downloads(mut s) { changed = true }
 
@@ -157,6 +172,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     if changed { r.invalidate(ui.app.MAIN) }
     // News from outside ends the sleep. A timer of the toolkit's would bring a message, and each message draws.
     let until = s.next_tick() ?? s.now + LONGEST_SLEEP
+    if o.peeker.is_open() && o.peek_until > s.now { until = std.num.min<u64>(until, o.peek_until) }
     r.set_idle_wait_ms(if o.slides { 12 } else if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 })
 
     let .Some(by) = s.quit_by else { return true }
@@ -462,6 +478,86 @@ fn Outside.show_preview(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
     true
 }
 
+/// How long the player for previews stays open when nobody points at the timeline, and how large its pictures are, in pixels.
+const PEEK_REST: u64 = 20 * SECOND
+const PEEK_SIDE: f64 = 480.0
+/// After so long without an answer it is sent on: a dead connection would hold it for good.
+const PEEK_WAIT: u64 = 5 * SECOND
+
+/// The same for a film the server has no sheets of: a second player goes to the nearest key frame before that point. One place at
+/// a time, so a quick hand or a slow line can't pile them up.
+fn Outside.peek(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, Native } {
+    let .Some(slot) = ui.ExternalSlot.new(PEEK_SLOT) else { return false }
+    while o.peeker.is_open() && o.peeker.next() is .Some(e) {
+        match e {
+            .Restarted => {
+                // Before the first picture there would be a black one.
+                let (w, h) = o.peek_size()
+                o.peeker.resize(w, h)
+                o.peek_runs = false
+                o.peek_came = true
+            }
+            .Ended { reason: .Failed, .. } => o.peeks_not = o.peeks
+            _ => {}
+        }
+    }
+    let at: Option<f64> = if s.player.pointed_at() is .Some(x) && s.may_peek() && s.player.key != o.peeks_not && s.player.item.preview(s.player.way.source.id, x).is_none() { .Some(x) } else { .None }
+    let .Some(x) = at else {
+        if !o.peeker.is_open() { return false }
+        if s.now >= o.peek_until || s.player.key != o.peeks || s.player.key == o.peeks_not { o.end_peeks(mut r) }
+        if !o.previewed.is_none() || s.player.preview.is_none() { return false }
+        s.player.preview = .None
+        return true
+    }
+    // A new one for each title: this one may still have news and a picture of the last.
+    if o.peeks != s.player.key { o.end_peeks(mut r) }
+    o.peek_until = s.now + PEEK_REST
+    let changed = false
+    let newest = o.peeker.frame()
+    let near = (x - o.peek_at).abs() < 1.0
+    if newest != 0 && o.peek_came && (newest != o.peeked || (near && s.player.preview.is_none())) {
+        let shown = false
+        r.with_window(ui.app.MAIN) { mut w => shown = o.peeker.show_frame(w, slot) }
+        if shown {
+            o.peeked = newest
+            let (w, h) = o.peek_size()
+            s.player.preview = .Some(Texture { id: ui.ImageId.external(slot), w, h })
+            changed = true
+        }
+    }
+    if !o.peeker.is_open() {
+        r.with_window(ui.app.MAIN) { mut w => { let _ = reserve_video_slot(mut w, slot) } }
+        let all = [n.clone() for n in o.mpv_options]
+        for n in one_file() { all.push(n.clone()) }
+        for n in PEEK_OPTIONS { all.push(n.clone()) }
+        o.peeker = Mpv.open_quiet(all)
+        o.peeks = s.player.key
+        if !o.peeker.is_open() { o.peeks_not = o.peeks; return changed }
+        o.peeker.command(["loadfile", s.player.way.url.clone(), "replace", "-1", "start=${decimal(x)}"])
+    } else if near || (o.peek_runs && s.now < o.peek_sent + PEEK_WAIT) { return changed } else { o.peeker.command(["seek", decimal(x), "absolute+keyframes"]) }
+    o.peek_sent = s.now
+    o.peek_at = x
+    o.peek_runs = true
+    changed
+}
+
+/// As large as `PEEK_SIDE` allows in the film's shape.
+fn Outside.peek_size(o: Outside) -> (u32, u32) {
+    let shape = if o.shape <= 0.0 { 16.0 / 9.0 } else if o.lies { 1.0 / o.shape } else { o.shape }
+    ((PEEK_SIDE * std.num.min<f64>(shape, 1.0)).round().to_u32(), (PEEK_SIDE / std.num.max<f64>(shape, 1.0)).round().to_u32())
+}
+
+fn Outside.end_peeks(mut o: Outside, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, Native } {
+    if !o.peeker.is_open() { return }
+    o.peeker.close()
+    o.peeker = Mpv {}
+    o.peeks = 0
+    o.peeked = 0
+    o.peek_runs = false
+    o.peek_came = false
+    if ui.ExternalSlot.new(PEEK_SLOT) is .Some(slot) { let _ = r.with_window(ui.app.MAIN) { mut w => w.clear_external(slot) } }
+}
+
 /// Whether the chosen sound output is there. mpv has names like `coreaudio/BuiltInSpeakerDevice`.
 fn has_output(s: State) -> bool needs { Native } {
     let name = s.prefs.audio_device
@@ -622,6 +718,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .ClosePlayer => {
             o.mpv.close()
             o.mpv = Mpv {}
+            o.end_peeks(mut r)
             o.far = false
             o.frame = 0
             if o.layer != 0 { Native.video_close() }

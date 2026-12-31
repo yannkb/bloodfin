@@ -344,6 +344,17 @@ pub fn Player.pointed_at(p: Player) -> Option<f64> {
     if at is .Some(x) { .Some(x.to_f64() * p.total()) } else { .None }
 }
 
+/// So many seconds the film has to be ahead before a look at another place of the file may share its connection.
+const PEEK_SPARE: f64 = 10.0
+
+/// Whether the film's own file may be opened a second time to show what is at the pointed place. Not a converted one: the server
+/// would have to convert it twice.
+pub fn State.may_peek(s: State) -> bool {
+    let p = s.player
+    p.fills() && p.started && !p.is_live() && !p.way.may_be_list() && !p.is_busy() && p.error.is_empty() && !p.asks && !s.remote.is_on()
+        && p.cached >= std.num.min<f64>(p.position + PEEK_SPARE, p.total() - 1.0)
+}
+
 /// Until this title ends.
 pub fn Player.seconds_left(p: Player) -> u64 { std.num.max<f64>((p.duration - p.position) / std.num.max<f64>(p.speed, 0.1), 0.0).to_u64() }
 

@@ -39,3 +39,25 @@ test "night sound holds down what is loud and makes nothing louder" {
         }?
     }
 }
+
+test "the film's own file shows a pointed place only when that can't disturb it" {
+    let s = playing(0)
+    s.player.cached = 60.0
+    assert s.may_peek()
+    let cases: Vec<State> = []
+    // Little read ahead, or none.
+    { let x = s.clone(); x.player.position = 55.0; cases.push(move x) }
+    { let x = s.clone(); x.player.stalled = true; cases.push(move x) }
+    { let x = s.clone(); x.player.seeking = true; cases.push(move x) }
+    { let x = s.clone(); x.player.started = false; cases.push(move x) }
+    // The server would convert it a second time.
+    { let x = s.clone(); x.player.way.transcoding = true; cases.push(move x) }
+    { let x = s.clone(); x.player.item.kind = "TvChannel"; cases.push(move x) }
+    { let x = s.clone(); x.player.item.kind = "Audio"; cases.push(move x) }
+    { let x = s.clone(); x.player.error = "gone"; cases.push(move x) }
+    for x in cases { assert !x.may_peek() }
+    // Read to its end.
+    s.player.position = 5995.0
+    s.player.cached = 6000.0
+    assert s.may_peek()
+}
