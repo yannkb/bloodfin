@@ -31,6 +31,8 @@ fn heard(dir: str, level: str, filter: str) -> f64 needs { Native, std.sys.Clock
 
 test "night sound holds down what is loud and makes nothing louder" {
     provide { Native, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        // GitHub's Macs have no graphics chip, and without one no player opens.
+        if std.sys.Env.var("GITHUB_ACTIONS").is_some() { return }
         std.test.with_temp_dir("night") { dir =>
             // A tone at -40 dB, and one at -26 dB as of voices.
             for (level, was) in [("0.01", 0.01f64), ("0.05", 0.05)] { assert (heard(dir, level, NIGHT) / was - 1.0).abs() < 0.03 }
