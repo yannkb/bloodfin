@@ -106,6 +106,31 @@ test "the heart beside what plays is that of the film, whichever version of it p
     }
 }
 
+test "after a turn that leaves a frame to draw, the next one follows at once" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(1)
+        let want = Wants {}
+        assert r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on)
+        let o = Outside {}
+        // All is drawn and nothing is due.
+        assert o.sleep_ms(s, mut r) > 1000
+        // A reply or a message changed the page: the pictures it wants are known once it is drawn.
+        r.invalidate(ui.app.MAIN)
+        assert o.sleep_ms(s, mut r) <= ui.app.ACTIVE_WAIT_MS
+        assert r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on)
+        assert o.sleep_ms(s, mut r) > 1000
+        // A film that plays keeps its own pace, a quarter of a second. Music plays under the pages, and a paused film waits.
+        for (kind, paused, soon) in [("Movie", false, false), ("Movie", true, true), ("Audio", false, true)] {
+            s.player = Player { key: 1, item: Item { id: "i", name: "Title", kind: kind.clone() }, started: true, paused, report_at: 10000000000 }
+            r.invalidate(ui.app.MAIN)
+            assert (o.sleep_ms(s, mut r) <= ui.app.ACTIVE_WAIT_MS) == soon
+        }
+    }
+}
+
 test "a line without words has a name too" {
     provide { ui.WindowHost } {
         let s = signed_in()
@@ -304,30 +329,5 @@ test "the page in place of the film says when it waits, and leaves room for the 
         s.player.busy_since = .Some(0)
         assert placed(s.clone(), 760.0, 520.0, page.child("wait")).is_some()
         assert placed(s.clone(), 760.0, 520.0, page.child("back")) is .Some(b) && b.y == calm.y
-    }
-}
-
-test "after a turn that leaves a frame to draw, the next one follows at once" {
-    provide { ui.WindowHost } {
-        let s = signed_in()
-        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
-        defer r.close()
-        r.set_idle_wait_ms(1)
-        let want = Wants {}
-        assert r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on)
-        let o = Outside {}
-        // All is drawn and nothing is due.
-        assert o.sleep_ms(s, mut r) > 1000
-        // A reply or a message changed the page: the pictures it wants are known once it is drawn.
-        r.invalidate(ui.app.MAIN)
-        assert o.sleep_ms(s, mut r) <= ui.app.ACTIVE_WAIT_MS
-        assert r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on)
-        assert o.sleep_ms(s, mut r) > 1000
-        // A film that plays keeps its own pace, a quarter of a second. Music plays under the pages, and a paused film waits.
-        for (kind, paused, soon) in [("Movie", false, false), ("Movie", true, true), ("Audio", false, true)] {
-            s.player = Player { key: 1, item: Item { id: "i", name: "Title", kind: kind.clone() }, started: true, paused, report_at: 10000000000 }
-            r.invalidate(ui.app.MAIN)
-            assert (o.sleep_ms(s, mut r) <= ui.app.ACTIVE_WAIT_MS) == soon
-        }
     }
 }
