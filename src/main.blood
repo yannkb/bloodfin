@@ -54,9 +54,9 @@ pub fn main() -> u8 {
             s.outbox.push(.KeepPrefs)
         }
         s.form.server = s.prefs.server.clone()
-        if load_accounts() is .Some(all) { s.accounts = all.clone() } else {
+        if load_accounts(o.dir) is .Some(all) { s.accounts = all.clone() } else {
             o.locked = true
-            s.toast("The Keychain didn't let Bloodfin read who is signed in. Unlock it and start the app again, or sign in anew.")
+            s.toast("Bloodfin couldn't read who is signed in. Start it again, or sign in anew.")
         }
         if !s.accounts.is_empty() { let last = s.accounts[s.accounts.len() - 1].clone(); s.enter(move last) }
         run(mut s, mut o)

@@ -1,0 +1,103 @@
+/// Where the app keeps who is signed in.
+namespace bloodfin
+
+fn session_of(user: str) -> Session { Session { server: "http://home:8096", server_name: "Home", user_id: user.clone(), user_name: user.clone(), token: "token of ${user}" } }
+
+fn names(all: Option<Vec<Session>>) -> str { if all is .Some(a) { std.text.join([x.user_name.clone() for x in a], ",") } else { "unread" } }
+
+fn put_in_keychain(all: Vec<Session>) needs { ui.desktop.CredentialHost } {
+    assert (try ui.desktop.CredentialHost.set(KEYCHAIN, KEYCHAIN_ACCOUNT, std.bytes.of_str(std.json.encode(all)))).is_ok()
+}
+
+test "who signed in is kept in a file, without the Keychain" {
+    provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, Native } {
+        assert names(load_accounts("/app")) == ""
+        assert (try save_accounts("/app", [session_of("ann"), session_of("bob")])).is_ok()
+        // Asking the Keychain now would fail.
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert names(load_accounts("/app")) == "ann,bob"
+        // Once everybody signed out nobody comes back.
+        assert (try save_accounts("/app", [])).is_ok()
+        assert names(load_accounts("/app")) == ""
+    }
+}
+
+test "who signed in with an earlier version moves from the Keychain to the file" {
+    provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, Native } {
+        put_in_keychain([session_of("ann"), session_of("bob")])
+        assert names(load_accounts("/app")) == "ann,bob"
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0
+        let .Some(again) = load_accounts("/app") else { assert false; return }
+        assert again.len() == 2 && again[1] == session_of("bob")
+    }
+}
+
+/// What the app does with a new sign-in when it couldn't read the earlier ones at the start.
+fn sign_in_unread() -> str needs { std.sys.Fs, ui.desktop.CredentialHost, Native } {
+    let o = Outside { dir: "/app", locked: true }
+    let s = State { accounts: [session_of("cid")] }
+    o.keep_accounts(mut s)
+    assert !o.locked
+    names(load_accounts("/app"))
+}
+
+test "a Keychain that refuses once loses nobody" {
+    provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, Native } {
+        put_in_keychain([session_of("ann")])
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert names(load_accounts("/app")) == "unread"
+        assert sign_in_unread() == "ann,cid"
+    }
+}
+
+test "a Keychain that keeps refusing keeps its entry" {
+    provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, Native } {
+        put_in_keychain([session_of("ann")])
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.AccessDenied))
+        assert sign_in_unread() == "cid"
+        assert ui.desktop.MemoryCredentialCtrl.count() == 1
+    }
+}
+
+test "a damaged file is put aside, not written over" {
+    provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, Native } {
+        assert (try std.sys.Fs.make_dir_all("/app")).is_ok() && (try std.sys.write_text("/app/accounts.json", "[{\"server\"")).is_ok()
+        assert names(load_accounts("/app")) == "unread"
+        assert sign_in_unread() == "cid"
+        assert (try std.sys.Fs.read_text("/app/accounts.json.unread")).ok() == .Some("[{\"server\"")
+    }
+}
+
+test "the Keychain keeps its entry when the file can't be written" {
+    provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, Native } {
+        put_in_keychain([session_of("ann")])
+        assert (try std.sys.write_text("/app", "in the way")).is_ok()
+        assert names(move_from_keychain("/app")) == "ann"
+        assert ui.desktop.MemoryCredentialCtrl.count() == 1
+    }
+}
+
+test "a system without a Keychain starts with nobody signed in" {
+    provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, Native } {
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(.Unsupported))
+        assert names(load_accounts("/app")) == ""
+    }
+}
+
+test "only this user of the computer can read the file" {
+    provide { std.sys.Host } {
+        let .Ok(t) = (try std.test.TempDir.with_prefix("bloodfin")) else { assert false; return }
+        // One that came back from a copy, open to all.
+        match (try std.sys.Fs.open("${t.path()}/accounts.json", .Truncate)) {
+            .Ok(fd) => { let _ = try std.sys.Fs.close(move fd) }
+            .Err(_) => {}
+        }
+        let before: u16 = if (try std.sys.Fs.stat("${t.path()}/accounts.json")) is .Ok(x) { x.mode % 512 } else { 0 }
+        let kept = (try save_accounts(t.path(), [session_of("ann")])).is_ok()
+        let mode: u16 = if (try std.sys.Fs.stat("${t.path()}/accounts.json")) is .Ok(x) { x.mode % 512 } else { 0 }
+        let closed = (try t.close()).is_ok()
+        assert kept && closed && before != 384
+        // 0600: read and write for its owner, nothing for anyone else.
+        assert mode == 384
+    }
+}

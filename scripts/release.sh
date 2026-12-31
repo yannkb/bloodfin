@@ -9,7 +9,7 @@ PATH="$HOME/.blood/bin:$PATH"
 fail() { echo "release: $1" >&2; exit 1; }
 new="${1:-}"
 echo "$new" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' || fail "which version? Such as 0.2.0"
-# Another certificate, even one of the same name, and everyone's Keychain asks again.
+# With another certificate, even one of the same name, it is another app to macOS.
 security find-identity -p codesigning | grep -q 'CC81C7E80D6943C9671F1E7114016479C616551A "Bloodfin"' || fail "the certificate that signs the releases is missing: import its backup, bloodfin-signing.p12"
 [ "$(git branch --show-current)" = dev ] || fail "releases are made on dev"
 [ -z "$(git status --porcelain)" ] || fail "there are changes that aren't committed"

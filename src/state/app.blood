@@ -344,7 +344,7 @@ pub struct Held { request: Request, before: Vec<str>, on: bool }
 pub enum Job {
     Http { id: u64, url: str, request: Request, token: str }
     Cancel(u64)
-    /// Save who is signed in, and where, in the Keychain.
+    /// Save who is signed in, and where.
     KeepAccounts
     KeepPrefs
     /// Start the player core if it isn't running and play this.

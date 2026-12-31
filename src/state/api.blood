@@ -7,7 +7,7 @@ pub const VERSION: str = "0.5.0"
 /// Jellyfin counts time in units of 100 ns.
 pub const TICKS: f64 = 10000000.0
 
-/// Who is signed in, and where. Kept in the Keychain.
+/// Who is signed in, and where. Kept in `accounts.json`.
 @derive(std.Json, Eq)
 pub struct Session {
     server: str
