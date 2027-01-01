@@ -269,6 +269,7 @@ fn State.load_detail(mut s: State, ix: u64) {
     s.pages[ix].outdated = false
     s.pages[ix].error = ""
     s.pages[ix].loading = !s.pages[ix].full
+    s.pages[ix].asked_at = s.now
     s.send(.Item(key), if item.is_program() { Request.get("/LiveTv/Programs/${item.id}", [("userId", uid.clone())]) } else { Request.item(uid, item.id) })
     let main = s.pages[ix].main.id.clone()
     if !main.is_empty() { s.send(.Version { page: key, id: main.clone() }, Request.item(uid, main)) }

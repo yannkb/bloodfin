@@ -29,6 +29,9 @@ const DISK_SHARE: f64 = 4.0
 /// With less than this left on the disk, in bytes, nothing is read ahead onto it. Looked at every so often.
 const LEAST_ROOM: f64 = 3000000000.0
 const ROOM_EVERY: u64 = 20 * SECOND
+/// What is read ahead of a file nobody has asked for. All that `unveil` sets again is in here, so that mpv puts it
+/// back after the file, and none of it stays on for the next one.
+const LITTLE_AHEAD: str = "cache-on-disk=no,cache-secs=2,demuxer-max-bytes=2MiB,demuxer-max-back-bytes=1MiB"
 
 pub struct Outside {
     /// Where settings are kept, or "" to keep nothing.
@@ -198,6 +201,7 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     }
     s.zone = zone
     s.has_sheet = Native.has_sheet(r.window_handle(ui.app.MAIN)) != 0
+    s.holds_back = Native.holds_back(r.window_handle(ui.app.MAIN)) != 0
     let away = Native.is_away() != 0
     s.look_small(away, away && s.shrinks_by_itself() && Native.is_covered(r.window_handle(ui.app.MAIN)) != 0, o.small != 0)
     let screen = Native.window_fullscreen(r.window_handle(ui.app.MAIN))
@@ -216,7 +220,7 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
             changed = true
         }
         // A song has no picture to make room for.
-        if s.player.fills() && o.small == 0 { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
+        if s.player.fills() && s.player.opened && o.small == 0 { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
     }
 
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return changed }
@@ -438,7 +442,7 @@ fn Outside.player_news(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app
     while o.mpv.next() is .Some(e) {
         if e is .Number { name, value } { match name { "video-params/aspect" => o.shape = value, "video-params/rotate" => o.lies = value == 90.0 || value == 270.0, _ => {} } }
         s.on_news(e.clone())
-        changed = true
+        if s.player.is_open() { changed = true }
     }
     let (at, cached) = o.mpv.clock()
     s.on_clock(at, cached)
@@ -621,15 +625,13 @@ fn Outside.small_window(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
 /// Opens a stream now, or has it follow the current one.
 fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
     if !o.open_player(mut s) {
-        s.fail_playback(s.player.key, "The video engine didn't start.")
+        if l.unseen { s.give_up_ready() } else { s.fail_playback(s.player.key, "The video engine didn't start.") }
         return
     }
-    if l.video { o.make_screen(mut s, mut r, l) }
-    // Twenty minutes ahead in one go, on the disk instead of in memory: a weak connection has time to recover,
-    // and the server's disk can rest. mpv only ever adds to the file, and drops it when the film ends.
-    let room = o.disk_room()
-    o.far = s.prefs.read_ahead && !s.player.near && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < room && room > LEAST_ROOM && !o.dir.is_empty()
-    let ahead = if o.far { "cache-on-disk=yes,cache-secs=1200,demuxer-max-bytes=100MiB,demuxer-max-back-bytes=30MiB" } else { "demuxer-max-bytes=150MiB,demuxer-max-back-bytes=50MiB" }
+    // Without a place for the picture none is drawn, and without one mpv keeps no frames of it for the screen.
+    if l.video && !l.unseen { o.make_screen(mut s, mut r, l) }
+    // Nobody has asked for it: only so much that it starts at once.
+    let ahead = if l.unseen { LITTLE_AHEAD.clone() } else { std.text.join(["${name}=${value}" for (name, value) in o.read_ahead(s, l)], ",") }
     // A list with the name of a film would send mpv to any address. What follows a real one mustn't be opened early:
     // mpv does that by the rules of what plays.
     let lists = if l.list { "access-references=yes,demuxer-lavf-o=,prefetch-playlist=no" } else { std.text.join(one_file(), ",") }
@@ -639,6 +641,23 @@ fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
         o.mpv.set("pause", if l.paused { "yes" } else { "no" })
     }
     o.mpv.command(["loadfile", l.url.clone(), if l.follow { "append-play" } else { "replace" }, "-1", options])
+}
+
+/// What is read ahead of what plays. Twenty minutes in one go, on the disk instead of in memory: a weak connection has
+/// time to recover, and the server's disk can rest. mpv only ever adds to the file, and drops it when the film ends.
+fn Outside.read_ahead(mut o: Outside, s: State, l: Load) -> Vec<(str, str)> needs { Native } {
+    let room = o.disk_room()
+    o.far = s.prefs.read_ahead && !s.player.near && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < room && room > LEAST_ROOM && !o.dir.is_empty()
+    if o.far { [("cache-on-disk", "yes"), ("cache-secs", "1200"), ("demuxer-max-bytes", "100MiB"), ("demuxer-max-back-bytes", "30MiB")] } else { [("demuxer-max-bytes", "150MiB"), ("demuxer-max-back-bytes", "50MiB")] }
+}
+
+/// What was opened before anyone asked shows now, reads ahead as usual and plays.
+fn Outside.unveil(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
+    if l.video { o.make_screen(mut s, mut r, l) }
+    // Back from the little it was opened with.
+    o.mpv.set("cache-secs", "3600000")
+    for (name, value) in o.read_ahead(s, l) { o.mpv.set(name, value) }
+    o.mpv.set("pause", if l.paused { "yes" } else { "no" })
 }
 
 /// `ONE_FILE` as mpv's options.
@@ -691,6 +710,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .KeepAccounts => o.keep_accounts(mut s)
         .KeepPrefs => o.unkept = true
         .Load(l) => o.load(mut s, mut r, l)
+        .Unveil(l) => o.unveil(mut s, mut r, l)
         .Command(args) => o.mpv.command(args)
         .Set { name, value } => o.mpv.set(name, value)
         .NowPlaying => if s.player.is_open() {

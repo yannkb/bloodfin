@@ -77,6 +77,8 @@ void jf_line_close(void);
 // --- macOS (mac.m)
 void jf_app_setup(void);
 int32_t jf_modifiers(void); // the keys held now: 1 for Command, 2 for Shift
+// 1 while nothing should be got ready unasked: the window can't be seen, the line is expensive or constrained, or memory is short
+int32_t jf_holds_back(uint64_t window);
 int32_t jf_right_click(void); // 1 once for each right click in a window, or click with Ctrl held
 uint64_t jf_video_open(uint64_t window); // a layer for `jf_mpv_layer` behind the window's UI, 0 without a window
 void jf_video_close(void);
