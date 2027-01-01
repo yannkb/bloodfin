@@ -223,6 +223,7 @@ fn State.on_party_act(mut s: State, a: PartyAct) {
         .Halt => s.halt_party()
         .Follow => {
             s.party.follows = true
+            s.drop_ahead()
             s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":false}")
             s.party.opens = true
             s.open_party_title()
@@ -267,6 +268,8 @@ fn State.on_joined(mut s: State, c: Circle) {
     if s.remote.is_on() { s.play_here() }
     s.party = Party { id: c.group_id.clone(), name: c.group_name.clone(), members: c.participants.clone(), since: moment(c.last_updated_at), brings, probe_at: .Some(s.now) }
     s.set_speed(1.0)
+    // In a group nothing follows but what the group says.
+    s.drop_ahead()
     if !brings {
         s.end_playback()
         s.say("You are in “${c.group_name}”. What anyone in it plays, all of you see.")

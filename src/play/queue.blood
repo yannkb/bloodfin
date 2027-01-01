@@ -5,6 +5,9 @@ namespace bloodfin
 pub const LIST_MOST: u64 = 300
 /// So many seconds before its end the next title is opened, so that it follows without a gap.
 const EARLY: f64 = 45.0
+/// A song is small enough to be opened as soon as the one before it is read to its end, so that Next is there at
+/// once. One over so many bytes waits like everything else: it is held until its turn.
+const EARLY_MOST: i64 = 100000000
 
 /// The titles of a list and which one plays. Empty when something plays by itself.
 pub struct Queue {
@@ -43,6 +46,8 @@ pub struct Ahead {
     has_start: bool = false
     /// mpv will go on to it by itself.
     queued: bool = false
+    /// It was asked about before its last seconds, as a song after a song is.
+    early: bool = false
 }
 
 pub fn Queue.is_list(q: Queue) -> bool { q.items.len() > 1 }
@@ -312,9 +317,14 @@ fn Way.choices(w: Way) -> Choices { Choices { version: w.source.id.clone(), audi
 fn State.prepare_next(mut s: State) {
     let p = s.player
     let total = p.total()
-    if !p.started || p.ahead.is_some() || p.scrub.is_some() || total <= 0.0 || !s.goes_on() || s.queue.repeat == .One || s.in_party() || s.asks_first() { return }
-    if total - p.position > EARLY * p.speed || p.duration <= 0.0 { return }
+    if !p.started || p.scrub.is_some() || total <= 0.0 || !s.goes_on() || s.queue.repeat == .One || s.in_party() || s.asks_first() { return }
+    if p.duration <= 0.0 { return }
+    let late = total - p.position <= EARLY * p.speed
+    // One that couldn't be had early, or wasn't to be, is asked for again in the last seconds.
+    if p.ahead is .Some(a) && !(late && a.early && a.key == 0) { return }
     let .Some(item) = p.next else { return }
+    // Before its end is read mpv opens nothing behind a song, and one that broke off would lead into the next.
+    if !late && !(p.item.is("Audio") && item.is("Audio") && p.cached >= p.duration - 1.0) { return }
     // One that is to start at a certain place is opened there when it is its turn. Where the same one twice in a row
     // starts, the server knows only once this one has ended.
     if (s.queue.wished == item.id && s.queue.from.is_some()) || (p.item.id == item.id && item.keeps_place()) { return }
@@ -325,7 +335,7 @@ fn State.prepare_next(mut s: State) {
     let like = if item.series_id.is_some() && item.series_id == s.player.item.series_id { (s.player.way.source.name ?? "").clone() } else { "" }
     let follows = s.is_followed_by(item)
     let places = item.keeps_place()
-    s.player.ahead = .Some(Ahead { key, item: item.clone(), how: move how, kept_as: kept.clone(), like: move like, follows, has_start: !places })
+    s.player.ahead = .Some(Ahead { key, item: item.clone(), how: move how, kept_as: kept.clone(), like: move like, follows, has_start: !places, early: !late })
     s.send(.Playback(key), move request)
     if places { s.send(.Place { key, id: kept.clone() }, Request.user_data(s.uid(), kept)) }
 }
@@ -348,7 +358,10 @@ fn State.ahead_way(mut s: State, body: [u8]) {
                     next.has_start = !next.item.keeps_place()
                     if !next.has_start { s.send(.Place { key: next.key, id: id.clone() }, Request.user_data(s.uid(), id)) }
                 }
-                if next.follows && way.follow(if s.player.ready { s.player.way } else { s.player.was }) {
+                // What the server converts it would start on for nothing, and a huge file would be held for long.
+                if next.early && (way.may_be_list() || (way.source.size ?? 0) > EARLY_MOST) {
+                    next.key = 0
+                } else if next.follows && way.follow(if s.player.ready { s.player.way } else { s.player.was }) {
                     next.follows = false
                     next.how = way.choices()
                     s.send(.Playback(next.key), Request.playback(s.uid(), next.item, next.how, s.prefs.bitrate, 0.0))
@@ -385,10 +398,22 @@ fn State.queue_ahead(mut s: State) {
     s.outbox.push(.Load(move load))
 }
 
-/// What is known already about `id`, when that is the title being opened early.
-fn State.take_ahead(mut s: State, id: str) -> Option<Ahead> {
+/// Hands the next title to mpv anew, with the gain it has now. The address stays the same.
+fn State.queue_anew(mut s: State, was_loud: bool) {
+    let .Some(a) = s.player.ahead else { return }
+    // At the very end mpv may be on to it already; `begin` then sets its gain.
+    if !a.queued || s.player.total() - s.player.position < 2.0 { return }
+    if gain_with(a.item, was_loud) == gain_with(a.item, s.prefs.same_loudness) { return }
+    s.player.ahead = .Some(Ahead { queued: false, ..a.clone() })
+    s.outbox.push(.Command(["playlist-clear"]))
+    s.queue_ahead()
+}
+
+/// What is known already about `id`, when that is the title being opened early, and not in another version than the
+/// one chosen, if any was.
+fn State.take_ahead(mut s: State, id: str, version: str) -> Option<Ahead> {
     let taken = std.mem.replace(mut s.player.ahead, .None)
-    if taken is .Some(a) && a.key != 0 && a.item.id == id { return .Some(a.clone()) }
+    if taken is .Some(a) && a.key != 0 && a.item.id == id && (version.is_empty() || version == a.how.version || version == a.way.source.id) { return .Some(a.clone()) }
     .None
 }
 

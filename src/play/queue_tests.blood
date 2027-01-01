@@ -507,3 +507,292 @@ test "whoever stops while trailers are looked for sees neither them nor the film
     ends(mut t)
     assert answer(mut t, "/Items/m/Intros", 200, list_json([trailer("t1")], 1)) && t.player.item.id == "t1"
 }
+
+fn gained(n: u64) -> Item { Item { normalization_gain: .Some(0.0 - n.to_f64()), ..song("$n") } }
+
+/// A song the server has as a file of a few MB, and one it has to convert.
+const SONG: str = "{\"MediaSources\":[{\"Id\":\"v1\",\"Protocol\":\"File\",\"Size\":9600000,\"SupportsDirectPlay\":true}],\"PlaySessionId\":\"ps\"}"
+const CONVERTED: str = "{\"MediaSources\":[{\"Id\":\"v1\",\"Protocol\":\"File\",\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/audio/x/master.m3u8\"}],\"PlaySessionId\":\"ps\"}"
+
+/// Seven songs of 200 seconds, the first of which has just begun to play.
+fn first_song() -> State {
+    let s = signed_in()
+    s.play_list([gained(n) for n in 1u64..8], 0, false, .None)
+    assert answer(mut s, "/Items/1/PlaybackInfo", 200, SONG)
+    start_film(mut s, 200.0)
+    s.outbox = []
+    s
+}
+
+/// The gain of what was last handed to mpv to follow.
+fn following_gain(s: State) -> Option<f64> {
+    let found: Option<f64> = .None
+    for j in s.outbox { if j is .Load(l) && l.follow { found = .Some(l.gain) } }
+    found
+}
+
+/// The clock of mpv once it has read the whole song.
+fn reads_all(mut s: State, at: f64) {
+    s.now += SECOND / 2
+    s.on_clock(at, 200.0)
+}
+
+test "the song after a song is opened as soon as that one is read" {
+    let s = first_song()
+    s.now += SECOND / 2
+    s.on_clock(1.0, 60.0)
+    // Before that its stream may break off, and mpv would go on into the next.
+    assert waiting(s, "/PlaybackInfo") == 0
+    reads_all(mut s, 2.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG)
+    assert following_gain(s) == .Some(-2.0)
+    plays_at(mut s, 170.0)
+    assert waiting(s, "/PlaybackInfo") == 0
+    s.outbox = []
+    press(mut s, .Next)
+    assert s.player.item.id == "2" && was_told(s, "playlist-next weak") && waiting(s, "/Items/2/PlaybackInfo") == 0
+}
+
+test "only a song after a song is opened early" {
+    for (first, second, early) in [(song("a"), clip("b"), false), (clip("a"), song("b"), false), (clip("a"), clip("b"), false), (song("a"), song("b"), true)] {
+        let s = signed_in()
+        s.play_list([first.clone(), second.clone()], 0, false, .None)
+        opens(mut s)
+        s.outbox = []
+        s.now += SECOND / 2
+        s.on_clock(1.0, 600.0)
+        assert (waiting(s, "/Items/b/PlaybackInfo") == 1) == early
+    }
+}
+
+test "the song opened early is taken only for the version that was chosen" {
+    let s = first_song()
+    reads_all(mut s, 1.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG)
+    s.outbox = []
+    let other = s.queue.items[1].clone()
+    s.begin(other.clone(), Choices { version: "v2" }, .None)
+    assert was_told(s, "stop") && s.player.ahead.is_none() && s.player.item.id == "2"
+    assert waiting(s, "/Items/2/PlaybackInfo") == 1 && sent(s, "/PlaybackInfo").contains("\"MediaSourceId\":\"v2\"")
+    // The one that was opened is taken, as is any when none was chosen.
+    for version in ["", "v1"] {
+        let v = first_song()
+        reads_all(mut v, 1.0)
+        assert answer(mut v, "/Items/2/PlaybackInfo", 200, SONG)
+        v.outbox = []
+        v.begin(other.clone(), Choices { version: version.clone() }, .None)
+        assert was_told(v, "playlist-next weak") && waiting(v, "/PlaybackInfo") == 0 && v.player.item.id == "2"
+    }
+}
+
+test "only a song whose loudness differs is handed to mpv anew" {
+    // A song with no gain of its own, and a video, are left where they are.
+    let s = signed_in()
+    s.play_list([song("1"), song("2"), song("3")], 0, false, .None)
+    assert answer(mut s, "/Items/1/PlaybackInfo", 200, SONG)
+    start_film(mut s, 200.0)
+    s.outbox = []
+    reads_all(mut s, 1.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG)
+    s.outbox = []
+    s.change_prefs { mut p => p.same_loudness = false }
+    assert told(s).is_empty() && s.player.ahead is .Some(a) && a.queued
+    let v = four()
+    v.outbox = []
+    plays_at(mut v, 560.0)
+    assert answer(mut v, "/Items/c/PlaybackInfo", 200, FILE) && answer(mut v, "/UserItems/c/UserData", 200, left_json(0))
+    assert v.player.ahead is .Some(a) && a.queued
+    v.outbox = []
+    v.change_prefs { mut p => p.same_loudness = false }
+    assert told(v).is_empty() && v.player.ahead is .Some(a) && a.queued
+}
+
+test "a switch of loudness in the last seconds counts when the next song begins" {
+    let s = first_song()
+    reads_all(mut s, 1.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG)
+    plays_at(mut s, 199.0)
+    s.outbox = []
+    s.change_prefs { mut p => p.same_loudness = false }
+    assert told(s).is_empty() && s.player.ahead is .Some(a) && a.queued
+    ends(mut s)
+    assert s.player.item.id == "2" && was_told(s, "volume-gain=0.000")
+}
+
+test "how loud the songs are counts for the one opened already, which stays where mpv read it" {
+    let s = first_song()
+    reads_all(mut s, 1.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG)
+    s.outbox = []
+    s.change_prefs { mut p => p.same_loudness = false }
+    assert was_told(s, "playlist-clear") && following_gain(s) == .Some(0.0)
+    assert waiting(s, "/PlaybackInfo") == 0 && s.player.ahead is .Some(a) && a.queued
+}
+
+test "a song to be converted, a huge one and one that couldn't be had wait for the last seconds" {
+    let huge = SONG.replace("9600000", "200000000")
+    for (status, body) in [(200i32, CONVERTED.clone()), (200, huge), (500, "")] {
+        let s = first_song()
+        reads_all(mut s, 1.0)
+        assert answer(mut s, "/Items/2/PlaybackInfo", status, body)
+        reads_all(mut s, 2.0)
+        assert following_gain(s).is_none() && waiting(s, "/PlaybackInfo") == 0
+        plays_at(mut s, 170.0)
+        let again = if status == 200 { body.clone() } else { SONG.clone() }
+        assert answer(mut s, "/Items/2/PlaybackInfo", 200, again)
+        assert following_gain(s) == .Some(-2.0)
+        plays_at(mut s, 171.0)
+        assert waiting(s, "/PlaybackInfo") == 0
+    }
+}
+
+test "a song asked about already is not asked about again at each tick, nor is a video" {
+    let s = first_song()
+    reads_all(mut s, 1.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG) && s.player.ahead is .Some(a) && a.key != 0 && a.queued
+    for at in [2.0f64, 10.0, 60.0, 100.0, 150.0, 160.0] { reads_all(mut s, at); assert waiting(s, "/PlaybackInfo") == 0 }
+    // A video opens in its last seconds, and is asked about then only.
+    let v = four()
+    v.outbox = []
+    plays_at(mut v, 560.0)
+    assert answer(mut v, "/Items/c/PlaybackInfo", 200, FILE)
+    for at in [561.0f64, 570.0, 590.0] { plays_at(mut v, at); assert waiting(v, "/PlaybackInfo") == 0 }
+}
+
+test "one the server converts is asked again in the last seconds, and then is handed to mpv" {
+    let huge = SONG.replace("9600000", "200000000")
+    for way in [CONVERTED.clone(), huge] {
+        let t = first_song()
+        reads_all(mut t, 1.0)
+        assert answer(mut t, "/Items/2/PlaybackInfo", 200, way) && t.player.ahead is .Some(a) && a.key == 0 && !a.queued
+        for at in [2.0f64, 100.0, 154.0] { reads_all(mut t, at); assert waiting(t, "/PlaybackInfo") == 0 }
+        reads_all(mut t, 160.0)
+        assert waiting(t, "/Items/2/PlaybackInfo") == 1
+        assert answer(mut t, "/Items/2/PlaybackInfo", 200, way)
+        let handed = false
+        for j in t.outbox { if j is .Load(l) && l.follow && (l.url.contains("2/stream") || l.url.contains("/audio/x/")) { handed = true } }
+        assert handed && t.player.ahead is .Some(a) && a.queued && a.key != 0
+    }
+}
+
+test "joining a group drops the song that was opened early" {
+    let s = first_song()
+    reads_all(mut s, 1.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG)
+    s.outbox = []
+    s.party.brings = true
+    s.on_joined(Circle { group_id: "g", group_name: "Us" })
+    assert was_told(s, "playlist-clear") && s.player.ahead.is_none()
+}
+
+/// What mpv holds: the song that plays and the one to follow, each as its address and gain.
+struct Core { now: str = "", next: str = "", over: u64 = 0 }
+
+fn Core.hears(mut c: Core, mut s: State) {
+    for j in s.outbox {
+        match j {
+            .Load(l) => if l.follow {
+                if !c.next.is_empty() { c.over += 1 }
+                c.next = "${l.url} ${decimal(l.gain)} ${decimal(l.start)}"
+            } else {
+                c.now = "${l.url} ${decimal(l.gain)} ${decimal(l.start)}"
+                c.next = ""
+            }
+            .Command(args) => {
+                if args[0] == "playlist-clear" { c.next = "" }
+                if args[0] == "stop" { c.now = ""; c.next = "" }
+                if args[0] == "playlist-next" && !c.next.is_empty() { c.now = c.next.clone(); c.next = "" }
+            }
+            .ClosePlayer => { c.now = ""; c.next = "" }
+            _ => {}
+        }
+    }
+    s.outbox.clear()
+}
+
+/// Answers everything that waits. `fails` has the early asks go wrong.
+fn answers(mut s: State, mut c: Core, fails: bool) {
+    while true {
+        let found: u64 = 0
+        let asked = ""
+        for j in s.outbox { if j is .Http { id, url, .. } && found == 0 && s.tags.contains(id) && (url.contains("/PlaybackInfo") || url.contains("/Sessions/Playing")) { found = id; asked = url.clone() } }
+        if found == 0 { break }
+        if !asked.contains("/PlaybackInfo") { s.on_reply(found, 204, []); continue }
+        let early = s.player.ahead is .Some(a) && a.early && asked.contains("/Items/${a.item.id}/")
+        let body = if asked.contains("/Items/5/") { CONVERTED.clone() } else { SONG.clone() }
+        s.on_reply(found, if fails && early { 500 } else { 200 }, std.bytes.of_str(body))
+    }
+    c.hears(mut s)
+}
+
+/// The song at hand opens and starts.
+fn begins(mut s: State, mut c: Core) {
+    answers(mut s, mut c, false)
+    if s.player.is_open() && !s.player.started { start_film(mut s, 200.0) }
+    c.hears(mut s)
+}
+
+/// The clock of mpv. `waits`: as before songs were opened early, when nothing happened until the last 45 seconds.
+/// `read`: the whole song is there.
+fn hears_clock(mut s: State, at: f64, waits: bool, read: bool) {
+    s.now += SECOND / 2
+    if !s.player.is_open() { return }
+    if waits && at < 155.0 { s.player.position = at } else { s.on_clock(at, if read { 200.0 } else { at }) }
+}
+
+fn one_step(mut s: State, mut c: Core, what: u64, n: u64, at: f64, waits: bool, fails: bool) {
+    s.now += SECOND
+    hears_clock(mut s, at, waits, n % 5 != 0)
+    answers(mut s, mut c, fails)
+    let size = s.queue.items.len()
+    let other = if size == 0 { 0 } else { n % size }
+    match what {
+        0 => press(mut s, .Next)
+        1 => press(mut s, .Previous)
+        2 => press(mut s, .Jump(other))
+        3 => press(mut s, .Repeat(match n % 3 { 0 => .Off, 1 => .All, _ => .One }))
+        4 => press(mut s, .Shuffle(n % 2 == 0))
+        5 => s.enqueue([gained(1 + n % 7)], n % 2 == 0)
+        6 => s.dequeue(other)
+        7 => s.move_in_queue(other, n % 2 == 0)
+        8 => if n % 4 == 0 { s.clear_queue() }
+        9 => s.change_prefs { mut p => p.same_loudness = n % 2 == 0 }
+        10 => if !s.player.is_open() || n % 4 == 0 { s.play_list([gained(k) for k in 1u64..2 + n % 7], n % 3, false, .None) }
+        // The song runs to its end, and mpv goes on by itself to what it was given.
+        11 | 12 => if s.player.is_open() {
+            hears_clock(mut s, 199.0, waits, true)
+            answers(mut s, mut c, fails)
+            c.now = std.mem.take(mut c.next)
+            s.on_news(.Ended { reason: .Finished, message: "", at: 199.9 })
+        }
+        _ => {}
+    }
+    begins(mut s, mut c)
+}
+
+test "opening songs early changes nothing in what plays, from where, or how loud" {
+    let seed: u64 = 20261231
+    let changes: u64 = 0
+    for _ in 0u64..60 {
+        let (a, b) = (first_song(), first_song())
+        let (ca, cb) = (Core {}, Core {})
+        ca.now = "http://srv/Audio/1/stream?static=true&mediaSourceId=v1&playSessionId=ps&ApiKey=tok -1.000 0.000"
+        cb.now = ca.now.clone()
+        for _ in 0u64..100 {
+            seed = mixed(seed)
+            let (what, n) = (seed % 14, (seed >> 8) % 1000)
+            let at = ((seed >> 24) % 160).to_f64() + 1.0
+            let was = a.player.item.id.clone()
+            one_step(mut a, mut ca, what, n, at, false, (seed >> 40) % 8 == 0)
+            one_step(mut b, mut cb, what, n, at, true, false)
+            if a.player.item.id != was { changes += 1 }
+            assert a.player.item.id == b.player.item.id && a.player.position == b.player.position
+            assert order(a) == order(b)
+            assert ca.now == cb.now
+            // Never more than one ahead, and only what follows.
+            assert ca.over == 0
+            assert ca.next.is_empty() || a.player.next is .Some(x) && (ca.next.contains("/Audio/${x.id}/") || x.id == "5" && ca.next.contains("/audio/x/"))
+        }
+    }
+    assert changes > 1000
+}
