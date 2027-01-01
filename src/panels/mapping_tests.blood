@@ -1,0 +1,60 @@
+/// The page that matches the channels of a tuner to those of the guide.
+namespace bloodfin
+
+fn mapping_pairs() -> str {
+    "{\"ProviderName\":\"G\",\"ProviderChannels\":[{\"Id\":\"p0\",\"Name\":\"Guide 0\"},{\"Id\":\"p1\",\"Name\":\"Guide 1\"},{\"Id\":\"p2\",\"Name\":\"Guide 2\"}],\"TunerChannels\":[{\"Id\":\"a\",\"Name\":\"A\",\"ProviderChannelId\":\"\"},{\"Id\":\"b\",\"Name\":\"B\",\"ProviderChannelId\":\"p1\"},{\"Id\":\"c\",\"Name\":\"C\",\"ProviderChannelId\":\"p2\"},{\"Id\":\"d\",\"Name\":\"D\",\"ProviderChannelId\":\"gone\"}]}"
+}
+
+/// The label each choice of `rows` shows, as `pick` shows it.
+fn pick_labels(rows: Vec<Row>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        if r is .Edit(e) && e.input is .Pick { now, of, .. } {
+            let shown = now.clone()
+            for (value, name) in of { if value == now { shown = name.clone(); break } }
+            out.push(shown)
+        }
+    }
+    out
+}
+
+fn pick_choices(rows: Vec<Row>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in rows { if r is .Edit(e) && e.input is .Pick { of, .. } { out.push(of.len()) } }
+    out
+}
+
+test "a channel shows its choice and only an open one offers the guide" {
+    let s = open_page("channels", "g", [("/LiveTv/ChannelMappingOptions", mapping_pairs())])
+    let rows = s.rows_of(s.page().panel)
+    assert pick_labels(rows.clone()) == ["None", "Guide 1", "Guide 2", "gone"]
+    assert pick_choices(rows.clone()) == [1, 1, 1, 0]
+    act(mut s, .Choose("mapping.TunerChannels.1.ProviderChannelId"))
+    let rows = s.rows_of(s.page().panel)
+    assert pick_labels(rows.clone()) == ["None", "Guide 1", "Guide 2", "gone"]
+    assert pick_choices(rows.clone()) == [1, 3, 1, 0]
+    // The open one offers the guide as it is, and is set to its own choice.
+    if rows[2] is .Edit(e) && e.input is .Pick { now, of, .. } { assert now == "p1" && of == [("p0", "Guide 0"), ("p1", "Guide 1"), ("p2", "Guide 2")] } else { assert false }
+    act(mut s, .Choose("mapping.TunerChannels.0.ProviderChannelId"))
+    let rows = s.rows_of(s.page().panel)
+    if rows[1] is .Edit(e) && e.input is .Pick { now, of, .. } { assert now.is_empty() && of.len() == 4 && of[0] == ("", "None") } else { assert false }
+    // Changed but not saved: the new choice shows its name.
+    act(mut s, .Edit { path: "mapping.TunerChannels.3.ProviderChannelId", how: .Text, text: "p0" })
+    let rows = s.rows_of(s.page().panel)
+    assert pick_labels(rows) == ["None", "Guide 1", "Guide 2", "Guide 0"] && !s.page().panel.new_mappings().is_empty()
+}
+
+test "a thousand channels of five thousand in the guide do not make five million choices" {
+    let prov = ["{\"Id\":\"p$j\",\"Name\":\"Guide $j\"}" for j in 0..5000u64]
+    let tun = ["{\"Id\":\"t$i\",\"Name\":\"T$i\",\"ProviderChannelId\":${if i % 10 == 0 { "\"\"" } else { "\"p${(i * 7) % 5000}\"" }}}" for i in 0..1000u64]
+    let text = "{\"ProviderName\":\"G\",\"ProviderChannels\":[${std.text.join(prov, ",")}],\"TunerChannels\":[${std.text.join(tun, ",")}]}"
+    let s = open_page("channels", "g", [("/LiveTv/ChannelMappingOptions", text)])
+    let rows = s.rows_of(s.page().panel)
+    let many: u64 = 0
+    for n in pick_choices(rows) { many += n }
+    assert pick_labels(s.rows_of(s.page().panel)).len() == 1000 && many < 10000
+    act(mut s, .Choose("mapping.TunerChannels.5.ProviderChannelId"))
+    let open: u64 = 0
+    for n in pick_choices(s.rows_of(s.page().panel)) { open += n }
+    assert open < 20000 && open >= 5000
+}
