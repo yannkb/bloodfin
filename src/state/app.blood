@@ -8,6 +8,9 @@ namespace bloodfin
 pub const SECOND: u64 = 1000000000
 const PAGE_SIZE: u64 = 100
 const HISTORY: u64 = 40
+/// How many pages that were left are kept, and how many titles of a list in each.
+const KEPT: u64 = 24
+const KEPT_TITLES: u64 = 100
 /// How long quitting waits for the server to hear where playback stopped.
 const LAST_WORDS: u64 = 3 * SECOND
 /// The status of a reply that arrived but can't be read.
@@ -156,6 +159,12 @@ pub enum Menu { None, Libraries, User, Peers, Party, Downloads, Filter, Sort, Da
 pub struct Page {
     /// Replies find the page they belong to by this.
     key: u64 = 0
+    /// How much had changed when it was opened; see `State.changes`.
+    as_of: u64 = 0
+    /// What was known of its title when it was opened, before another page's word about it.
+    known: Item = Item {}
+    /// The questions another page answered, which it still shows; see `State.drop_old`.
+    old: Vec<str> = []
     kind: PageKind = .Home
     /// How far each shelf is scrolled to the right, by its key.
     strips: Map<str, f32> = Map.new()
@@ -601,6 +610,10 @@ pub struct State {
 
     /// Visited pages; the last one shows. Empty until someone signs in.
     pages: Vec<Page> = []
+    /// Pages that were left, the last one at the end; see `State.recall`.
+    kept: Vec<Page> = []
+    /// Counts what changed: marks, play, deletion, news. A page keeps what it holds only while this hasn't moved.
+    changes: u64 = 0
     views: Vec<Item> = []
     home: Home = Home {}
     search: Search = Search {}

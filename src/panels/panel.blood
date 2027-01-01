@@ -868,6 +868,8 @@ fn State.send_saves(mut s: State, page: u64, all: Vec<Request>, user: std.json.V
 /// who is to be.
 fn State.on_saved(mut s: State, page: u64, left: Vec<Request>, made: str, user: std.json.Value, why: str, body: [u8]) {
     let fine = why.is_empty()
+    // Of several requests each that got through may have changed what pages show.
+    s.changes += 1
     if fine && !left.is_empty() { s.send_saves(page, left, user); return }
     let at = s.page_index(page)
     if fine && !user.is_null() && decoded<std.json.Value>(body) is .Some(new) && first_policy(user, new) is .Some(r) {

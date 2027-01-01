@@ -177,6 +177,8 @@ fn State.leave(mut s: State, why: str) {
     s.reports = []
     s.marks = Map.new()
     s.pages = []
+    s.kept = []
+    s.changes += 1
     s.views = []
     s.home = Home {}
     s.search = Search {}
