@@ -745,6 +745,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .Visit(url) => if !(try ui.desktop.open_url(url)).is_ok() { s.toast("This link can't be opened.") }
         .OpenWire { url, token } => Native.line_open(std.bytes.of_str(url), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, token)}"))
         .SendWire(text) => Native.line_send(std.bytes.of_str(text))
+        .PingWire => Native.line_ping()
         .CloseWire => Native.line_close()
     }
 }

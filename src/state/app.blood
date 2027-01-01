@@ -370,6 +370,7 @@ pub enum Job {
     /// The live connection to the server; see `wire.blood`.
     OpenWire { url: str, token: str }
     SendWire(str)
+    PingWire
     CloseWire
 }
 
