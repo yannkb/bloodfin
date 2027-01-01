@@ -1,0 +1,417 @@
+/// The next episode: opened early when the credits come near. The helpers are in `app_tests.blood` and
+/// `player_tests.blood`.
+namespace bloodfin
+
+/// The server's mark of the credits, from 90 s before the end of an episode of 1800 s.
+const CREDITS_MARK: str = "{\"Items\":[{\"Type\":\"Outro\",\"StartTicks\":17100000000,\"EndTicks\":18000000000}]}"
+
+/// Episode two with its credits marked, its file read to the end, and the clock at `at`.
+fn credits_at(at: f64) -> State {
+    let s = episode_two()
+    assert answer(mut s, "/MediaSegments/e2", 200, CREDITS_MARK)
+    start_film(mut s, 1800.0)
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(at, 1800.0)
+    s
+}
+
+test "the next episode is opened when the credits come near, once the file is read" {
+    // 45 s before the credits at 1710 s.
+    let s = credits_at(1665.0)
+    assert waiting(s, "/Items/e3/PlaybackInfo") == 1 && waiting(s, "/UserItems/e3/UserData") == 1
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    assert std.text.join(told(s), "\n").contains("follow http://srv/Videos/e3/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag&ApiKey=tok start=0.000")
+    assert s.player.ahead is .Some(a) && a.queued && a.early
+    // Before that, nothing is asked.
+    let t = credits_at(1664.0)
+    assert waiting(t, "/PlaybackInfo") == 0
+}
+
+test "the credits don't open the next episode before the file is read, nor when they are too early in the title" {
+    // Only the part up to the position is read: a stream that broke off would run into the next episode.
+    let s = episode_two()
+    assert answer(mut s, "/MediaSegments/e2", 200, CREDITS_MARK)
+    start_film(mut s, 1800.0)
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(1700.0, 1700.0)
+    assert waiting(s, "/PlaybackInfo") == 0
+    s.now += SECOND / 2
+    s.on_clock(1700.0, 1799.0)
+    assert waiting(s, "/Items/e3/PlaybackInfo") == 1
+    // A mark more than ten minutes before the end may be wrong, even once passed.
+    let t = episode_two()
+    assert answer(mut t, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Outro\",\"StartTicks\":10000000000,\"EndTicks\":18000000000}]}")
+    start_film(mut t, 1800.0)
+    t.outbox = []
+    t.now += SECOND / 2
+    t.on_clock(1600.0, 1800.0)
+    assert waiting(t, "/PlaybackInfo") == 0
+    // One in the last ten minutes counts.
+    let v = episode_two()
+    assert answer(mut v, "/MediaSegments/e2", 200, "{\"Items\":[{\"Type\":\"Outro\",\"StartTicks\":12500000000,\"EndTicks\":18000000000}]}")
+    start_film(mut v, 1800.0)
+    v.outbox = []
+    v.now += SECOND / 2
+    v.on_clock(1205.0, 1800.0)
+    assert waiting(v, "/Items/e3/PlaybackInfo") == 1
+}
+
+test "the credits are no reason to open the next episode when they are turned off" {
+    let s = episode_two()
+    s.prefs.outro = .Nothing
+    assert answer(mut s, "/MediaSegments/e2", 200, CREDITS_MARK)
+    start_film(mut s, 1800.0)
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(1700.0, 1800.0)
+    assert waiting(s, "/PlaybackInfo") == 0
+}
+
+test "an episode is not held back for its size, but one the server converts waits for the last seconds" {
+    let big = FILE.replace("\"Container\":\"mkv\",", "\"Container\":\"mkv\",\"Size\":300000000,")
+    let s = credits_at(1700.0)
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, big) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    assert s.player.ahead is .Some(a) && a.key != 0 && a.queued
+    let converted = FILE.replace("\"SupportsDirectPlay\":true,", "\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/e3/master.m3u8\",")
+    let t = credits_at(1700.0)
+    assert answer(mut t, "/Items/e3/PlaybackInfo", 200, converted) && answer(mut t, "/UserItems/e3/UserData", 200, left_json(0))
+    assert t.player.ahead is .Some(a) && a.key == 0 && !a.queued && told(t).is_empty()
+    // In the last seconds it is asked for again and handed to mpv.
+    t.outbox = []
+    t.now += SECOND / 2
+    t.on_clock(1760.0, 1800.0)
+    assert waiting(t, "/Items/e3/PlaybackInfo") == 1
+    assert answer(mut t, "/Items/e3/PlaybackInfo", 200, converted) && answer(mut t, "/UserItems/e3/UserData", 200, left_json(0))
+    assert t.player.ahead is .Some(a) && a.key != 0 && a.queued
+}
+
+test "going back before the credits lets the episode that was opened go" {
+    let s = credits_at(1700.0)
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    assert s.player.ahead is .Some(a) && a.queued
+    s.outbox = []
+    press(mut s, .SeekTo(300.0))
+    s.now += SECOND / 2
+    s.on_clock(301.0, 1800.0)
+    assert was_told(s, "playlist-clear") && s.player.ahead.is_none()
+    // It is opened again the next time the credits come near.
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(1700.0, 1800.0)
+    assert waiting(s, "/Items/e3/PlaybackInfo") == 1
+    // What the last 45 s opened stays where it is, as it did before.
+    let t = episode_two()
+    start_film(mut t, 1800.0)
+    plays_at(mut t, 1760.0)
+    assert answer(mut t, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut t, "/UserItems/e3/UserData", 200, left_json(0))
+    t.outbox = []
+    press(mut t, .SeekTo(300.0))
+    t.now += SECOND / 2
+    t.on_clock(301.0, 1800.0)
+    assert !was_told(t, "playlist-clear") && t.player.ahead is .Some(a) && a.queued
+}
+
+test "a jump with the memory of what is read unknown keeps the next title open" {
+    // A song opened early stays where it was through a jump inside the song.
+    let s = first_song()
+    reads_all(mut s, 1.0)
+    assert answer(mut s, "/Items/2/PlaybackInfo", 200, SONG) && s.player.ahead is .Some(a) && a.queued
+    s.outbox = []
+    press(mut s, .SeekTo(100.0))
+    s.now += SECOND / 2
+    s.on_clock(100.0, NOWHERE)
+    assert !was_told(s, "playlist-clear") && s.player.ahead is .Some(a) && a.queued && waiting(s, "/PlaybackInfo") == 0
+    // And an episode opened for the credits through a jump inside them.
+    let t = credits_at(1700.0)
+    assert answer(mut t, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut t, "/UserItems/e3/UserData", 200, left_json(0))
+    t.outbox = []
+    press(mut t, .SeekTo(1715.0))
+    t.now += SECOND / 2
+    t.on_clock(1715.0, NOWHERE)
+    assert !was_told(t, "playlist-clear") && t.player.ahead is .Some(a) && a.queued && waiting(t, "/PlaybackInfo") == 0
+}
+
+test "a song after an episode is not opened at the credits" {
+    let s = episode_two()
+    assert answer(mut s, "/MediaSegments/e2", 200, CREDITS_MARK)
+    start_film(mut s, 1800.0)
+    s.player.next = .Some(song("s1"))
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(1700.0, 1800.0)
+    assert waiting(s, "/PlaybackInfo") == 0
+}
+
+/// Episode two with the third opened and waiting for the credits, at 1700 s.
+fn waiting_next() -> State {
+    let s = credits_at(1700.0)
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    assert s.player.ahead is .Some(a) && a.queued
+    s
+}
+
+test "the read-ahead of the next episode is held only while it waits and what plays is read" {
+    let s = waiting_next()
+    assert s.holds_ahead()
+    // Next uses what waits.
+    press(mut s, .Next)
+    assert s.player.item.id == "e3" && !s.holds_ahead()
+    // Going on by itself uses it too.
+    let t = waiting_next()
+    t.on_news(.Ended { reason: .Finished, message: "", at: 1799.9 })
+    assert t.player.item.id == "e3" && !t.holds_ahead()
+    // Going back before the credits lets it go.
+    let v = waiting_next()
+    press(mut v, .SeekTo(300.0))
+    v.now += SECOND / 2
+    v.on_clock(301.0, 1800.0)
+    assert v.player.ahead.is_none() && !v.holds_ahead()
+    // Dropping it, stopping, starting another title.
+    let w = waiting_next(); w.drop_ahead()
+    assert !w.holds_ahead()
+    let x = waiting_next(); press(mut x, .Stop)
+    assert !x.holds_ahead()
+    let y = waiting_next(); y.play_list([clip("x")], 0, false, .None)
+    assert !y.holds_ahead()
+    // A song after a song is not held.
+    let z = first_song()
+    reads_all(mut z, 1.0)
+    assert answer(mut z, "/Items/2/PlaybackInfo", 200, SONG) && z.player.ahead is .Some(a) && a.queued
+    assert !z.holds_ahead()
+    // Nor is one whose file that plays has not been read to its end.
+    let u = episode_two()
+    start_film(mut u, 1800.0)
+    plays_at(mut u, 1760.0)
+    assert answer(mut u, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut u, "/UserItems/e3/UserData", 200, left_json(0))
+    assert u.player.ahead is .Some(a) && a.queued && !u.holds_ahead()
+}
+
+fn answer_next(mut s: State) {
+    for _ in 0..4 {
+        let did = false
+        if answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) { did = true }
+        if answer(mut s, "/UserItems/e3/UserData", 200, left_json(0)) { did = true }
+        if !did { break }
+    }
+}
+
+/// One state with the third episode opened at the credits, and one where it was opened in the last 45 s.
+fn early_and_late() -> (State, State) {
+    let a = waiting_next()
+    let b = episode_two()
+    start_film(mut b, 1800.0)
+    b.outbox = []
+    b.now += SECOND / 2
+    b.on_clock(1760.0, 1800.0)
+    assert answer(mut b, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut b, "/UserItems/e3/UserData", 200, left_json(0))
+    assert b.player.ahead is .Some(z) && z.queued
+    (a, b)
+}
+
+fn ask_again(mut s: State) {
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(s.player.position, 1800.0)
+    answer_next(mut s)
+}
+
+test "a change while the episode waits at the credits acts as in the last 45 s" {
+    // Another sound track and another subtitle: both let go and ask again with the choice.
+    for as_subtitle in [false, true] {
+        let (a, b) = early_and_late()
+        if as_subtitle { press(mut a, .Subtitle(0)); press(mut b, .Subtitle(0)) } else { press(mut a, .Audio(4)); press(mut b, .Audio(4)) }
+        assert was_told(a, "playlist-clear") && was_told(b, "playlist-clear")
+        assert a.player.ahead.is_none() && b.player.ahead.is_none()
+        ask_again(mut a); ask_again(mut b)
+        assert a.player.ahead is .Some(x) && x.queued && b.player.ahead is .Some(y) && y.queued
+        assert std.text.join(told(a), "\n") == std.text.join(told(b), "\n")
+    }
+    // Speed: both keep what waits.
+    let (a, b) = early_and_late()
+    a.outbox = []; b.outbox = []
+    press(mut a, .SpeedBy(1)); press(mut b, .SpeedBy(1))
+    assert a.player.speed == b.player.speed && a.player.ahead is .Some(x) && x.queued && b.player.ahead is .Some(y) && y.queued
+    assert std.text.join(told(a), "\n") == std.text.join(told(b), "\n")
+    // A quality limit and another version: both start the title anew and let what waits go.
+    let (a, b) = early_and_late()
+    press(mut a, .Limit(720000)); press(mut b, .Limit(720000))
+    assert a.player.ahead.is_none() && b.player.ahead.is_none() && waiting(a, "/Items/e2/PlaybackInfo") == 1 && waiting(b, "/Items/e2/PlaybackInfo") == 1
+    assert sent(a, "/Items/e2/PlaybackInfo").contains("\"MaxStreamingBitrate\":720000") && sent(b, "/Items/e2/PlaybackInfo").contains("\"MaxStreamingBitrate\":720000")
+    let (c, d) = early_and_late()
+    let e = c.player.item.clone()
+    c.begin(e.clone(), Choices { version: "v2" }, .None); d.begin(e.clone(), Choices { version: "v2" }, .None)
+    assert c.player.ahead.is_none() && d.player.ahead.is_none() && waiting(c, "/Items/e2/PlaybackInfo") == 1 && waiting(d, "/Items/e2/PlaybackInfo") == 1
+    assert sent(c, "/Items/e2/PlaybackInfo").contains("\"MediaSourceId\":\"v2\"") && sent(d, "/Items/e2/PlaybackInfo").contains("\"MediaSourceId\":\"v2\"")
+}
+
+test "credits skipped by themselves go on with the episode opened early" {
+    let s = episode_two()
+    s.prefs.outro = .Skip
+    assert answer(mut s, "/MediaSegments/e2", 200, CREDITS_MARK)
+    start_film(mut s, 1800.0)
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(1666.0, 1800.0)
+    assert waiting(s, "/Items/e3/PlaybackInfo") == 1
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(0))
+    s.outbox = []
+    s.now += SECOND / 2
+    s.on_clock(1710.0, 1800.0)
+    assert s.player.item.id == "e3" && was_told(s, "playlist-next weak") && waiting(s, "/Items/e3/PlaybackInfo") == 0
+}
+
+test "the credits open nothing while playing on waits for a click, a group or a wish" {
+    for way in ["repeat", "declined", "still there", "scrub", "wished", "group"] {
+        let s = episode_two()
+        assert answer(mut s, "/MediaSegments/e2", 200, CREDITS_MARK)
+        start_film(mut s, 1800.0)
+        s.outbox = []
+        match way {
+            "repeat" => press(mut s, .Repeat(.One))
+            "declined" => press(mut s, .Decline)
+            "still there" => s.prefs.still_there = 1
+            "scrub" => press(mut s, .Scrub(0.5))
+            "wished" => { s.queue.wished = "e3"; s.queue.from = .Some(300.0) }
+            _ => s.party = Party { id: "g", follows: true }
+        }
+        s.now += SECOND / 2
+        s.on_clock(1700.0, 1800.0)
+        assert waiting(s, "/PlaybackInfo") == 0
+    }
+}
+
+/// What mpv holds and what the server was told.
+struct Twinned {
+    core: Core = Core {}
+    /// The reports sent, one per line: method, address and body.
+    said: str = ""
+    /// How many times the early ask about the next episode was answered.
+    taken: u64 = 0
+}
+
+fn seven_episodes() -> Vec<Item> {
+    let all: Vec<Item> = []
+    for n in 1u64..8 { all.push(decoded<Item>(std.bytes.of_str(episode_json(n, 0))) ?? Item {}) }
+    all
+}
+
+/// Answers what plays and what is asked about it. `refused`: the early ask about the next episode fails.
+fn twin_answers(mut s: State, mut w: Twinned, refused: bool) {
+    while true {
+        let found: u64 = 0
+        let asked = ""
+        let method = ""
+        let body_in = ""
+        for j in s.outbox {
+            if j is .Http { id, url, request, .. } && found == 0 && s.tags.contains(id)
+                && (url.contains("/PlaybackInfo") || url.contains("/Sessions/Playing") || url.contains("/UserItems/") || url.contains("/MediaSegments/") || url.contains("/Items/e")) {
+                found = id
+                asked = url.clone()
+                method = request.method.clone()
+                body_in = request.body.clone()
+            }
+        }
+        if found == 0 { break }
+        if asked.contains("/PlaybackInfo") {
+            let early = s.player.ahead is .Some(a) && a.early && asked.contains("/Items/${a.item.id}/")
+            if early && !refused { w.taken += 1 }
+            s.on_reply(found, if early && refused { 500 } else { 200 }, std.bytes.of_str(FILE))
+        } else if asked.contains("/MediaSegments/") {
+            s.on_reply(found, 200, std.bytes.of_str(CREDITS_MARK))
+        } else if asked.contains("/UserItems/") {
+            s.on_reply(found, 200, std.bytes.of_str(left_json(0)))
+        } else if asked.contains("/Sessions/Playing") {
+            w.said = "${w.said}$method $asked $body_in\n"
+            s.on_reply(found, 204, [])
+        } else {
+            let n: u64 = 0
+            for k in 1u64..8 { if asked.contains("/Items/e$k") { n = k } }
+            let body = if n > 0 { episode_json(n, 0) } else { "{}" }
+            s.on_reply(found, 200, std.bytes.of_str(body))
+        }
+    }
+    w.core.hears(mut s)
+}
+
+fn twin_begins(mut s: State, mut w: Twinned, refused: bool) {
+    twin_answers(mut s, mut w, refused)
+    if s.player.is_open() && !s.player.started {
+        s.on_news(.Loaded)
+        s.on_news(.Number { name: "duration", value: 1800.0 })
+        s.on_news(.Restarted)
+        twin_answers(mut s, mut w, refused)
+    }
+}
+
+fn first_show(mut w: Twinned, refused: bool) -> State {
+    let s = signed_in()
+    s.play_list(seven_episodes(), 1, false, .None)
+    twin_begins(mut s, mut w, refused)
+    s.outbox = []
+    s
+}
+
+fn twin_clock(mut s: State, at: f64, read: bool) {
+    s.now += SECOND / 2
+    if !s.player.is_open() { return }
+    s.on_clock(at, if read { 1800.0 } else { at })
+}
+
+fn twin_step(mut s: State, mut w: Twinned, what: u64, n: u64, at: f64, refused: bool, read: bool) {
+    s.now += SECOND
+    twin_clock(mut s, at, read)
+    twin_answers(mut s, mut w, refused)
+    let size = s.queue.items.len()
+    let other = if size == 0 { 0 } else { n % size }
+    match what {
+        0 => press(mut s, .Next)
+        1 => press(mut s, .Previous)
+        2 => press(mut s, .Jump(other))
+        3 => press(mut s, .Repeat(match n % 3 { 0 => .Off, 1 => .All, _ => .One }))
+        4 => press(mut s, .Shuffle(n % 2 == 0))
+        5 => s.enqueue([decoded<Item>(std.bytes.of_str(episode_json(1 + n % 7, 0))) ?? Item {}], n % 2 == 0)
+        6 => s.dequeue(other)
+        7 => s.move_in_queue(other, n % 2 == 0)
+        8 => if n % 4 == 0 { s.clear_queue() }
+        9 => s.change_prefs { mut p => p.outro = match n % 3 { 0 => .Ask, 1 => .Skip, _ => .Nothing } }
+        10 => if !s.player.is_open() || n % 4 == 0 { s.play_list(seven_episodes(), n % 3, false, .None) }
+        11 => press(mut s, .SeekTo((n % 1800).to_f64()))
+        12 => if s.player.is_open() && !s.player.started { twin_begins(mut s, mut w, refused) }
+        // The episode runs to its end, and mpv goes on by itself to what it was given.
+        13 | 14 => if s.player.is_open() {
+            twin_clock(mut s, 1799.0, true)
+            twin_answers(mut s, mut w, refused)
+            w.core.now = std.mem.take(mut w.core.next)
+            s.on_news(.Ended { reason: .Finished, message: "", at: 1799.9 })
+        }
+        _ => {}
+    }
+    twin_begins(mut s, mut w, refused)
+}
+
+test "opening episodes at the credits changes nothing in what plays, from where, or what the server hears" {
+    let seed: u64 = 20270101
+    let changes: u64 = 0
+    let (wa, wb) = (Twinned {}, Twinned {})
+    let (a, b) = (first_show(mut wa, false), first_show(mut wb, true))
+    for _ in 0u64..60 {
+        for _ in 0u64..100 {
+            seed = mixed(seed)
+            let (what, n) = (seed % 16, (seed >> 8) % 1000)
+            let at = if (seed >> 30) % 2 == 0 { ((seed >> 24) % 1800).to_f64() } else { 1800.0 - ((seed >> 24) % 200).to_f64() }
+            let was = a.player.item.id.clone()
+            twin_step(mut a, mut wa, what, n, at, false, (seed >> 40) % 5 != 0)
+            twin_step(mut b, mut wb, what, n, at, true, (seed >> 40) % 5 != 0)
+            if a.player.item.id != was { changes += 1 }
+            assert a.player.item.id == b.player.item.id && a.player.position == b.player.position
+            assert order(a) == order(b) && a.offers_next() == b.offers_next()
+            assert wa.core.now == wb.core.now && wa.said == wb.said
+            assert wa.core.over == 0
+            let (na, nb) = (if a.player.next is .Some(x) { x.id.clone() } else { "" }, if b.player.next is .Some(y) { y.id.clone() } else { "" })
+            assert na == nb
+        }
+    }
+    assert changes > 500 && wa.taken > 20
+}

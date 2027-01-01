@@ -8,6 +8,8 @@ const EARLY: f64 = 45.0
 /// A song is small enough to be opened as soon as the one before it is read to its end, so that Next is there at
 /// once. One over so many bytes waits like everything else: it is held until its turn.
 const EARLY_MOST: i64 = 100000000
+/// So many seconds from its end a mark of the credits must lie: a wrong one doesn't open the next title early.
+const CREDITS_LAST: f64 = 600.0
 
 /// The titles of a list and which one plays. Empty when something plays by itself.
 pub struct Queue {
@@ -313,6 +315,22 @@ fn Way.choices(w: Way) -> Choices { Choices { version: w.source.id.clone(), audi
 
 // ---------------------------------------------------------------- opening the next title early
 
+/// Whether the credits begin within `EARLY` seconds, or have begun, where the server marked them near the end of the
+/// title.
+fn State.credits_near(s: State) -> bool {
+    let p = s.player
+    if p.item.is_music() || s.queue.is_before() || s.prefs.outro == .Nothing { return false }
+    for x in p.segments { if x.kind == "Outro" { return x.starts() >= p.duration - CREDITS_LAST && p.position >= x.starts() - EARLY * p.speed } }
+    false
+}
+
+/// Whether mpv should hold the read-ahead of the next title back while it waits: the next is a video, it is handed to
+/// mpv, this one is no music, and its file has been read to its end.
+pub fn State.holds_ahead(s: State) -> bool {
+    let p = s.player
+    p.ahead is .Some(a) && a.queued && !a.item.is_music() && !p.item.is_music() && p.duration > 0.0 && p.cached >= p.duration - 1.0
+}
+
 /// Asks how to play the next title once this one nears its end.
 fn State.prepare_next(mut s: State) {
     let p = s.player
@@ -320,11 +338,18 @@ fn State.prepare_next(mut s: State) {
     if !p.started || p.scrub.is_some() || total <= 0.0 || !s.goes_on() || s.queue.repeat == .One || s.in_party() || s.asks_first() { return }
     if p.duration <= 0.0 { return }
     let late = total - p.position <= EARLY * p.speed
-    // One that couldn't be had early, or wasn't to be, is asked for again in the last seconds.
-    if p.ahead is .Some(a) && !(late && a.early && a.key == 0) { return }
+    let near = s.credits_near()
+    let read = p.cached >= p.duration - 1.0
+    // What was opened for the credits is let go when the viewer goes back before them.
+    if p.ahead is .Some(a) {
+        if a.early && !p.item.is_music() && !late && !near { s.drop_ahead(); return }
+        // One that couldn't be had early, or wasn't to be, is asked for again in the last seconds.
+        if !(late && a.early && a.key == 0) { return }
+    }
     let .Some(item) = p.next else { return }
-    // Before its end is read mpv opens nothing behind a song, and one that broke off would lead into the next.
-    if !late && !(p.item.is("Audio") && item.is("Audio") && p.cached >= p.duration - 1.0) { return }
+    let credits = !item.is_music() && near
+    // Before its end is read mpv opens nothing behind a song or an episode, and one that broke off would lead into the next.
+    if !late && !(read && ((p.item.is("Audio") && item.is("Audio")) || credits)) { return }
     // One that is to start at a certain place is opened there when it is its turn. Where the same one twice in a row
     // starts, the server knows only once this one has ended.
     if (s.queue.wished == item.id && s.queue.from.is_some()) || (p.item.id == item.id && item.keeps_place()) { return }
@@ -358,8 +383,8 @@ fn State.ahead_way(mut s: State, body: [u8]) {
                     next.has_start = !next.item.keeps_place()
                     if !next.has_start { s.send(.Place { key: next.key, id: id.clone() }, Request.user_data(s.uid(), id)) }
                 }
-                // What the server converts it would start on for nothing, and a huge file would be held for long.
-                if next.early && (way.may_be_list() || (way.source.size ?? 0) > EARLY_MOST) {
+                // What the server converts it would start on for nothing, and a huge song would be held for long.
+                if next.early && (way.may_be_list() || (next.item.is("Audio") && (way.source.size ?? 0) > EARLY_MOST)) {
                     next.key = 0
                 } else if next.follows && way.follow(if s.player.ready { s.player.way } else { s.player.was }) {
                     next.follows = false
