@@ -59,7 +59,7 @@ fn grid_head(mut v: ui.View<Msg>, s: State) {
             gap_x(mut v, "gap")
             if is_list(p.side) { list_buttons(mut v, s) }
         }
-        if sides.len() > 1 { strip(mut v, s, "sides", sides.len(), 104.0, 32.0) { mut v, n => side_chip(mut v, p.library.id, sides[n].0, sides[n].1, sides[n].0 == p.side) } }
+        if sides.len() > 1 { strip(mut v, s, "sides", sides.len(), 104.0, 32.0, 0.0) { mut v, n => side_chip(mut v, p.library.id, sides[n].0, sides[n].1, sides[n].0 == p.side) } }
     }
 }
 

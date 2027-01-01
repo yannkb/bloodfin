@@ -2,8 +2,8 @@
 namespace bloodfin
 
 /// Points at the card called `title` on Home, then clicks what is called `press`, unless that is "". Gives where the card and the
-/// things called `names` are while the mouse rests on it, and the state after the click.
-fn over_card(move s: State, title: str, names: Vec<str>, press: str) -> (Vec<Option<ui.Rect>>, State) needs { ui.WindowHost } {
+/// things called `names` are once the mouse has been on it for `rest` nanoseconds, and the state after the click.
+fn over_card(move s: State, title: str, names: Vec<str>, press: str, rest: u64 = 0) -> (Vec<Option<ui.Rect>>, State) needs { ui.WindowHost } {
     s.prefs.width = 1000.0
     s.prefs.height = 700.0
     s.w = 1000.0
@@ -13,11 +13,13 @@ fn over_card(move s: State, title: str, names: Vec<str>, press: str) -> (Vec<Opt
     r.set_idle_wait_ms(1)
     let want = Wants {}
     let frames: u64 = 0
+    let since: u64 = 0
     let out: Vec<Option<ui.Rect>> = []
     // The undermost: the words on the card can be the same.
     while frames < 12 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
-        frames += 1
-        if frames == 3 { if where_is(mut r, s, "^$title") is .Some(b) { point(mut r, ui.engine.EV_MOVE, (b.x + b.w / 2.0).to_f64(), (b.y + 20.0).to_f64()) } }
+        post(mut r, ui.engine.EV_TICK, 0, 0, 0)
+        if frames != 6 || std.perf.now_ns() - since > rest { frames += 1 }
+        if frames == 3 { since = std.perf.now_ns(); if where_is(mut r, s, "^$title") is .Some(b) { point(mut r, ui.engine.EV_MOVE, (b.x + b.w / 2.0).to_f64(), (b.y + 20.0).to_f64()) } }
         if frames == 7 {
             out.push(where_is(mut r, s, "^$title"))
             for n in names { out.push(where_is(mut r, s, "=$n")) }
@@ -51,6 +53,31 @@ test "a card's buttons keep clear of the line that says how far it got" {
             // Under the picture come the words.
             assert (card.y + card.h - CAPTION_H - (menu.y + menu.h) - room).abs() < 0.6
             assert mark.y == menu.y && mark.x + mark.w < menu.x && mark.x >= card.x && menu.x + menu.w <= card.x + card.w
+        }
+    }
+}
+
+test "a card's picture grows under the pointer and covers nothing" {
+    provide { ui.WindowHost } {
+        let s = home_with(movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":0,\"Played\":false}"))
+        let (at, _) = over_card(move s, "Movie m", ["More, Movie m"], "", 1000000000)
+        let .Some(button) = at[1] else { assert false; return }
+        assert (button.w - 28.0 * (1.0 + LIFT)).abs() < 0.1
+    }
+    // On shelves and, in windows of every width, in grids.
+    for shape in [Shape.Poster, .Still, .Person, .Square] {
+        let widths: Vec<f32> = [shape.shelf_w()]
+        for w in 76..300 { widths.push(cells_across(w.to_f32() * 10.0, shape).w) }
+        for w in widths {
+            let h = shape.height(w)
+            let still = lifted(h, false)
+            let st = lifted(h, true)
+            assert still.scale == 1.0 && st.scale > 1.03 && st.scale <= 1.0 + LIFT && st.anchor_x == 0.5
+            let more = (st.scale - 1.0) * h
+            // Beside it the next card, under it the words, above it the heading or the words of the row before.
+            assert (st.scale - 1.0) * w / 2.0 < GAP
+            assert more * (1.0 - st.anchor_y) < 7.0
+            assert more * st.anchor_y <= lift_room(h) && lift_room(h) <= 13.0
         }
     }
 }

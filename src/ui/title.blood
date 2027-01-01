@@ -40,7 +40,7 @@ fn scenes(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let w: f32 = 214.0
     let h = Shape.Still.height(w)
     subtitle(mut v, "scenes-title", "Chapters")
-    strip(mut v, s, "scenes", i.chapters.len(), w, h + CAPTION_H) { mut v, n => scene_card(mut v, s, mut want, i, n, w, h) }
+    strip(mut v, s, "scenes", i.chapters.len(), w, h + CAPTION_H, lift_room(h)) { mut v, n => scene_card(mut v, s, mut want, i, n, w, h) }
 }
 
 fn scene_card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, w: f32, h: f32) {
@@ -50,10 +50,10 @@ fn scene_card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, n: u64, w
         let id = v.scope_id()
         v.on_click(.PlayAt { id: i.id.clone(), at: c.starts() })
         v.describe(0, "Play from ${c.title(n)}")
-        v.stack("top", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let grows = v.style(lifted(h, v.hover_within(id)))
+        v.stack("top", ui.Box { style: grows, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
             picture_box(mut v, s, mut want, "picture", i.scene(n), ui.Size { w, h }, 8.0, "film")
-            let over = v.hover_within(id)
-            let edge = v.style(ui.Style { border_w: if over { 2.0 } else { 1.0 }, border: .Some(if over { veil(0xffffff, 0.85) } else { veil(0xffffff, 0.06) }), radius: 8.0 })
+            let edge = v.style(ui.Style { border_w: 1.0, border: .Some(veil(0xffffff, 0.06)), radius: 8.0 })
             v.rect("edge", ui.Box { style: edge, w: .Fill, h: .Fill })
             v.decorative()
         }
@@ -302,7 +302,7 @@ fn file_facts(m: Source) -> str {
 
 fn seasons(mut v: ui.View<Msg>, s: State) {
     let p = s.page()
-    strip(mut v, s, "seasons", p.seasons.len(), 118.0, 34.0) { mut v, n => season_chip(mut v, p.seasons[n], p.seasons[n].id == p.season) }
+    strip(mut v, s, "seasons", p.seasons.len(), 118.0, 34.0, 0.0) { mut v, n => season_chip(mut v, p.seasons[n], p.seasons[n].id == p.season) }
 }
 
 fn season_chip(mut v: ui.View<Msg>, season: Item, on: bool) {
