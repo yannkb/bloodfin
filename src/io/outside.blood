@@ -730,6 +730,10 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         }
         .PickFile(c) => o.pick_file(mut s, c)
         .Copy(text) => Native.copy_text(std.bytes.of_str(text))
+        .LookFor { token, all } => {
+            let there = o.look_for(all)
+            s.on_looked(all.clone(), there, token)
+        }
         .Fetch { id, url, token, name } => {
             let path = free_name(o.downloads, name)
             for d in mut s.downloads { if d.id == id { d.path = path.clone() } }
@@ -760,6 +764,30 @@ fn free_name(dir: str, name: str) -> str needs { std.sys.Fs } {
         n += 1
     }
     path
+}
+
+/// Those of these titles whose file is in the Downloads folder already, by its name and its size.
+fn Outside.look_for(o: Outside, all: Vec<Item>) -> Vec<str> needs { std.sys.Fs } {
+    let there: Vec<str> = []
+    for i in all { if own_size(i) > 0 && o.there_already(file_name(i), own_size(i)) is .Some(_) { there.push(i.id.clone()) } }
+    there
+}
+
+/// The file among `name`, `name 2`… that is there whole, at that size.
+fn Outside.there_already(o: Outside, name: str, size: i64) -> Option<str> needs { std.sys.Fs } {
+    let end = name.len()
+    for n in 1..name.len() { if name.byte(n) == '.' { end = n } }
+    let path = "${o.downloads}/$name"
+    let n: u64 = 2
+    while n < 1000 {
+        match (try std.sys.Fs.stat(path)) {
+            .Ok(st) => if st.kind is .File && st.len == size.to_u64() { return .Some(path) }
+            .Err(_) => return .None
+        }
+        path = "${o.downloads}/${name[0..end]} $n${name[end..name.len()]}"
+        n += 1
+    }
+    .None
 }
 
 /// How far the running download has come.
