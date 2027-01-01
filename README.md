@@ -94,7 +94,7 @@ For a Mac with Apple silicon and macOS 15 or later.
 
 ## Build it yourself
 
-It needs macOS 15, Blood 0.0.25 and Apple's command line tools (`xcode-select --install`). Only built and tested on Apple
+It needs macOS 15, Blood 0.0.30 and Apple's command line tools (`xcode-select --install`). Only built and tested on Apple
 silicon.
 
 ```sh

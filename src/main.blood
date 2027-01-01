@@ -7,12 +7,14 @@ namespace bloodfin
 pub fn declare(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     sh.window_with(ui.app.MAIN, "Bloodfin", ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(s.prefs.width, s.prefs.height), min: .Some(ui.app.Size.new(760.0, 520.0)), toolbar: .Unified {}, close: .Ask, visible: s.quit_by.is_none()
+            initial_size: ui.Size.new(s.prefs.width, s.prefs.height), min: .Some(ui.Size.new(760.0, 520.0)), toolbar: .Unified {}, close: .Ask, visible: s.quit_by.is_none()
         }
         theme: .Dark
         capacity: 4096
     })
     sh.on_close(.Quit)
+    // The menu, Cmd+Q and a logout go past that one.
+    sh.on_quit(.Quit)
     sh.on_change { info => .Resized(info) }
     if s.form.stage == .Quick { sh.every("quick", std.time.Duration { ns: 3000000000 }, .CheckQuick) }
 }
