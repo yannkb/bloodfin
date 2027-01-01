@@ -359,6 +359,24 @@ fn State.card_words(s: State, i: Item) -> (str, str) {
 /// Under a card's picture: two lines of text and the space to the next row.
 const CAPTION_H: f32 = 46.0
 
+/// How much of its size a card's picture gains under the pointer, as in Flicks.
+const LIFT: f32 = 0.08
+/// A tall one gains no more height than this, so that in a grid it keeps clear of what is above it.
+const LIFT_MOST: f32 = 16.0
+/// So much of that goes down, short of the words. The rest goes up.
+const LIFT_DOWN: f32 = 4.0
+
+/// The height a picture `h` points high gains.
+fn lift(h: f32) -> f32 { std.num.min<f32>(LIFT * h, LIFT_MOST) }
+
+/// The room it needs above it to grow, with a point for its swing.
+fn lift_room(h: f32) -> f32 { (lift(h) - LIFT_DOWN).ceil() + 1.0 }
+
+/// The look of a card's picture, `h` points high, that grows while the pointer is `over` the card.
+fn lifted(h: f32, over: bool) -> ui.Style {
+    ui.Style { scale: if over { 1.0 + lift(h) / h } else { 1.0 }, anchor_y: 1.0 - LIFT_DOWN / lift(h), transition: .Curve(motion.Spring { duration: 0.32, bounce: 0.18 }) }
+}
+
 /// A picture with what it is underneath. Playable ones offer to play when pointed at.
 fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w: f32) {
     let h = shape.height(w)
@@ -370,12 +388,13 @@ fn card(mut v: ui.View<Msg>, s: State, mut want: Wants, i: Item, shape: Shape, w
         v.describe(if s.has_pick(i.id) { ui.SELECTED } else { 0 }, i.spoken([title.clone(), detail.clone()]))
         let over = v.hover_within(id)
         if over { want.pointed = i.id.clone() }
-        v.stack("top", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let grows = v.style(lifted(h, over))
+        v.stack("top", ui.Box { style: grows, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
             let art = if s.prefs.show_pictures && shape == .Still && i.is("Episode") && s.page().kind == .Home { i.of_show() } else { i.art(shape) }
             picture_box(mut v, s, mut want, "picture", art, ui.Size { w, h }, 10.0, i.symbol())
             marks(mut v, i, w, h)
             let picked = s.has_pick(i.id)
-            let edge = v.style(ui.Style { border_w: if picked { 3.0 } else if over { 2.0 } else { 1.0 }, border: .Some(if picked { ink(ACCENT) } else if over { veil(0xffffff, 0.85) } else { veil(0xffffff, 0.06) }), radius: 10.0 })
+            let edge = v.style(ui.Style { border_w: if picked { 3.0 } else { 1.0 }, border: .Some(if picked { ink(ACCENT) } else { veil(0xffffff, 0.06) }), radius: 10.0 })
             v.rect("edge", ui.Box { style: edge, w: .Fill, h: .Fill })
             v.decorative()
             if s.is_picking() {
@@ -500,8 +519,8 @@ fn progress_line(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
 fn Shape.shelf_w(shape: Shape) -> f32 { match shape { .Poster => 150.0, .Still => 268.0, .Person => 116.0, .Square => 158.0 } }
 
 /// Content wider than the window, `n` pieces of `w` points, shifted by how far the user scrolled it.
-/// `body` draws piece `i`; those out of sight are left out.
-fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, body: |mut ui.View<Msg>, u64| -> ()) {
+/// `body` draws piece `i`; those out of sight are left out. `above` is room over the pieces for one that grows.
+fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, above: f32, body: |mut ui.View<Msg>, u64| -> ()) {
     let pitch = w + GAP
     let most = strip_most(s, n, w)
     let at = std.num.clamp<f32>(s.page().strips.lookup(key) ?? 0.0, 0.0, most)
@@ -511,9 +530,9 @@ fn strip(mut v: ui.View<Msg>, s: State, key: str, n: u64, w: f32, h: f32, body: 
     let first = std.num.min<u64>((std.num.max<f32>(at - margin, 0.0) / pitch).to_u64(), n)
     let last = std.num.min<u64>(((at + s.w + margin) / pitch).to_u64() + 1, n)
     let clip = v.style(ui.Style { clip_children: true })
-    v.row(key, ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: h }, justify: .End }) { mut v =>
+    v.row(key, ui.Box { style: clip, w: .Fixed { pt: s.w }, h: .Fixed { pt: above + h }, justify: .End }) { mut v =>
         let slide = v.style(ui.Style { animate: glide })
-        v.row("all", ui.Box { style: slide, w: .Fixed { pt: s.w + at }, h: .Fixed { pt: h } }) { mut v =>
+        v.row("all", ui.Box { style: slide, w: .Fixed { pt: s.w + at }, h: .Fixed { pt: above + h }, pad: ui.Insets { top: above } }) { mut v =>
             v.spacer("lead", .Fixed { pt: PAD + first.to_f32() * pitch }, .Fixed { pt: 1.0 })
             for i in first..last {
                 v.col_ix(i, ui.Box { w: .Fixed { pt: pitch }, h: .Fixed { pt: h } }) { mut v => body(mut v, i) }
@@ -538,7 +557,7 @@ fn strip_most(s: State, n: u64, w: f32) -> f32 { std.num.max<f32>(2.0 * PAD + n.
 fn shelf(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, title: str, items: Vec<Item>, shape: Shape, open: Vec<Msg>) {
     if items.is_empty() { return }
     let w = shape.shelf_w()
-    v.col("shelf-$key", ui.Box { w: .Fixed { pt: s.w }, gap: 10.0 }) { mut v =>
+    v.col("shelf-$key", ui.Box { w: .Fixed { pt: s.w } }) { mut v =>
         let most = strip_most(s, items.len(), w)
         // A heading to click lines up by its text, not by its edge.
         v.row("head", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: if open.is_empty() { PAD } else { PAD - 8.0 }, right: PAD } }) { mut v =>
@@ -559,7 +578,7 @@ fn shelf(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, title: str, i
                 icon_button(mut v, "right", "chevron.right", "Next", o, .Strip { key: key.clone(), dx: page, most, glide: true })
             }
         }
-        strip(mut v, s, key, items.len(), w, shape.height(w) + CAPTION_H) { mut v, i => card(mut v, s, mut want, items[i], shape, w) }
+        strip(mut v, s, key, items.len(), w, shape.height(w) + CAPTION_H, std.num.max<f32>(lift_room(shape.height(w)), 10.0)) { mut v, i => card(mut v, s, mut want, items[i], shape, w) }
     }
 }
 
