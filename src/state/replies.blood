@@ -272,7 +272,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Menu(item) => if s.title_menu is .Some(m) && m.item.id == item && decoded<Item>(body) is .Some(full) { s.title_menu = .Some(TitleMenu { full: true, item: Item { playlist_item_id: m.item.playlist_item_id.clone(), ..full.clone() }, ..m.clone() }) }
         .Lists { ids, playlist } => s.on_lists(ids, playlist, body)
         .Playlist { id, name } => s.on_playlist(id, name, body)
-        .Fetched => s.on_fetched(id, "", std.text.from_utf8_lossy(body))
+        .Fetched => s.on_fetched(id, status, "", std.text.from_utf8_lossy(body))
         .Deleted(item) => {
             s.drop_item(item)
             s.say("Deleted.")
@@ -357,7 +357,7 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         .PartyTitles(ids) => s.on_no_titles(ids, status, why)
         .Clock(_) => if s.party.is_on() { s.party.probe_at = s.later() }
         .Peers => if s.remote.is_on() { s.remote.ask_at = .Some(s.now + 5 * SECOND) }
-        .Fetched => s.on_fetched(id, why, "")
+        .Fetched => s.on_fetched(id, status, why, "")
         // The rest may still arrive.
         .Farewell(left) | .Tuning { left, .. } => s.go_on_farewell(left)
         .Awake => s.on_awake(id, status)

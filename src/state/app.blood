@@ -682,7 +682,8 @@ pub fn State.tick(mut s: State) -> bool {
     s.tick_remote()
     s.tick_wire()
     s.tick_theme()
-    s.tick_photos() || s.toasts.len() != before
+    let woke = s.tick_downloads()
+    s.tick_photos() || woke || s.toasts.len() != before
 }
 
 /// The next moment `tick` has something to do.
@@ -691,8 +692,7 @@ pub fn State.next_tick(s: State) -> Option<u64> {
     if s.quit_by is .Some(q) { at = .Some(std.num.min<u64>(at ?? q, q)) }
     if !s.pages.is_empty() && !s.player.fills() && s.page().panel.again_at is .Some(a) { at = .Some(std.num.min<u64>(at ?? a, a)) }
     for t in s.toasts { at = .Some(std.num.min<u64>(at ?? t.until, t.until)) }
-    for next in [s.player.next_tick(s.now), s.remote.next_tick(s.now), s.wire.next_tick(s.player.fills()), s.party_tick_at(), s.photo_tick_at()] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
-    if s.is_fetching() { let soon = s.now + SECOND / 2; at = .Some(std.num.min<u64>(at ?? soon, soon)) }
+    for next in [s.player.next_tick(s.now), s.remote.next_tick(s.now), s.wire.next_tick(s.player.fills()), s.party_tick_at(), s.photo_tick_at(), s.downloads_next_tick()] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
     at
 }
 
