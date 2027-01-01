@@ -79,6 +79,7 @@ pub fn State.on_moved(mut s: State, id: u64, from: str) {
 
 pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
     let .Some(tag) = s.tags.remove(id) else { return }
+    s.revision += 1
     if status == 401 && s.session.is_some() && !tag.is_elsewhere() {
         // The server also says this to an account that lacks a right. What it says about the user themselves tells.
         if tag is .Me {

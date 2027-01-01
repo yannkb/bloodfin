@@ -116,6 +116,8 @@ pub struct Outside {
     playing: bool = false
     stats: bool = false
     on_top: bool = false
+    /// The list moved far enough to draw other rows of it.
+    moved: bool = false
 }
 
 /// One turn. `want` is what the last frame drawn left behind. False once the app should end.
@@ -170,7 +172,8 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         o.face = face
         changed = true
     }
-    if changed { r.invalidate(ui.app.MAIN) }
+    if changed { s.revision += 1 }
+    if changed || std.mem.replace(mut o.moved, false) { r.invalidate(ui.app.MAIN) }
     // News from outside ends the sleep. A timer of the toolkit's would bring a message, and each message draws.
     let until = s.next_tick() ?? s.now + LONGEST_SLEEP
     if o.peeker.is_open() && o.peek_until > s.now { until = std.num.min<u64>(until, o.peek_until) }
@@ -265,7 +268,8 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
                 let top = s.pages.len() - 1
                 if (rect.y - s.pages[top].list_y).abs() > s.h / 4.0 {
                     s.pages[top].list_y = rect.y
-                    changed = true
+                    // Which rows are in sight, not what they say.
+                    o.moved = true
                 }
             }
         }
