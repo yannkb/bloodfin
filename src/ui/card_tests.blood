@@ -46,13 +46,16 @@ test "a card's buttons keep clear of the line that says how far it got" {
         for (ticks, room) in [(0i64, 7.0f32), (30000000000, 18.0)] {
             let s = home_with(movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false}"))
             let title = s.home.shelves[0].items[0].spoken(["Movie m"])
-            let (at, _) = over_card(move s, title, ["More, Movie m", "Mark as watched, Movie m"], "")
+            let (at, _) = over_card(move s, title, ["More, Movie m", "Mark as watched, Movie m"], "", 1000000000)
             let .Some(card) = at[0] else { assert false; return }
             let .Some(menu) = at[1] else { assert false; return }
             let .Some(mark) = at[2] else { assert false; return }
-            // Under the picture come the words.
-            assert (card.y + card.h - CAPTION_H - (menu.y + menu.h) - room).abs() < 0.6
-            assert mark.y == menu.y && mark.x + mark.w < menu.x && mark.x >= card.x && menu.x + menu.w <= card.x + card.w
+            // Under the picture come the words. By now it has grown, and the buttons with it.
+            let h = card.h - CAPTION_H
+            let scale = lifted(h, true).scale
+            let side = card.w * (scale - 1.0) / 2.0
+            assert (card.y + h + LIFT_DOWN - (menu.y + menu.h) - room * scale).abs() < 0.6
+            assert mark.y == menu.y && mark.x + mark.w < menu.x && mark.x >= card.x - side && menu.x + menu.w <= card.x + card.w + side
         }
     }
 }
