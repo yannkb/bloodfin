@@ -146,6 +146,44 @@ test "connecting tells a Jellyfin server from any other site" {
     assert s.form.stage == .Account && s.form.server_name == "Nas" && s.form.url == "http://nas:8096" && s.form.error.is_empty()
 }
 
+test "a corrected address takes the place of one still being tried" {
+    let s = State {}
+    act(mut s, .Typed { field: .Server, text: "silent:8096" })
+    act(mut s, .Connect)
+    let first: u64 = 0
+    for j in s.outbox { if j is .Http { id, .. } { first = id } }
+    act(mut s, .Typed { field: .Server, text: "nas:8096" })
+    act(mut s, .Connect)
+    assert waiting(s, "http://nas:8096/System/Info/Public") == 1 && waiting(s, "silent") == 0
+    let called_off = false
+    for j in s.outbox { if j is .Cancel(id) && id == first { called_off = true } }
+    assert called_off
+
+    // What the first one had to say may have been on its way already.
+    s.on_reply(first, -1001, std.bytes.of_str(""))
+    assert s.form.busy && s.form.error.is_empty()
+    s.on_moved(first, "http://elsewhere/System/Info/Public")
+    s.on_reply(first, 200, std.bytes.of_str("{\"ServerName\":\"Old\",\"Id\":\"old\"}"))
+    assert s.form.busy && s.form.stage == .Server && s.form.url == "http://nas:8096" && waiting(s, "/Users/Public") == 0
+
+    assert answer(mut s, "/System/Info/Public", 200, "{\"ServerName\":\"Nas\",\"Id\":\"x\"}")
+    assert s.form.stage == .Account && s.form.server_name == "Nas" && s.form.url == "http://nas:8096" && !s.form.busy
+}
+
+test "the address being tried isn't asked again, however it is typed" {
+    let s = State {}
+    act(mut s, .Typed { field: .Server, text: "nas:8096" })
+    act(mut s, .Connect)
+    for text in ["nas:80", "", "http://NAS:8096/"] {
+        act(mut s, .Typed { field: .Server, text: text.clone() })
+    }
+    act(mut s, .Connect)
+    act(mut s, .Typed { field: .Server, text: "" })
+    act(mut s, .Connect)
+    assert waiting(s, "/System/Info/Public") == 1 && s.form.busy
+    for j in s.outbox { assert !(j is .Cancel(_)) }
+}
+
 test "signing in keeps the session and loads the home page" {
     let s = State { form: Form { stage: .Account, url: "http://nas:8096", server_name: "Nas", user: " ann " } }
     act(mut s, .Typed { field: .Password, text: "nope" })

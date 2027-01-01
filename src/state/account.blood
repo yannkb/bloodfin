@@ -185,9 +185,18 @@ fn State.leave(mut s: State, why: str) {
     s.form = Form { stage: .Account, server: server.clone(), url: server, server_name: name, user, error: why.clone() }
 }
 
+/// Whether the address in the field, or none at all, is what is being waited for. Another one may be asked
+/// meanwhile: the first can stay silent for 30 s.
+pub fn State.is_connecting(s: State) -> bool {
+    if !s.form.busy { return false }
+    let url = server_url(s.form.server)
+    url.is_empty() || url == s.form.url
+}
+
 fn State.connect(mut s: State) {
     let url = server_url(s.form.server)
-    if url.is_empty() || s.form.busy { return }
+    if url.is_empty() || s.is_connecting() { return }
+    s.forget { _, t => t is .Server(_) }
     s.form.busy = true
     s.form.error = ""
     s.form.url = url.clone()
