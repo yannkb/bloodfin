@@ -128,6 +128,48 @@ test "only a converted stream, a channel or what the server gets from elsewhere 
     }
 }
 
+/// A song or audiobook of `minutes` minutes.
+fn long_song(id: str, kind: str, minutes: i64) -> Item { Item { id: id.clone(), name: "Song $id", kind: kind.clone(), run_time_ticks: .Some(minutes * 60 * 10000000) } }
+
+/// What the server answers for a file in `container` with one sound track `track`. An empty container is left out.
+fn music_way(item: Item, container: str, track: str) -> Way {
+    let ct = if container.is_empty() { "" } else { "\"Container\":\"$container\"," }
+    let body = "{\"PlaySessionId\":\"ps\",\"MediaSources\":[{\"Id\":\"m\",$ct\"Protocol\":\"File\",\"DefaultAudioStreamIndex\":1,\"MediaStreams\":[$track]}]}"
+    let .Ok(w) = read_way(std.bytes.of_str(body), "http://srv", "tok", item, Choices {}) else { assert false; return Way {} }
+    w
+}
+
+test "a constant-rate MP3 of any length or a long FLAC in its own file may find its place by its tables" {
+    let book = long_song("m", "AudioBook", 300)
+    let song = long_song("m", "Audio", 3)
+    let mp3 = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let flac = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"flac\",\"SampleRate\":44100}"
+    assert song.fast_seek(music_way(song, "mp3", mp3.clone())) && book.fast_seek(music_way(book, "mp3", mp3.clone()))
+    assert book.fast_seek(music_way(book, "MP3", mp3.clone())) && book.fast_seek(music_way(book, "FLAC", flac.clone()))
+    assert book.fast_seek(music_way(book, "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":32000,\"SampleRate\":22050}"))
+    assert book.fast_seek(music_way(book, "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":144000,\"SampleRate\":22050}"))
+    assert book.fast_seek(music_way(book, "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":192000,\"SampleRate\":44100}"))
+    assert book.fast_seek(music_way(book, "flac", flac.clone()))
+    let ten = long_song("m", "Audio", 10)
+    assert ten.fast_seek(music_way(ten, "flac", flac.clone()))
+    for (item, container, track) in [
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":32000,\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":8000,\"SampleRate\":22050}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":144000,\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":192000,\"SampleRate\":22050}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":128000}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"BitRate\":128000,\"SampleRate\":44100}")
+        (long_song("m", "AudioBook", 9), "flac", flac.clone())
+        (long_song("m", "Audio", 9), "flac", flac.clone())
+        (long_song("m", "Movie", 300), "mp3", mp3.clone())
+        (book.clone(), "mka", mp3.clone())
+        (book.clone(), "m4b", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"BitRate\":128000,\"SampleRate\":44100}")
+        (book.clone(), "", mp3.clone())
+    ] { assert !item.fast_seek(music_way(item, container, track)) }
+}
+
 test "tracks inside the file are switched by mpv's own numbers, files beside it are added once" {
     let s = playing(0)
     s.outbox = []
@@ -618,6 +660,132 @@ fn next_is_ready() -> State {
     assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && told(s).is_empty()
     assert answer(mut s, "/UserItems/e3/UserData", 200, left_json(200000000))
     s
+}
+
+fn music_answer(id: str, container: str, track: str) -> str {
+    "{\"MediaSources\":[{\"Id\":\"$id\",\"Container\":\"$container\",\"Protocol\":\"File\",\"SupportsDirectPlay\":true,\"DefaultAudioStreamIndex\":1,\"Size\":1000,\"MediaStreams\":[$track]}],\"PlaySessionId\":\"ps\"}"
+}
+
+test "a switched song takes its switch out of the one after it when that may not have it" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    for (first, second, unswitch) in [(cbr.clone(), vbr.clone(), true), (vbr.clone(), cbr.clone(), false), (cbr.clone(), cbr.clone(), false), (vbr.clone(), vbr.clone(), false)] {
+        let s = signed_in()
+        s.play_list([long_song("m", "AudioBook", 300), long_song("n", "AudioBook", 300)], 0, false, .Some(0.0))
+        assert answer(mut s, "/Items/m/PlaybackInfo", 200, music_answer("m", "mp3", first.clone()))
+        let opened = false
+        for j in s.outbox { if j is .Load(l) { opened = l.fast == (first == cbr) && !l.unswitch } }
+        assert opened
+        start_film(mut s, 18000.0)
+        s.outbox = []
+        plays_at(mut s, 17960.0)
+        assert answer(mut s, "/Items/n/PlaybackInfo", 200, music_answer("n", "mp3", second.clone())) && answer(mut s, "/UserItems/n/UserData", 200, left_json(0))
+        let found = false
+        for j in s.outbox { if j is .Load(l) && l.follow { found = l.fast == (second == cbr) && l.unswitch == unswitch } }
+        assert found
+    }
+}
+
+test "a song keeps the switch it was opened with after its length or track changes" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let flac = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"flac\",\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    // Opened as a long FLAC, then the full item says it is only 9 minutes.
+    let s = signed_in()
+    s.play_list([long_song("m", "AudioBook", 300), long_song("n", "AudioBook", 300)], 0, false, .Some(0.0))
+    assert answer(mut s, "/Items/m/PlaybackInfo", 200, music_answer("m", "flac", flac.clone()))
+    let opened = false
+    for j in s.outbox { if j is .Load(l) { opened = l.fast } }
+    assert opened
+    start_film(mut s, 18000.0)
+    s.on_playing("m", std.bytes.of_str("{\"Id\":\"m\",\"Name\":\"Short\",\"Type\":\"AudioBook\",\"RunTimeTicks\":5400000000}"))
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    assert answer(mut s, "/Items/n/PlaybackInfo", 200, music_answer("n", "mp3", vbr.clone())) && answer(mut s, "/UserItems/n/UserData", 200, left_json(0))
+    let found = false
+    for j in s.outbox { if j is .Load(l) && l.follow { found = !l.fast && l.unswitch } }
+    assert found
+    // Opened as a long constant MP3, then another sound track is chosen.
+    let t = signed_in()
+    t.play_list([long_song("m", "AudioBook", 300), long_song("n", "AudioBook", 300)], 0, false, .Some(0.0))
+    assert answer(mut t, "/Items/m/PlaybackInfo", 200, music_answer("m", "mp3", cbr.clone()))
+    opened = false
+    for j in t.outbox { if j is .Load(l) { opened = l.fast } }
+    assert opened
+    start_film(mut t, 18000.0)
+    press(mut t, .Audio(2))
+    t.outbox = []
+    plays_at(mut t, 17960.0)
+    assert answer(mut t, "/Items/n/PlaybackInfo", 200, music_answer("n", "mp3", vbr)) && answer(mut t, "/UserItems/n/UserData", 200, left_json(0))
+    found = false
+    for j in t.outbox { if j is .Load(l) && l.follow { found = !l.fast && l.unswitch } }
+    assert found
+}
+
+test "a follower that changes after the switch was taken out puts nothing back" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    let s = signed_in()
+    s.play_list([long_song("a", "Audio", 300), long_song("b", "Audio", 300), long_song("c", "Audio", 300), long_song("d", "Audio", 300)], 0, false, .Some(0.0))
+    assert answer(mut s, "/Items/a/PlaybackInfo", 200, music_answer("a", "mp3", cbr.clone()))
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    // b, variable, gets the switch taken out of a.
+    assert answer(mut s, "/Items/b/PlaybackInfo", 200, music_answer("b", "mp3", vbr))
+    let unswitched = false
+    for j in s.outbox { if j is .Load(l) && l.follow { unswitched = l.unswitch } }
+    assert unswitched
+    // b is taken out of the list: c, constant, comes next. Its Load asks for the switch, but nothing is put into a.
+    s.dequeue(1)
+    assert s.player.ahead.is_none()
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    assert waiting(s, "/Items/c/PlaybackInfo") == 1 && answer(mut s, "/Items/c/PlaybackInfo", 200, music_answer("c", "mp3", cbr.clone()))
+    let c_load = false
+    for j in s.outbox {
+        if j is .Load(l) && l.follow { c_load = l.fast && !l.unswitch }
+    }
+    assert c_load
+    // a ends; c was opened early behind a, but its own options hold the switch, so d, variable, has it taken out.
+    s.outbox = []
+    s.on_news(.Ended { reason: .Finished, message: "", at: 17999.99 })
+    assert s.player.item.id == "c" && s.player.fast
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    assert waiting(s, "/Items/d/PlaybackInfo") == 1 && answer(mut s, "/Items/d/PlaybackInfo", 200, music_answer("d", "mp3", vbr))
+    let nothing = false
+    for j in s.outbox { if j is .Load(l) && l.follow { nothing = !l.fast && l.unswitch } }
+    assert nothing
+}
+
+test "a constant song behind a variable one holds the switch for the next" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    let s = signed_in()
+    s.play_list([long_song("v1", "Audio", 300), long_song("c", "Audio", 300), long_song("v2", "Audio", 300)], 0, false, .Some(0.0))
+    assert answer(mut s, "/Items/v1/PlaybackInfo", 200, music_answer("v1", "mp3", vbr.clone()))
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    // c, constant, follows v1: its options ask for the switch, so none is taken out.
+    assert answer(mut s, "/Items/c/PlaybackInfo", 200, music_answer("c", "mp3", cbr.clone()))
+    let c_load = false
+    for j in s.outbox { if j is .Load(l) && l.follow { c_load = l.fast && !l.unswitch } }
+    assert c_load
+    // v1 ends; c plays with its own options, which hold the switch.
+    s.outbox = []
+    s.on_news(.Ended { reason: .Finished, message: "", at: 17999.99 })
+    assert s.player.item.id == "c" && s.player.fast
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    // v2, variable, follows c: the switch is taken out of c first.
+    assert waiting(s, "/Items/v2/PlaybackInfo") == 1 && answer(mut s, "/Items/v2/PlaybackInfo", 200, music_answer("v2", "mp3", vbr))
+    let v2 = false
+    for j in s.outbox { if j is .Load(l) && l.follow { v2 = !l.fast && l.unswitch } }
+    assert v2
 }
 
 test "the next episode is opened early and follows by itself" {

@@ -6,6 +6,9 @@ pub struct Stream {
     index: i64 = 0
     @std.Json(rename: "Type") kind: str = ""
     codec: Option<str> = .None
+    /// In bits per second.
+    bit_rate: Option<i64> = .None
+    sample_rate: Option<i64> = .None
     display_title: Option<str> = .None
     language: Option<str> = .None
     title: Option<str> = .None
@@ -232,6 +235,42 @@ pub fn Source.like(s: Source, t: Stream) -> Option<i64> {
         }
     }
     best
+}
+
+/// The rates an MP3 can keep all through, in bits per second, and the sample rates it has. From 32 kHz on the top
+/// rate is 32 kbit/s and below it 8 kbit/s; a variable-rate file writes silence at that lowest rate, so it is no sign.
+const MP3_RATES_32: [i64; 13] = [40000, 48000, 56000, 64000, 80000, 96000, 112000, 128000, 160000, 192000, 224000, 256000, 320000]
+const MP3_RATES_LOW: [i64; 13] = [16000, 24000, 32000, 40000, 48000, 56000, 64000, 80000, 96000, 112000, 128000, 144000, 160000]
+const MP3_HZ: [i64; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
+
+/// Whether it keeps one rate all through, one that its sample rate family has.
+fn constant_mp3(t: Stream) -> bool {
+    let .Some(rate) = t.bit_rate else { return false }
+    let .Some(hz) = t.sample_rate else { return false }
+    let known = false
+    for x in MP3_HZ { if hz == x { known = true } }
+    if !known { return false }
+    if hz >= 32000 {
+        for x in MP3_RATES_32 { if rate == x { return true } }
+    } else {
+        for x in MP3_RATES_LOW { if rate == x { return true } }
+    }
+    false
+}
+
+/// Whether FFmpeg can find a place in the sound by its tables instead of reading all that comes before: the seek
+/// table of a FLAC from 10 minutes on, or an MP3 that keeps one rate all through. Only a song in an mp3 or flac
+/// file of its own: films keep their own way, and anything missing, odd or unknown is a no.
+pub fn Item.fast_seek(i: Item, w: Way) -> bool {
+    if !i.is_music() || w.transcoding || w.source.protocol != "File" { return false }
+    let container = (w.source.container ?? "").lower()
+    if container != "mp3" && container != "flac" { return false }
+    let all = w.source.streams("Audio")
+    if all.len() != 1 { return false }
+    let t = all[0].clone()
+    if container == "mp3" && (t.codec ?? "").lower() == "mp3" { return constant_mp3(t) }
+    if container == "flac" && (t.codec ?? "").lower() == "flac" { return i.seconds() >= 600.0 }
+    false
 }
 
 /// Where one of the previews of a timeline is: which sheet, and which part of it.

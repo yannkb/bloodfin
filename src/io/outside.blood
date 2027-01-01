@@ -632,7 +632,10 @@ fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     let ahead = if o.far { "cache-on-disk=yes,cache-secs=1200,demuxer-max-bytes=100MiB,demuxer-max-back-bytes=30MiB" } else { "demuxer-max-bytes=150MiB,demuxer-max-back-bytes=50MiB" }
     // A list with the name of a film would send mpv to any address. What follows a real one mustn't be opened early:
     // mpv does that by the rules of what plays.
-    let lists = if l.list { "access-references=yes,demuxer-lavf-o=,prefetch-playlist=no" } else { std.text.join(one_file(), ",") }
+    let lists = if l.list { "access-references=yes,demuxer-lavf-o=,prefetch-playlist=no" } else if l.fast { "access-references=no,demuxer-lavf-o=[protocol_whitelist=none,fflags=+fastseek]" } else { std.text.join(one_file(), ",") }
+    // mpv opens the next title early by the options of the one that plays. Taking the switch out of that one, once it
+    // is open, keeps the next from inheriting it; the switch is never put in this way.
+    if l.unswitch { o.mpv.set("file-local-options/demuxer-lavf-o", "protocol_whitelist=none") }
     let options = "start=${if l.start > 0.0 { decimal(l.start) } else { "none" }},aid=${l.audio},sid=${l.subtitle},secondary-sid=no,vid=${if l.video { "auto" } else { "no" }},volume-gain=${decimal(l.gain)},$lists,$ahead"
     if !l.follow {
         o.mpv.set("sub-delay", decimal(s.player.subtitle_delay))

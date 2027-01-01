@@ -193,6 +193,10 @@ pub struct Load {
     paused: bool = false
     /// May be a list that names other addresses: a converted stream, a channel or what the server gets from elsewhere.
     list: bool = false
+    /// FFmpeg may find the place by the file's tables instead of reading all that comes before.
+    fast: bool = false
+    /// Take the switch out of the file that plays before appending this one: mpv opens the next by its options.
+    unswitch: bool = false
 }
 
 pub struct Player {
@@ -239,6 +243,8 @@ pub struct Player {
 
     /// mpv was told to open the stream, and has.
     opened: bool = false
+    /// The options of the file that plays hold the switch.
+    fast: bool = false
     loaded: bool = false
     /// The first frame showed, and the server was told.
     started: bool = false
@@ -513,6 +519,7 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
         s.player.way = a.way.clone()
         s.player.ready = a.has_way
         s.player.opened = a.queued
+        s.player.fast = if a.queued { a.fast } else { false }
         if a.has_start { s.player.position = a.start }
         s.player.place = if a.has_start { .Known } else { .Asked }
         s.player.place_by = s.now + PLACE_WAIT
@@ -723,7 +730,9 @@ fn State.open_stream(mut s: State) {
     let waits = s.player.paused || (s.in_party() && s.party.awaits)
     // mpv only tells of a change.
     if waits { s.player.paused = true }
-    s.outbox.push(.Load(Load { paused: waits, ..s.load(s.player.item, s.player.way, s.player.position) }))
+    let load = Load { paused: waits, ..s.load(s.player.item, s.player.way, s.player.position) }
+    s.player.fast = load.fast
+    s.outbox.push(.Load(move load))
 }
 
 /// What mpv has to be told to play `item` this way.
@@ -735,6 +744,7 @@ fn State.load(s: State, item: Item, way: Way, start: f64) -> Load {
         url: way.url.clone(), start, audio: move audio, subtitle: way.own_subtitle(way.subtitle ?? -1), video: !item.is_music()
         size: way.source.size ?? 0, gain: if item.is_music() && s.prefs.same_loudness { item.normalization_gain ?? 0.0 } else { 0.0 }
         list: way.may_be_list()
+        fast: item.fast_seek(way)
     }
 }
 
