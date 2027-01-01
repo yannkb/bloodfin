@@ -103,6 +103,7 @@ pub fn State.load_more(mut s: State) {
     if p.side == "guide" {
         let have = p.guide.channels.len()
         if !p.listing && p.list_error.is_empty() && have > 0 && have < p.guide.total && s.rows(have, GUIDE_ROW).1 + 4 >= have { s.load_channels(s.top(), have) }
+        s.ask_listings_near(s.top())
         return
     }
     if !p.has_list() { return }

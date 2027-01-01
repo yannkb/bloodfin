@@ -152,7 +152,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Found(page) => if s.page_index(page) is .Some(ix) && decoded<Found>(body) is .Some(f) { s.pages[ix].found = f.clone() }
         .Spoken(page) => if s.page_index(page) is .Some(ix) && decoded<Spoken>(body) is .Some(f) { s.pages[ix].spoken = f.clone() }
         .Channels(page) => if !s.on_channels(id, page, body) { s.on_failure(id, .Channels(page), UNREADABLE, problem(UNREADABLE)) }
-        .Listings(page) => s.on_listings(id, page, body)
+        .Listings { page, part } => s.on_listings(id, page, part, body)
         .Timers(page) => if !s.on_timers(page, false, body) { s.on_failure(id, .Timers(page), UNREADABLE, problem(UNREADABLE)) }
         .Repeats(page) => if !s.on_timers(page, true, body) { s.on_failure(id, .Repeats(page), UNREADABLE, problem(UNREADABLE)) }
         .Defaults { series } => s.on_defaults(series, body)
@@ -364,7 +364,8 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         // Something else was started since.
         .Gathered(how) => if !how.starts() || s.starts == id { s.toast(why) }
         .Onward(_) => if s.starts == id { s.toast(why) }
-        .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) | .Listings(_) => s.toast(why)
+        .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) => s.toast(why)
+        .Listings { page, part } => s.fail_listings(id, page, part, why)
         .PeerQueue => s.on_no_peer_queue(id)
         // Opened again, the menu asks once more.
         .Found(page) | .Spoken(page) => if s.page_index(page) is .Some(ix) { s.pages[ix].asked_found = false }

@@ -251,7 +251,7 @@ pub enum Tag {
     Found(u64)
     Spoken(u64)
     Channels(u64)
-    Listings(u64)
+    Listings { page: u64, part: u64 }
     Timers(u64)
     Repeats(u64)
     /// How something is usually recorded.
