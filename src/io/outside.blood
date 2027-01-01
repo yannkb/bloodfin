@@ -21,6 +21,11 @@ const PICTURE_BYTES: u64 = 160000000
 /// Copying a poster to the graphics card takes a fraction of a millisecond; many at once would drop a frame.
 const UPLOADS_PER_TURN: u64 = 16
 const PICTURE_RETRY: u64 = 30 * SECOND
+/// How many photos of the viewer may be on their way at once: the server takes far longer for one of them than for a
+/// poster, and goes on making it after the request was dropped.
+const PHOTOS_AT_ONCE: u64 = 2
+/// How long a photo nobody wants any more keeps its place, so that the server finishes what it has begun.
+const PHOTO_GRACE: u64 = SECOND
 const NOT_KEPT: str = "The change to who is signed in couldn't be saved."
 /// The longest the window's loop sleeps when nothing is due.
 const LONGEST_SLEEP: u64 = 60 * SECOND
@@ -92,6 +97,10 @@ pub struct Outside {
     /// When each picture may be asked for (again): never while it is on its way.
     asked: Map<str, u64> = Map.new()
     waiting: Map<u64, Picture> = Map.new()
+    /// When each picture on its way was handed over.
+    since: Map<u64, u64> = Map.new()
+    /// When a photo nobody wants any more loses its place.
+    picture_wake: Option<u64> = .None
     /// The turn each picture that is there was last drawn in.
     used: Map<str, u64> = Map.new()
     turns: u64 = 0
@@ -174,6 +183,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     // News from outside ends the sleep. A timer of the toolkit's would bring a message, and each message draws.
     let until = s.next_tick() ?? s.now + LONGEST_SLEEP
     if o.peeker.is_open() && o.peek_until > s.now { until = std.num.min<u64>(until, o.peek_until) }
+    if o.picture_wake is .Some(at) { until = std.num.min<u64>(until, at) }
     r.set_idle_wait_ms(if o.slides { 12 } else if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 })
 
     let .Some(by) = s.quit_by else { return true }
@@ -327,6 +337,7 @@ fn Outside.replies(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Mai
         let bytes = std.bytes.Bytes.zeroed(len)
         Native.http_take(mut bytes)
         if id != WIRE { changed = true }
+        let _ = o.since.remove(id)
         if o.waiting.remove(id) is .Some(p) {
             uploads += 1
             o.asked.insert(p.path.clone(), s.now + PICTURE_RETRY)
@@ -368,27 +379,46 @@ fn Outside.keep_picture(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
     o.used.insert(p.path.clone(), o.turns)
 }
 
+/// One of the viewer's photos, which wait for each other. The one looked at closely doesn't: there is only ever one.
+fn Picture.takes_turns(p: Picture) -> bool { p.whole && p.w == PHOTO_SIDE }
+
+/// Whether a picture handed over at `since` still keeps its place at `now`.
+fn Picture.keeps_place(p: Picture, since: u64, now: u64, wanted: bool) -> bool { wanted || (p.takes_turns() && now < since + PHOTO_GRACE) }
+
 /// Asks for the pictures the last frame wanted and lacked, drops requests nobody waits for any more,
 /// and lets go of the textures unused for longest.
+/// A photo of the viewer goes out only while fewer than `PHOTOS_AT_ONCE` are on their way, the one that shows first, and
+/// one nobody wants any more is dropped after `PHOTO_GRACE`: the server goes on making a photo that was dropped.
 fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Wants) needs { ui.WindowHost, Native } {
     let wanted: Set<str> = Set.new()
+    for p in want.pictures { let _ = wanted.insert(p.path.clone()) }
+    let stale: Vec<u64> = []
+    o.waiting.for_each { id, p => if !p.keeps_place(o.since.lookup(id) ?? 0, s.now, wanted.contains(p.path)) { stale.push(id) } }
+    for id in stale {
+        Native.http_cancel(id)
+        let _ = o.since.remove(id)
+        if o.waiting.remove(id) is .Some(p) { let _ = o.asked.remove(p.path) }
+    }
+    let photos: u64 = 0
+    o.waiting.for_each { _, p => if p.takes_turns() { photos += 1 } }
+    let seen: Set<str> = Set.new()
     for p in want.pictures {
-        if !wanted.insert(p.path.clone()) { continue }
+        if !seen.insert(p.path.clone()) { continue }
         if s.pictures.contains(p.path) { o.used.insert(p.path.clone(), o.turns); continue }
         if s.now < (o.asked.lookup(p.path) ?? 0) { continue }
+        if p.takes_turns() { if photos >= PHOTOS_AT_ONCE { continue }; photos += 1 }
         o.asked.insert(p.path.clone(), std.u64.MAX)
         let id = s.new_id()
         o.waiting.insert(id, p.clone())
+        o.since.insert(id, s.now)
         // Artwork to choose from isn't on the server yet.
         let url = if p.path.starts_with("/") { "${s.base()}${p.path}" } else { p.path.clone() }
         Native.picture_start(id, std.bytes.of_str(url), [], p.w, p.h, if p.whole { 1 } else { 0 })
     }
-    let stale: Vec<u64> = []
-    o.waiting.for_each { id, p => if !wanted.contains(p.path) { stale.push(id) } }
-    for id in stale {
-        Native.http_cancel(id)
-        if o.waiting.remove(id) is .Some(p) { let _ = o.asked.remove(p.path) }
-    }
+    // A photo kept though nobody wants it is let go when its second is over, even if nothing else happens.
+    let wake: Option<u64> = .None
+    o.waiting.for_each { id, p => if !wanted.contains(p.path) { let at = (o.since.lookup(id) ?? 0) + PHOTO_GRACE; wake = .Some(std.num.min<u64>(wake ?? at, at)) } }
+    o.picture_wake = wake
     let room = if s.player.fills() { PICTURE_ROOM_PLAYING } else { PICTURE_ROOM }
     let bytes: u64 = 0
     s.pictures.for_each { _, t => bytes += t.bytes() }
