@@ -59,6 +59,8 @@ typedef struct {
     uint32_t want_w, want_h;
     int front; // the newest finished surface, -1 before the first
     uint64_t seq;
+    // The length told last, in seconds, NAN before the first of a file. Only the thread of mpv's events touches it.
+    double length;
     // In seconds, NAN while unknown.
     _Atomic double position, cached;
     // The render thread's own (`surf` is also read under `mu`, and only replaced under it).
@@ -258,10 +260,19 @@ static void tell(Player *v, int32_t kind, const char *name, double number, const
     jf_wake();
 }
 
+// The first length of a file is news, and so is one that differs by a second or more.
+int32_t jf_mpv_length_news(double was, double now) { return !(fabs(now - was) < 1.0); }
+
 static void tell_property(Player *v, mpv_event_property *p) {
     _Atomic double *quiet = !strcmp(p->name, "time-pos") ? &v->position : !strcmp(p->name, "demuxer-cache-time") ? &v->cached : NULL;
     // At the end of a file mpv forgets the position, but the app wants to know where that was.
     if (quiet == &v->position && !p->data) return;
+    // The length of a live stream grows with every packet, and the app draws its whole window again for each piece of news.
+    if (!strcmp(p->name, "duration")) {
+        double now = p->data && p->format == MPV_FORMAT_DOUBLE ? *(double *)p->data : NAN;
+        if (p->data && !jf_mpv_length_news(v->length, now)) return;
+        v->length = now;
+    }
     if (quiet) atomic_store(quiet, p->data ? *(double *)p->data : NAN);
     else if (!p->data) tell(v, JF_EV_UNSET, p->name, 0, "");
     else if (p->format == MPV_FORMAT_DOUBLE) tell(v, JF_EV_NUMBER, p->name, *(double *)p->data, "");
@@ -286,6 +297,7 @@ static void *listen_main(void *arg) {
         if (quit || e->event_id == MPV_EVENT_SHUTDOWN) return NULL;
         switch (e->event_id) {
         case MPV_EVENT_START_FILE:
+            v->length = NAN;
             // From here on the position is the new file's, or unknown.
             atomic_store(&v->position, NAN);
             atomic_store(&v->cached, NAN);
@@ -326,6 +338,7 @@ uint64_t jf_mpv_open(const uint8_t *options, size_t len) {
     Player *v = calloc(1, sizeof(Player));
     pthread_mutex_init(&v->mu, NULL);
     pthread_cond_init(&v->cv, NULL);
+    v->length = NAN;
     v->front = -1;
     v->position = v->cached = NAN;
     v->mpv = mpv_create();

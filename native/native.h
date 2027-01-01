@@ -12,6 +12,7 @@ void jf_mpv_close(uint64_t player); // ends in the background
 void jf_mpv_finish(void); // waits for the players still ending, two seconds at most
 void jf_mpv_command(uint64_t player, const uint8_t *args, size_t len); // arguments, each ending in NUL
 void jf_mpv_set(uint64_t player, const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len);
+int32_t jf_mpv_length_news(double was, double now); // whether a length is worth telling after `was`, NAN for none
 void jf_mpv_observe(uint64_t player, uint64_t id, const uint8_t *name, size_t len, int32_t format); // an mpv_format
 void jf_mpv_unobserve(uint64_t player, uint64_t id); // everything observed with that id
 double jf_mpv_clock(uint64_t player, double *cached); // the position and the end of the cache in seconds, NAN while unknown
