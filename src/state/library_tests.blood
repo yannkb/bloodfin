@@ -301,7 +301,7 @@ test "a single title is fetched as it always was, also while its show is still w
     assert [d.item.id.clone() for d in t.downloads] == ["a", "c"] && fetches(t) == ["Film a.mkv tok"]
     act(mut t, .Download("c"))
     assert fetches(t) == ["Film a.mkv tok"] && t.downloads.len() == 2
-    t.on_reply(t.downloads[0].id, -1005, [])
+    t.on_reply(t.downloads[0].id, 404, [])
     assert fetches(t) == ["Film a.mkv tok", "Film c.mkv tok"] && t.downloads[1].how == .Running
     act(mut t, .DropDownload(t.downloads[0].id))
     t.on_reply(t.downloads[0].id, 200, std.bytes.of_str("5\n/Downloads/Film c.mkv"))
