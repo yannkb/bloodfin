@@ -16,7 +16,7 @@ fn on_page(ticks: i64) -> State {
     s
 }
 
-fn waits(mut s: State, time: u64) {
+fn passes(mut s: State, time: u64) {
     let _ = s.tick()
     s.now += time
     let _ = s.tick()
@@ -25,7 +25,7 @@ fn waits(mut s: State, time: u64) {
 /// The page has been looked at, the server has answered, and mpv has been told to open the film.
 fn made_ready(ticks: i64) -> State {
     let s = on_page(ticks)
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert answer(mut s, "/UserItems/m/UserData", 200, left_json(ticks))
     assert answer(mut s, "/PlaybackInfo", 200, FILE)
     s
@@ -58,7 +58,7 @@ fn tells_of_playing(s: State) -> bool {
 
 test "a film is got ready once its page has been looked at, and nobody is told" {
     let s = on_page(6000000000)
-    waits(mut s, LOOKED - 1)
+    passes(mut s, LOOKED - 1)
     assert waiting(s, "/PlaybackInfo") == 0 && s.next_tick() == .Some(s.now + 1)
     s.now += 1
     s.tick()
@@ -96,7 +96,7 @@ test "a film without an answer about its place goes on after the usual wait" {
     let s = made_ready(6000000000)
     opened_it(mut s)
     act(mut s, .Play { id: "m", resume: true })
-    waits(mut s, PLACE_WAIT - 1)
+    passes(mut s, PLACE_WAIT - 1)
     assert unveils(s) == 0
     s.now += 1
     s.tick()
@@ -106,7 +106,7 @@ test "a film without an answer about its place goes on after the usual wait" {
 test "a press before it is ready takes over what is under way" {
     // The requests are out.
     let s = on_page(0)
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     act(mut s, .Play { id: "m", resume: true })
     assert waiting(s, "/PlaybackInfo") == 1
     assert answer(mut s, "/PlaybackInfo", 200, FILE)
@@ -220,7 +220,7 @@ test "after a while without a press it is let go of, and not tried again on this
     s.tick()
     assert was_told(s, "close")
     s.outbox.clear()
-    waits(mut s, READY_KEPT)
+    passes(mut s, READY_KEPT)
     assert waiting(s, "/PlaybackInfo") == 0 && loads(s) == 0 && told(s).is_empty()
     act(mut s, .Play { id: "m", resume: true })
     assert waiting(s, "/PlaybackInfo") == 1
@@ -228,7 +228,7 @@ test "after a while without a press it is let go of, and not tried again on this
 
 /// How often it asks how to play once the page has been looked at.
 fn requests(mut s: State) -> u64 {
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     waiting(s, "/PlaybackInfo")
 }
 
@@ -262,7 +262,7 @@ test "nothing is got ready when it shouldn't be" {
 
 test "what would be converted is not opened" {
     let s = on_page(0)
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
     assert answer(mut s, "/PlaybackInfo", 200, "{\"MediaSources\":[{\"Id\":\"v1\",\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/m/master.m3u8\",\"MediaStreams\":[]}],\"PlaySessionId\":\"ps\"}")
     assert loads(s) == 0
@@ -276,7 +276,7 @@ test "the version and the tracks chosen on the page count" {
     act(mut s, .PickAudio(4))
     s.tick()
     assert was_told(s, "close")
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert sent(s, "/PlaybackInfo").contains("\"AudioStreamIndex\":4")
     assert answer(mut s, "/PlaybackInfo", 200, FILE)
     while answer(mut s, "/UserItems/m/UserData", 200, left_json(0)) {}
@@ -291,10 +291,10 @@ test "the version and the tracks chosen on the page count" {
 
 test "what goes wrong while getting ready says nothing" {
     let s = on_page(0)
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert answer(mut s, "/PlaybackInfo", 500, "")
     assert s.toasts.is_empty() && !s.player.is_open()
-    waits(mut s, READY_KEPT)
+    passes(mut s, READY_KEPT)
     assert waiting(s, "/PlaybackInfo") == 0
     act(mut s, .Play { id: "m", resume: true })
     assert waiting(s, "/PlaybackInfo") == 1
@@ -407,11 +407,11 @@ fn song_json() -> str { "{\"OwnerId\":\"m\",\"Items\":[{\"Id\":\"song\",\"Type\"
 
 test "a theme song on its way or playing keeps the film from being got ready" {
     let s = on_page_with_theme()
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert waiting(s, "/PlaybackInfo") == 0 && s.ready.is_none()
     // The song comes, and plays behind the page.
     assert answer(mut s, "/ThemeSongs", 200, song_json())
-    waits(mut s, LOOKED * 2)
+    passes(mut s, LOOKED * 2)
     assert s.theme.id == "song" && waiting(s, "/PlaybackInfo") == 0 && s.ready.is_none()
 }
 
@@ -427,7 +427,7 @@ test "a film got ready lets go when a theme song starts on its page" {
     // The page has no song of its own, so the film is opened.
     assert answer(mut s, "/ThemeSongs", 200, "{\"OwnerId\":\"m\",\"Items\":[],\"TotalRecordCount\":0}")
     s.outbox.clear()
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
     assert answer(mut s, "/PlaybackInfo", 200, FILE)
     opened_it(mut s)
@@ -447,7 +447,7 @@ test "off at first, a title page asks and opens nothing more than today" {
     act(mut s, .Open("m"))
     s.now += LONG_TRIP
     assert answer(mut s, "/Items/m?", 200, detail_json("m", 6000000000))
-    waits(mut s, LOOKED + SECOND)
+    passes(mut s, LOOKED + SECOND)
     let _ = s.tick()
     assert s.ready.is_none()
     let told_mpv = false
@@ -530,7 +530,7 @@ test "a place the server can't give means the usual way" {
 
 test "a press before the place answer comes asks for it once" {
     let s = on_page(0)
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     act(mut s, .Play { id: "m", resume: true })
     let places: u64 = 0
     for j in s.outbox { if j is .Http { url, .. } && url.contains("/UserItems/m/UserData") { places += 1 } }
@@ -543,7 +543,7 @@ test "a press before the place answer comes asks for it once" {
 test "a start from the start, or from a chapter, pressed before the place answer comes stays there" {
     for (at, first) in [(0.0f64, true), (0.0, false), (1200.0, true), (1200.0, false)] {
         let s = on_page(6000000000)
-        waits(mut s, LOOKED)
+        passes(mut s, LOOKED)
         if first { assert answer(mut s, "/PlaybackInfo", 200, FILE) }
         act(mut s, if at == 0.0 { .Play { id: "m", resume: false } } else { .PlayAt { id: "m", at } })
         if !first { assert answer(mut s, "/PlaybackInfo", 200, FILE) }
@@ -564,7 +564,7 @@ test "an episode on its page is got ready and taken over like a film" {
     s.now += LONG_TRIP
     assert answer(mut s, "/Items/e1?", 200, episode_detail(6000000000))
     s.outbox.clear()
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert waiting(s, "/PlaybackInfo") == 1 && waiting(s, "/UserItems/e1/UserData") == 1
     assert answer(mut s, "/PlaybackInfo", 200, FILE)
     assert answer(mut s, "/UserItems/e1/UserData", 200, left_json(6000000000))
@@ -596,7 +596,7 @@ test "another version picked on the page means the usual way" {
     assert was_told(s, "close")
     // What is got ready after that is the version chosen now.
     s.outbox.clear()
-    waits(mut s, LOOKED)
+    passes(mut s, LOOKED)
     assert waiting(s, "/PlaybackInfo") == 1 && sent(s, "/PlaybackInfo").contains("\"MediaSourceId\":\"v2\"")
     assert answer(mut s, "/PlaybackInfo", 200, FILE.replace("\"Id\":\"v1\"", "\"Id\":\"v2\""))
     // The place of that version.
