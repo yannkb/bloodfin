@@ -8,6 +8,13 @@ const CONTROLS_FOR: u64 = 3 * SECOND
 const REPORT_EVERY: u64 = 10 * SECOND
 /// Short waits, such as a seek inside the cache, show no spinner.
 const PATIENCE: u64 = 400000000
+/// A film's stream that brings no byte for this long while the film waits for it may have died. A disk that spins up
+/// takes less.
+const SILENT: u64 = 20 * SECOND
+/// It is opened anew this often at most, waiting twice as long each time.
+const REOPENS: u64 = 3
+/// After this many seconds of film played since the last time, it has them all again.
+const PROVEN: f64 = 180.0
 /// After a jump mpv has to load on any connection, and says so up to 0.6 s after the jump is done.
 const AFTER_JUMP: u64 = 2 * SECOND
 /// The offer of a lower quality goes once the film hasn't stood still for this long.
@@ -252,6 +259,18 @@ pub struct Player {
     held: u64 = 0
     /// Played without waiting up to here.
     cached: f64 = 0.0
+    /// How fast mpv last saw the file come in, negative while unknown. It stands still when nothing comes at all.
+    flow: f64 = -1.0
+    /// While the film waits for the stream: since when `flow` and `cached` have been these.
+    silent_since: u64 = 0
+    silent_flow: f64 = -1.0
+    silent_cached: f64 = 0.0
+    /// The question whether the server still answers, while the stream is silent.
+    probe: Option<u64> = .None
+    probes: u64 = 0
+    /// How often a silent stream was opened anew, and how much film has played since, in seconds.
+    reopens: u64 = 0
+    played: f64 = 0.0
     paused: bool = false
     stalled: bool = false
     /// How often it stood still to load, when it last did, and how fast the connection was then, in bits per second.
@@ -301,7 +320,7 @@ pub fn Player.fills(p: Player) -> bool { p.is_open() && !p.item.is_music() }
 
 pub fn Player.is_live(p: Player) -> bool { p.item.is("TvChannel") }
 
-pub fn Player.is_busy(p: Player) -> bool { p.error.is_empty() && !p.asks && (!p.started || p.stalled || p.seeking) }
+pub fn Player.is_busy(p: Player) -> bool { p.error.is_empty() && !p.asks && (!p.started || !p.loaded || p.stalled || p.seeking) }
 
 /// How fast it goes on right now, 0 while it stands still.
 pub fn Player.pace(p: Player) -> f64 { if p.paused || p.asks || !p.error.is_empty() { 0.0 } else { p.speed } }
@@ -495,6 +514,8 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
         s.player.declined = old.declined
         s.player.keeps_quality = old.keeps_quality
         s.player.broke_at = old.broke_at
+        s.player.reopens = old.reopens
+        s.player.played = old.played
         s.player.subtitle_delay = old.subtitle_delay
         s.player.near = old.near
         s.player.second = old.second
@@ -840,7 +861,8 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
                 s.player.over = true
                 s.on_finished()
             }
-            .Failed => if s.player.opened { s.fail_playback(s.player.key, "It can't be played: $message.") }
+            // One that was opened anew and can't be: the server knows why, or can't be reached.
+            .Failed => if s.player.opened { if s.player.started && !s.player.loaded { s.restart() } else { s.fail_playback(s.player.key, "It can't be played: $message.") } }
             // Another file took over, or the player was closed.
             .Stopped => {}
         }
@@ -960,11 +982,17 @@ fn State.follow_outputs(mut s: State) {
 fn known(x: f64) -> bool { x == x }
 
 /// Where mpv is, NaN while it doesn't know. This comes many times a second, so it is no news.
-pub fn State.on_clock(mut s: State, at: f64, cached: f64) {
+pub fn State.on_clock(mut s: State, at: f64, cached: f64, flow: f64 = -1.0) {
     // Until the new file is open this still speaks of the one before.
     if !s.player.loaded || s.player.over { return }
+    let was = s.player.position
     if known(at) && s.now >= s.player.held { s.player.position = std.num.max<f64>(at, 0.0) }
     s.player.cached = if known(cached) { cached } else { 0.0 }
+    s.player.flow = if known(flow) { flow } else { -1.0 }
+    // Only playing counts: not the time it stands, nor what a jump leaves out.
+    let moved = s.player.position - was
+    if !s.player.stalled && !s.player.seeking && !s.player.paused && moved > 0.0 && moved < 10.0 { s.player.played += moved }
+    if s.player.played >= PROVEN { s.player.reopens = 0 }
     s.skip_by_itself()
     s.prepare_next()
 }
@@ -1304,6 +1332,81 @@ fn State.restart(mut s: State) {
     s.player.paused = paused
 }
 
+/// Opens the same stream again where it stands, in a new mpv: the connections of the old one may be dead without saying
+/// so, and it would wait on them for ever. The server hears of no new playback.
+fn State.reopen(mut s: State) {
+    s.player.reopens += 1
+    s.player.played = 0.0
+    s.player.silent_since = 0
+    s.player.probe = .None
+    s.player.probes = 0
+    s.player.ahead = .None
+    s.player.loaded = false
+    s.player.stalled = false
+    s.player.seeking = false
+    s.player.flow = -1.0
+    s.player.tracks = []
+    s.player.filter = .None
+    s.player.second_waits = false
+    s.outbox.push(.DropPlayer)
+    s.open_stream()
+}
+
+/// Looks for a stream that died without saying so: mpv has no time limit of its own for that. A slow one still brings
+/// bytes, and a line that is gone brings no answer either; only a server that answers beside a silent stream has it
+/// opened anew.
+fn State.watch_stream(mut s: State) {
+    if !s.watches() {
+        s.player.silent_since = 0
+        s.player.probe = .None
+        s.player.probes = 0
+        return
+    }
+    if s.player.silent_since == 0 || s.player.stirs() {
+        s.player.silent_since = s.now
+        s.player.silent_flow = s.player.flow
+        s.player.silent_cached = s.player.cached
+        s.player.probe = .None
+        s.player.probes = 0
+        return
+    }
+    if s.player.probe.is_some() || s.now < s.player.silent_since + (SILENT << s.player.reopens) { return }
+    s.ask_silent()
+}
+
+/// Whether the server still answers.
+fn State.ask_silent(mut s: State) {
+    s.player.probes += 1
+    s.send(.Silent, Request { path: "/System/Info/Public", seconds: 5 })
+    s.player.probe = .Some(s.last_id)
+}
+
+/// Whether something came since the silence began. On a slow line one of the two changes every few seconds.
+fn Player.stirs(p: Player) -> bool { p.flow != p.silent_flow || p.cached != p.silent_cached }
+
+/// Whether a film of one of the server's files waits for more of it, and may be opened anew. Music, channels and
+/// converted films go as mpv takes them, and so does a group, which would have to be told.
+fn State.watches(s: State) -> bool {
+    let p = s.player
+    p.started && p.loaded && p.flow >= 0.0 && p.error.is_empty() && !p.over && !p.paused && (p.stalled || p.seeking)
+        && !p.way.may_be_list() && !p.item.is_music() && !s.in_party() && p.reopens < REOPENS
+}
+
+/// The server's answer to that question.
+pub fn State.on_silent(mut s: State, id: u64, status: i32) {
+    if s.player.probe != .Some(id) { return }
+    s.player.probe = .None
+    // Meanwhile a byte may have come, or the viewer may have paused.
+    if !s.watches() || s.player.stirs() { s.player.silent_since = 0; s.player.probes = 0; return }
+    if status == 200 { s.reopen(); return }
+    // No answer at all: the connection that carried the question may be as dead as the film's own. Once asks anew at
+    // once, for the next request takes another connection.
+    if status < 0 && s.player.probes == 1 { s.ask_silent(); return }
+    // The line is gone, or the server has an error: nothing would come of opening the stream anew. Wait, then look again.
+    s.player.silent_since = 0
+    s.player.probes = 0
+}
+
 // ---------------------------------------------------------------- user actions
 
 fn State.set(mut s: State, name: str, value: str) { s.outbox.push(.Set { name: name.clone(), value: value.clone() }) }
@@ -1493,6 +1596,8 @@ fn State.let_play(mut s: State, on: bool) {
     s.set("pause", yes(!on))
     // There may be no mpv yet that could hear it.
     if !s.player.opened { s.player.paused = !on }
+    // A question under way is forgotten: an answer that comes now must not open the film anew.
+    if !on { s.player.probe = .None; s.player.probes = 0; s.player.silent_since = 0 }
 }
 
 /// To the next title. Whoever does that during the credits has seen this one, however early they start.
@@ -1653,6 +1758,7 @@ fn State.tick_player(mut s: State) {
     if s.player.started && s.player.report_at <= s.now { s.report(.Progress) }
     if s.player.ready && s.player.place != .Known && s.player.place_by <= s.now { s.on_place(s.player.key, s.player.kept_as.clone(), .None) }
     if s.player.fills() && !s.player.shows_controls(s.now) { s.player.point = .None }
+    s.watch_stream()
     if s.player.is_busy() {
         if s.player.busy_since.is_none() { s.player.busy_since = .Some(s.now) }
     } else {

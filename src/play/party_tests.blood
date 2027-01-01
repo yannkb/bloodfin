@@ -164,6 +164,18 @@ test "the others wait for one whose stream stalls" {
     assert (s.party.expected(s.now) - s.player.position).abs() < 0.001
 }
 
+test "a group's film is not opened anew: the others would have to be told" {
+    let s = group_plays()
+    s.on_news(.Flag { name: "paused-for-cache", value: true })
+    s.outbox = []
+    for _ in 0..400 {
+        s.now += SECOND / 2
+        s.on_clock(100.0, NOWHERE, 1000.0)
+        let _ = s.tick()
+    }
+    assert sent(s, "/System/Info/Public").is_empty() && !was_told(s, "drop")
+}
+
 test "the end of a group's title" {
     let s = group_plays()
     s.on_news(.Ended { reason: .Finished, message: "", at: 6000.0 })

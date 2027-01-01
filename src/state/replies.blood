@@ -282,6 +282,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Tuning { url, token, left } => s.on_tuned(url, token, left, body)
         .Ignored => {}
         .Awake => s.on_awake(id, status)
+        .Silent => s.on_silent(id, status)
     }
 }
 
@@ -361,6 +362,7 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         // The rest may still arrive.
         .Farewell(left) | .Tuning { left, .. } => s.go_on_farewell(left)
         .Awake => s.on_awake(id, status)
+        .Silent => s.on_silent(id, status)
         // Something else was started since.
         .Gathered(how) => if !how.starts() || s.starts == id { s.toast(why) }
         .Onward(_) => if s.starts == id { s.toast(why) }

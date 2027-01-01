@@ -335,6 +335,8 @@ pub enum Tag {
     Ignored
     /// Whether the server has started.
     Awake
+    /// Whether it still answers while a film's stream brings nothing.
+    Silent
 }
 
 /// A mark that waits; see `State.send_mark`.
@@ -349,6 +351,8 @@ pub enum Job {
     KeepPrefs
     /// Start the player core if it isn't running and play this.
     Load(Load)
+    /// Ends mpv, but not the player around it: the next `Load` starts a new one.
+    DropPlayer
     Command(Vec<str>)
     Set { name: str, value: str }
     /// Tell the system's media controls what plays and where it stands.
