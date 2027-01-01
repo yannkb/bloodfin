@@ -306,3 +306,36 @@ test "the page in place of the film says when it waits, and leaves room for the 
         assert placed(s.clone(), 760.0, 520.0, page.child("back")) is .Some(b) && b.y == calm.y
     }
 }
+
+test "a pointer that moves on a shelf leaves what the frame wanted" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.w = 1240.0
+        s.h = 800.0
+        s.home.loaded = true
+        // More than the window holds: such a shelf hears the wheel, so the toolkit draws it to ask about every move.
+        let films: Vec<Item> = []
+        for n in 0..20u64 { if decoded<Item>(std.bytes.of_str(movie_json("$n", ",\"ImageTags\":{\"Primary\":\"t\"}"))) is .Some(i) { films.push(i.clone()) } }
+        s.home.shelves = [Shelf { key: "resume", items: move films }]
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(1)
+        let want = Wants {}
+        let turn: u64 = 0
+        let wanted: u64 = 0
+        while turn < 10 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+            turn += 1
+            if turn == 1 { r.invalidate(ui.app.MAIN) }
+            // Onto the first card, which lights up and so is drawn anew.
+            if turn == 3 { point(mut r, ui.engine.EV_MOVE, 100.0, 200.0) }
+            // On within the card, which changes nothing: only a probe follows.
+            if turn == 7 {
+                wanted = want.pictures.len()
+                assert wanted > 0 && !want.pointed.is_empty()
+                point(mut r, ui.engine.EV_MOVE, 104.0, 204.0)
+            }
+            if turn > 7 { assert want.pictures.len() == wanted && !want.pointed.is_empty() }
+        }
+        assert turn == 10
+    }
+}
