@@ -42,6 +42,21 @@ test "night sound holds down what is loud and makes nothing louder" {
     }
 }
 
+test "a length is news when it is the first, and when it changes by a second" {
+    provide { Native } {
+        let none: f64 = 0.0 / 0.0
+        let cases: Vec<(f64, f64, i32)> = [(none, 60.0, 1), (60.0, 60.9, 0), (60.0, 61.0, 1), (60.0, 59.2, 0), (60.0, 59.0, 1)]
+        for (was, now, news) in cases { assert Native.mpv_length_news(was, now) == news }
+        // A channel whose length grows with each of 25 packets a second, for 20 seconds.
+        let (told, news) = (none, 0u64)
+        for i in 0..500 {
+            let now = 60.0 + i.to_f64() * 0.04
+            if Native.mpv_length_news(told, now) == 1 { told = now; news += 1 }
+        }
+        assert news == 20
+    }
+}
+
 test "the film's own file shows a pointed place only when that can't disturb it" {
     let s = playing(0)
     s.player.cached = 60.0

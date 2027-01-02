@@ -7,6 +7,7 @@ pub extern service Native {
     fn mpv_finish() = "jf_mpv_finish"
     fn mpv_command(player: u64, args: [u8]) = "jf_mpv_command"
     fn mpv_set(player: u64, name: [u8], value: [u8]) = "jf_mpv_set"
+    fn mpv_length_news(was: f64, now: f64) -> i32 = "jf_mpv_length_news"
     fn mpv_observe(player: u64, id: u64, name: [u8], format: i32) = "jf_mpv_observe"
     fn mpv_unobserve(player: u64, id: u64) = "jf_mpv_unobserve"
     fn mpv_clock(player: u64, mut cached: f64, mut flow: f64) -> f64 = "jf_mpv_clock"
