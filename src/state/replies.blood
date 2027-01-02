@@ -180,6 +180,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE, problem(UNREADABLE)); return }
             s.pages[ix].old_remove("item $page")
             s.pages[ix].loading = false
+            s.pages[ix].trip = s.now - s.pages[ix].asked_at
             s.pages[ix].people = [person_item(p) for p in item.people]
             s.pages[ix].take_item(item)
             s.show_version(ix)

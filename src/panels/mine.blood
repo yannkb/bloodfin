@@ -126,6 +126,7 @@ fn State.playing_rows(s: State, p: Panel) -> Vec<Row> {
     let limits = [("$n", limit_text(n)) for n in LIMITS]
     [
         Row.Head("Quality"), p.pick("app.bitrate", "Limit", limits, "What needs more is converted by the server. Leave it at Original at home.")
+        p.switch("app.ready_film", "Open a film while its page shows", "Only when the server answers slowly. It then downloads the start of the film and keeps it in memory, even when nothing is played.")
         Row.Head("Sound"), p.pick("user.Configuration.AudioLanguagePreference", "Preferred language", languages(p)), p.switch("user.Configuration.PlayDefaultAudioTrack", "Use the file's default track", "Whatever its language.")
         p.switch("user.Configuration.RememberAudioSelections", "Keep the track chosen before")
         p.switch("app.same_loudness", "Songs play equally loud"), p.switch("app.passthrough", "Send surround sound on as it is", "For a receiver on HDMI or optical that decodes it.")

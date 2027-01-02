@@ -16,6 +16,10 @@ const LAST_WORDS: u64 = 3 * SECOND
 /// The status of a reply that arrived but can't be read.
 const UNREADABLE: i32 = 0
 
+/// Whether a film is got ready while its title page shows, for whoever never chose otherwise. The one place to change
+/// what a new person gets.
+pub const READY_FIRST: bool = false
+
 /// Settings kept between runs.
 @derive(std.Json, Eq)
 pub struct Prefs {
@@ -60,6 +64,8 @@ pub struct Prefs {
     passthrough: bool = false
     /// Songs play equally loud.
     same_loudness: bool = true
+    /// A film is got ready while its title page shows, when the server is far away.
+    ready_film: bool = READY_FIRST
 
     /// Shows whose last episode was seen this many days ago leave Next Up; 0 keeps them.
     next_up_days: u64 = 365
@@ -215,6 +221,9 @@ pub struct Page {
     main: Item = Item {}
     /// `item` came from its own page and not from a list, so it has people, sources and all.
     full: bool = false
+    /// When the page asked for it, and how long the answer took: how far the server is.
+    asked_at: u64 = 0
+    trip: u64 = 0
     seasons: Vec<Item> = []
     season: str = ""
     /// By the user, who then wants to stay there.
@@ -364,6 +373,8 @@ pub enum Job {
     Load(Load)
     /// Ends mpv, but not the player around it: the next `Load` starts a new one.
     DropPlayer
+    /// Shows what was opened before anyone asked, and has it play as `Load` would have.
+    Unveil(Load)
     Command(Vec<str>)
     Set { name: str, value: str }
     /// Tell the system's media controls what plays and where it stands.
@@ -632,6 +643,10 @@ pub struct State {
     search: Search = Search {}
     photos: Photos = Photos {}
     player: Player = Player {}
+    /// The film of the page that shows, opened before anyone asked.
+    ready: Option<Ready> = .None
+    /// The window can't be seen, the line costs, or memory is short: nothing is got ready.
+    holds_back: bool = false
     queue: Queue = Queue {}
     /// The devices to play on, and the one in use instead of this Mac.
     peers: Vec<Peer> = []
@@ -710,6 +725,7 @@ pub fn State.tick(mut s: State) -> bool {
     s.tick_party()
     s.tick_remote()
     s.tick_wire()
+    s.tick_ready()
     s.tick_theme()
     let woke = s.tick_downloads()
     s.tick_photos() || woke || s.toasts.len() != before
@@ -718,6 +734,7 @@ pub fn State.tick(mut s: State) -> bool {
 /// The next moment `tick` has something to do.
 pub fn State.next_tick(s: State) -> Option<u64> {
     let at: Option<u64> = s.search.ask_at
+    for next in [s.ready_tick_at(), s.watch_tick_at()] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
     if s.quit_by is .Some(q) { at = .Some(std.num.min<u64>(at ?? q, q)) }
     if !s.pages.is_empty() && !s.player.fills() && s.page().panel.again_at is .Some(a) { at = .Some(std.num.min<u64>(at ?? a, a)) }
     for t in s.toasts { at = .Some(std.num.min<u64>(at ?? t.until, t.until)) }

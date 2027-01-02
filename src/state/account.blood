@@ -155,6 +155,7 @@ pub fn State.server_name(s: State) -> str { if s.session is .Some(x) { x.server_
 /// Back to the form, for example because the server no longer knows the token.
 fn State.leave(mut s: State, why: str) {
     if s.player.is_open() { s.outbox.push(.ClosePlayer) }
+    s.drop_ready()
     s.outbox.push(.CloseWire)
     s.wire = Wire {}
     s.remote = Remote {}

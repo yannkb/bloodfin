@@ -194,6 +194,8 @@ pub struct Load {
     size: i64
     /// In decibels.
     gain: f64
+    /// Nobody has asked for it yet: it is opened with no picture and little read ahead, see `ready.blood`.
+    unseen: bool = false
     /// Plays once the current file has ended, instead of now.
     follow: bool = false
     /// Stops at the first picture, until the others of a group are as far.
@@ -247,6 +249,12 @@ pub struct Player {
     previous: Option<Item> = .None
     next: Option<Item> = .None
     ahead: Option<Ahead> = .None
+    /// Opened before Play, and waiting for the word where it was left.
+    early: Option<Ready> = .None
+    /// Such a film is watched until then, and what it had read ahead when that last grew, see `watch_taken`.
+    watched: u64 = 0
+    had: f64 = 0.0
+    had_at: u64 = 0
 
     /// mpv was told to open the stream, and has.
     opened: bool = false
@@ -489,14 +497,15 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
     s.let_go()
     let same = s.player.is_open() && s.player.item.id == item.id
     let early: Option<Ahead> = if at.is_none() { s.take_ahead(item.id, how.version) } else { .None }
+    let made = s.take_ready(item, how)
     let queued = early is .Some(a) && a.queued
     let from = at ?? s.last_known(item, how)
     // The server may turn out to know this version only as a source of the title.
-    let kept = if early is .Some(a) { a.kept_as.clone() } else if same && how.version == s.player.version() { s.player.kept_as.clone() } else { place_id(item, how) }
+    let kept = if early is .Some(a) { a.kept_as.clone() } else if made is .Some(m) && m.film is .Some(a) { a.kept_as.clone() } else if same && how.version == s.player.version() { s.player.kept_as.clone() } else { place_id(item, how) }
     // Or it would play on, unseen, until the new stream opens.
     if s.player.is_open() && !queued { s.outbox.push(.Command(["stop"])) }
     // Answers still on their way for it find it by its own key.
-    let key = if early is .Some(a) { a.key } else { s.new_id() }
+    let key = if early is .Some(a) { a.key } else if made is .Some(m) && m.film is .Some(a) { a.key } else { s.new_id() }
     let known = at.is_some() || !item.keeps_place()
     let old = std.mem.replace(mut s.player, Player { key, item: item.clone(), how: how.clone(), from: at, kept_as: move kept, position: if known { at ?? 0.0 } else { from }, place: if known { .Known } else { .Unknown }, controls_until: s.now + CONTROLS_FOR })
     // Until the server says which, these are what the user wants.
@@ -554,6 +563,21 @@ fn State.begin(mut s: State, move item: Item, move how: Choices, at: Option<f64>
                 s.outbox.push(.Command(["playlist-next", "weak"]))
             }
         }
+        return
+    }
+    // Got ready, or on its way to that: its answers carry the same key. Where it was left is asked anew, as another
+    // device may have gone on with it since.
+    if made is .Some(m) && m.film is .Some(a) {
+        if a.has_way {
+            s.player.way = a.way.clone()
+            s.player.ready = true
+            s.player.place_by = s.now + PLACE_WAIT
+            if a.queued { s.player.early = .Some(m.clone()) }
+        }
+        // Its place is asked for already until the film is opened: one answer serves both.
+        if !a.has_start && !known { s.player.place = .Asked }
+        s.ask_place()
+        s.open_stream()
         return
     }
     let request = Request.playback(s.uid(), item, how, s.prefs.bitrate, s.player.position)
@@ -675,6 +699,7 @@ fn State.on_place(mut s: State, key: u64, id: str, data: Option<UserData>) {
         s.ahead_place(id, data)
         return
     }
+    if s.is_readying(key) { s.ready_place(id, data); return }
     // Or it is about another version than the one that plays now.
     if s.player.key != key || s.player.place == .Known || s.player.kept_as != id { return }
     if data is .Some(d) { s.player.position = s.place_from(id, d) }
@@ -686,6 +711,12 @@ fn State.on_place(mut s: State, key: u64, id: str, data: Option<UserData>) {
 /// source of the same title.
 fn State.on_no_place(mut s: State, key: u64, id: str, status: i32) {
     if status == 400 || status == 404 {
+        if s.is_readying(key) && s.ready is .Some(r) && r.film is .Some(a) && a.kept_as == id && a.item.id != id {
+            let title = a.item.id.clone()
+            s.change_film { mut f => f.kept_as = title.clone() }
+            s.send(.Place { key, id: title.clone() }, Request.user_data(s.uid(), title))
+            return
+        }
         if s.player.ahead is .Some(a) && a.key == key && a.kept_as == id && a.item.id != id {
             let title = a.item.id.clone()
             s.player.ahead = .Some(Ahead { kept_as: title.clone(), ..a.clone() })
@@ -702,6 +733,12 @@ fn State.on_no_place(mut s: State, key: u64, id: str, status: i32) {
             s.ask_place()
             return
         }
+    }
+    // What was opened early is not taken over on a guess: today's way asks again.
+    if s.player.key == key && s.player.early.is_some() {
+        s.player.early = .None
+        s.restart()
+        return
     }
     s.on_place(key, id, .None)
 }
@@ -725,6 +762,7 @@ fn State.on_playback(mut s: State, key: u64, body: [u8]) {
         s.ahead_way(body)
         return
     }
+    if s.is_readying(key) { s.ready_way(body); return }
     if s.player.key != key { return }
     match read_way(body, s.base(), s.token(), s.player.item, s.player.how, s.player.like) {
         .Err(why) => s.fail_playback(key, why)
@@ -754,6 +792,30 @@ fn State.open_stream(mut s: State) {
     // mpv only tells of a change.
     if waits { s.player.paused = true }
     let load = Load { paused: waits, ..s.load(s.player.item, s.player.way, s.player.position) }
+    if std.mem.replace(mut s.player.early, .None) is .Some(m) && m.film is .Some(a) {
+        // It was opened where it is to start: both at the very start, or at the same place. The thousandth of the
+        // start mpv was given covers the rest. From the start is not a place of half a second.
+        let same = a.start == load.start || (a.start != 0.0 && load.start != 0.0 && (a.start - load.start).abs() < 0.01)
+        if same {
+            // What mpv has said of it so far counts from now on.
+            for e in m.news { s.on_news(e.clone()) }
+            // Its connection may have gone stale while nobody watched it. Watched from now on, also before its first
+            // picture, as a dead one then would never start.
+            s.player.watched = s.now + WATCHED_FOR
+            s.player.had_at = s.now
+            s.outbox.push(.Unveil(move load))
+            return
+        }
+        // Another device went on with it meanwhile, or it is to play from the start: closed, and asked anew as today.
+        s.outbox.push(.ClosePlayer)
+        s.player.opened = false
+        s.player.ready = false
+        let item = s.player.item.clone()
+        let how = s.player.how.clone()
+        let request = Request.playback(s.uid(), item, how, s.prefs.bitrate, s.player.position)
+        s.send(.Playback(s.player.key), move request)
+        return
+    }
     s.player.fast = load.fast
     s.outbox.push(.Load(move load))
 }
@@ -812,6 +874,8 @@ fn State.on_playing(mut s: State, id: str, body: [u8]) {
 
 /// `lost` says that the server couldn't be reached.
 fn State.fail_playback(mut s: State, key: u64, why: str, lost: bool = false) {
+    // Nobody waits for it yet. Play asks again, and then the reason shows.
+    if s.is_readying(key) { s.give_up_ready(); return }
     if s.player.ahead is .Some(a) && a.key == key { s.player.ahead = .Some(Ahead { key: 0, ..a.clone() }) }
     if s.player.key != key { return }
     if !lost && s.gives_way(why) { return }
@@ -847,7 +911,15 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
         if decoded<Vec<Device>>(std.bytes.of_str(value)) is .Some(all) { s.devices = move all; s.follow_outputs() }
         return
     }
-    if !s.player.is_open() { return }
+    if !s.player.is_open() { s.ready_news(move e); return }
+    // Not before it is known where it starts. A pause from before doesn't count.
+    if s.player.early is .Some(_) {
+        if e.is_echo() { return }
+        let .Some(m) = std.mem.replace(mut s.player.early, .None) else { return }
+        m.news.push(move e)
+        s.player.early = .Some(move m)
+        return
+    }
     match move e {
         .Opening => {}
         // News can still be about the file before: one that wasn't opened can't have loaded or failed, and one
@@ -859,6 +931,8 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
             if s.player.way.may_be_list() { for (name, value) in ONE_FILE { s.set(name, value) } }
             s.show_subtitle(s.player.way.subtitle ?? -1, "sid")
             s.show_second()
+            // The file came: a film that was ready is alive, however long it takes to show.
+            if s.player.watched > s.now { s.player.had_at = s.now }
         }
         .Restarted => {
             if !s.player.loaded { return }
@@ -867,6 +941,8 @@ pub fn State.on_news(mut s: State, move e: MpvNews) {
                 s.queue.broken = 0
                 s.player.controls_until = s.now + CONTROLS_FOR
                 s.report(.Start)
+                // Its first picture is the start of the usual watch, also when it took longer to come.
+                if s.player.watched > s.now { s.player.watched = s.now + WATCHED_FOR; s.player.had_at = s.now }
             }
             s.party_ready()
         }
@@ -1611,7 +1687,8 @@ fn State.let_play(mut s: State, on: bool) {
     if s.in_party() { s.ask_party(if on { "Unpause" } else { "Pause" }, "") }
     // It pauses at once, but goes on only together with the others.
     if on && s.in_party() { return }
-    s.set("pause", yes(!on))
+    // What was opened early mustn't start before it is known from where.
+    if s.player.early.is_none() { s.set("pause", yes(!on)) }
     // There may be no mpv yet that could hear it.
     if !s.player.opened { s.player.paused = !on }
     // A question under way is forgotten: an answer that comes now must not open the film anew.
@@ -1643,7 +1720,7 @@ pub fn State.control(mut s: State, c: Control) {
         .Back => s.seek(s.player.position - s.prefs.back)
         .Forward => s.seek(s.player.position + s.prefs.forward)
         .Chapter(by) => s.go_chapter(by)
-        .Frame(on) => if !s.in_party() { s.outbox.push(.Command([if on { "frame-step" } else { "frame-back-step" }])) }
+        .Frame(on) => if !s.in_party() && s.player.early.is_none() { s.outbox.push(.Command([if on { "frame-step" } else { "frame-back-step" }])) }
         .Scrub(r) => if s.player.loaded && s.player.total() > 0.0 { s.player.scrub = .Some(std.num.clamp<f32>(r, 0.0, 1.0)) }
         .Drop => if s.player.scrub is .Some(r) {
             s.player.scrub = .None
@@ -1775,6 +1852,7 @@ fn State.tick_player(mut s: State) {
     if !s.player.is_open() { return }
     if s.player.started && s.player.report_at <= s.now { s.report(.Progress) }
     if s.player.ready && s.player.place != .Known && s.player.place_by <= s.now { s.on_place(s.player.key, s.player.kept_as.clone(), .None) }
+    s.watch_taken()
     if s.player.fills() && !s.player.shows_controls(s.now) { s.player.point = .None }
     s.watch_stream()
     if s.player.is_busy() {

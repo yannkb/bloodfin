@@ -1,0 +1,223 @@
+/// A film or episode whose page has been looked at for a moment is opened before anyone asks: paused, unseen, and
+/// told to nobody. `player.blood` takes it over at Play. Until then `s.player` stays as it was, so nothing takes it
+/// for a playback.
+namespace bloodfin
+
+/// So long a page shows before its title is got ready: who only passes by costs nothing.
+const LOOKED: u64 = SECOND
+/// So long it is kept. Who hasn't pressed Play by then may well not.
+const READY_KEPT: u64 = 120 * SECOND
+/// From this long for the page's own answer on the server counts as far. Near it a film starts at once anyway.
+const LONG_TRIP: u64 = SECOND / 10
+/// One that was ready may have lost its connection since. Watched this long after Play, it is opened anew once
+/// nothing has arrived for that long while it waits.
+const WATCHED_FOR: u64 = 30 * SECOND
+const STUCK: u64 = 5 * SECOND
+/// Before its first picture a film is given longer: on a slow line the header and the index take longer than that
+/// without anything of the film itself arriving; the longest healthy opening measured took 11 s.
+const OPENING: u64 = 15 * SECOND
+
+pub struct Ready {
+    /// What it is for. Another page, title, choice or limit makes it another one.
+    page: u64
+    id: str
+    how: Choices
+    bitrate: i64
+    /// What mpv is opened with. After a change of it the film isn't taken over.
+    settings: str
+    /// When to ask for it, and once that is done, when to let it go.
+    due: u64
+    /// None before it was asked for. Its key is 0 once it was given up: then it isn't tried again.
+    film: Option<Ahead> = .None
+    /// What the player core said of it, for the playback that takes it over.
+    news: Vec<MpvNews> = []
+}
+
+/// The title of the page that shows, when its file may be got ready now.
+fn State.wanted(s: State) -> Option<(u64, str, Choices)> {
+    if !s.prefs.ready_film { return .None }
+    // Anything that plays or could any moment, and an account that isn't there.
+    if s.session.is_none() || s.quit_by.is_some() || s.player.is_open() || s.remote.is_on() || s.party.is_on() || s.pages.is_empty() || s.photos.is_open() { return .None }
+    // A theme song would play beside the film: both are mpv.
+    if s.song_due() { return .None }
+    // Not behind another window, on a line that costs, or short of memory. Some outputs are taken from all other apps
+    // as soon as a file is open.
+    if s.holds_back || s.prefs.audio_exclusive || s.prefs.passthrough { return .None }
+    // Until the server has heard where something was left, it may give an old place.
+    if !s.reports.is_empty() { return .None }
+    let p = s.page()
+    if p.trip < LONG_TRIP { return .None }
+    if p.kind != .Detail || !p.full || p.loading || !(p.item.is("Movie") || p.item.is("Episode")) || !p.item.is_playable() { return .None }
+    .Some((p.key, p.item.id.clone(), s.chosen(p.item.id)))
+}
+
+/// Whether a theme song plays, or is on its way for the page that shows. With songs turned on, the page of a film
+/// or an episode that was left has one.
+fn State.song_due(s: State) -> bool {
+    if !s.theme.id.is_empty() { return true }
+    if !s.prefs.theme_songs || s.prefs.muted { return false }
+    let p = s.page()
+    if p.kind != .Detail { return false }
+    if p.theme is .Some(t) { return !t.id.is_empty() }
+    // Asked for and not answered yet.
+    let asked = false
+    s.tags.for_each { _, t => if t is .Theme(key) && key == p.key { asked = true } }
+    asked
+}
+
+/// Everything mpv is told that a change on the page could alter.
+fn State.settings_now(s: State) -> str { std.text.join(["${name}=${value}" for (name, value) in s.prefs.options()], "\n") }
+
+/// Gets ready what `wanted` says, and lets go of what it no longer does.
+fn State.tick_ready(mut s: State) {
+    let .Some((page, id, how)) = s.wanted() else { s.drop_ready(); return }
+    let (bitrate, settings) = (s.prefs.bitrate, s.settings_now())
+    if !(s.ready is .Some(r) && r.page == page && r.id == id && r.how == how && r.bitrate == bitrate && r.settings == settings) {
+        s.drop_ready()
+        s.ready = .Some(Ready { page, id: move id, how: move how, bitrate, settings: move settings, due: s.now + LOOKED })
+        return
+    }
+    if s.ready is .Some(r) && r.due <= s.now {
+        if r.film.is_none() { s.get_ready() } else { s.give_up_ready() }
+    }
+}
+
+fn State.ready_tick_at(s: State) -> Option<u64> {
+    if s.ready is .Some(r) && r.due > s.now && r.due != std.u64.MAX { return .Some(r.due) }
+    .None
+}
+
+/// Asks how to play it and where it was left, as `begin` does, but for nobody yet.
+fn State.get_ready(mut s: State) {
+    let .Some(r) = s.ready else { return }
+    let .Some(item) = s.find(r.id) else { return }
+    let (how, key) = (r.how.clone(), s.new_id())
+    let at = s.last_known(item, how)
+    let kept = place_id(item, how)
+    let request = Request.playback(s.uid(), item, how, r.bitrate, at)
+    let places = item.keeps_place()
+    let film = Ahead { key, item: move item, how: move how, kept_as: kept.clone(), start: at, has_start: !places }
+    let .Some(x) = std.mem.replace(mut s.ready, .None) else { return }
+    x.film = .Some(move film)
+    x.due = s.now + READY_KEPT
+    s.ready = .Some(move x)
+    s.send(.Playback(key), move request)
+    if places { s.send(.Place { key, id: kept.clone() }, Request.user_data(s.uid(), kept)) }
+}
+
+/// Whether an answer with `key` is about what is being got ready.
+fn State.is_readying(s: State, key: u64) -> bool { key != 0 && s.ready is .Some(r) && r.film is .Some(a) && a.key == key }
+
+fn State.ready_way(mut s: State, body: [u8]) {
+    let (base, token) = (s.base(), s.token())
+    let .Some(r) = s.ready else { return }
+    let .Some(a) = r.film else { return }
+    match read_way(body, base, token, a.item, a.how) {
+        // Only a file as it is: what would be converted, the server would set to work on for nobody.
+        .Ok(found) => {
+            if found.may_be_list() { s.give_up_ready(); return }
+            let way = found.clone()
+            s.change_film { mut f => f.way = way.clone(); f.has_way = true }
+            s.open_ready()
+        }
+        // Play asks again, and then the reason shows.
+        .Err(_) => s.give_up_ready()
+    }
+}
+
+fn State.ready_place(mut s: State, id: str, data: Option<UserData>) {
+    let .Some(r) = s.ready else { return }
+    let .Some(a) = r.film else { return }
+    if a.kept_as != id || a.has_start { return }
+    let start = if data is .Some(d) { s.place_from(id, d) } else { s.last_known(a.item, a.how) }
+    s.change_film { mut f => f.start = start; f.has_start = true }
+    s.open_ready()
+}
+
+/// Has mpv open it, paused, once both are known.
+fn State.open_ready(mut s: State) {
+    let .Some(r) = s.ready else { return }
+    let .Some(a) = r.film else { return }
+    if !a.has_way || !a.has_start || a.queued { return }
+    let load = Load { paused: true, unseen: true, ..s.load(a.item, a.way, a.start) }
+    s.change_film { mut f => f.queued = true }
+    s.outbox.push(.Load(move load))
+}
+
+/// News of the player core about a file nobody has asked for yet.
+fn State.ready_news(mut s: State, move e: MpvNews) {
+    if !(s.ready is .Some(r) && r.film is .Some(a) && a.queued && a.key != 0) { return }
+    if e.is_echo() { return }
+    // What can't be opened is left to Play, which says why.
+    if e is .Ended { reason, .. } && reason != .Stopped { s.give_up_ready(); return }
+    let .Some(x) = std.mem.replace(mut s.ready, .None) else { return }
+    x.news.push(move e)
+    s.ready = .Some(move x)
+}
+
+/// Closes what was opened, and leaves it at that for this page.
+fn State.give_up_ready(mut s: State) {
+    if s.ready is .Some(r) && r.film is .Some(a) && a.queued { s.outbox.push(.ClosePlayer) }
+    s.change_film { mut f => f.key = 0; f.queued = false }
+    let .Some(x) = std.mem.replace(mut s.ready, .None) else { return }
+    x.news = []
+    x.due = std.u64.MAX
+    s.ready = .Some(move x)
+}
+
+fn State.change_film(mut s: State, change: |mut Ahead| -> ()) {
+    let .Some(r) = std.mem.replace(mut s.ready, .None) else { return }
+    if r.film is .Some(a) {
+        let f = a.clone()
+        change(mut f)
+        r.film = .Some(move f)
+    }
+    s.ready = .Some(move r)
+}
+
+/// Only repeats what mpv was told when it opened, which may be out of date by the time of Play.
+fn MpvNews.is_echo(e: MpvNews) -> bool {
+    match e {
+        .Flag { name, .. } => name == "pause" || name == "mute"
+        .Number { name, .. } => name == "volume" || name == "speed" || name == "sub-delay"
+        _ => false
+    }
+}
+
+fn State.drop_ready(mut s: State) {
+    if s.ready is .Some(r) && r.film is .Some(a) && a.queued { s.outbox.push(.ClosePlayer) }
+    s.ready = .None
+}
+
+/// What was got ready, when it is what is to play now. Anything else is let go of.
+fn State.take_ready(mut s: State, item: Item, how: Choices) -> Option<Ready> {
+    let settings = s.settings_now()
+    if s.ready is .Some(r) && r.film is .Some(a) && a.key != 0 && r.id == item.id && r.how == how && r.bitrate == s.prefs.bitrate && r.settings == settings {
+        return std.mem.replace(mut s.ready, .None)
+    }
+    s.drop_ready()
+    .None
+}
+
+/// Looks after a film that was ready when Play was pressed: when its connection is dead by then, only a new one helps,
+/// as Play would have made without all this. Once, not again and again: after the restart it is today's playback.
+fn State.watch_taken(mut s: State) {
+    if s.player.watched <= s.now { return }
+    // Before anything of it has loaded, only a start would tell that data comes.
+    let waits = s.player.error.is_empty() && !s.player.paused && (s.player.stalled || s.player.seeking || !s.player.started)
+    if !waits || s.player.cached != s.player.had {
+        s.player.had = s.player.cached
+        s.player.had_at = s.now
+    } else if s.now >= s.player.had_at + (if s.player.started { STUCK } else { OPENING }) {
+        s.player.watched = 0
+        s.restart()
+    }
+}
+
+/// When the watch over a film that was ready has waited long enough to open it anew.
+fn State.watch_tick_at(s: State) -> Option<u64> {
+    if s.player.watched <= s.now { return .None }
+    let waits = s.player.error.is_empty() && !s.player.paused && (s.player.stalled || s.player.seeking || !s.player.started)
+    if !waits { return .None }
+    .Some(s.player.had_at + (if s.player.started { STUCK } else { OPENING }))
+}

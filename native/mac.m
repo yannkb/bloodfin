@@ -9,9 +9,11 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <IOSurface/IOSurface.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <Network/Network.h>
 #import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
 #include <stdatomic.h>
+#include <sys/sysctl.h>
 
 #include "native.h"
 
@@ -97,13 +99,38 @@ static bool away; // the user went from this app to another one
 static void follow_sight(void) {
     NSNotificationCenter *c = NSNotificationCenter.defaultCenter;
     [c addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        if (!video || video.window != n.object) return;
-        look_if_seen(n.object);
+        // Without a film too: what was got ready goes when the window can't be seen.
+        if (video && video.window == n.object) look_if_seen(n.object);
         jf_wake();
     }];
     [c addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { away = true; jf_wake(); }];
     [c addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { away = false; jf_wake(); }];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { jf_wake(); }];
+}
+
+static bool costly; // the line is expensive, as a phone's, or in Low Data Mode
+
+// What `jf_holds_back` goes by changes on its own, so the loop looks when it does.
+static void follow_means(void) {
+    static nw_path_monitor_t line;
+    line = nw_path_monitor_create();
+    nw_path_monitor_set_queue(line, dispatch_get_main_queue());
+    nw_path_monitor_set_update_handler(line, ^(nw_path_t path) {
+        costly = nw_path_is_expensive(path) || nw_path_is_constrained(path);
+        jf_wake();
+    });
+    nw_path_monitor_start(line);
+    static dispatch_source_t memory;
+    memory = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+        DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(memory, ^{ jf_wake(); });
+    dispatch_resume(memory);
+}
+
+static bool memory_short(void) {
+    int level = 0;
+    size_t size = sizeof level;
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, NULL, 0) == 0 && level > 1; // 1 is normal
 }
 
 // What a click means can depend on them, so the loop looks when they change.
@@ -186,6 +213,7 @@ void jf_app_setup(void) {
     follow_moves();
     follow_modifiers();
     follow_sight();
+    follow_means();
     look_up_sound();
     answer_quit();
     MPRemoteCommandCenter *c = MPRemoteCommandCenter.sharedCommandCenter;
@@ -355,6 +383,11 @@ static void small_gone(void) {
 @end
 
 int32_t jf_is_away(void) { return away; }
+
+int32_t jf_holds_back(uint64_t window) {
+    NSWindow *w = window_of(window);
+    return NSApp.hidden || w.miniaturized || (w && !in_sight(w)) || costly || memory_short();
+}
 
 int32_t jf_is_covered(uint64_t window) {
     NSWindow *w = window_of(window);

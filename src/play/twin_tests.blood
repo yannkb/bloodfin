@@ -1,0 +1,215 @@
+/// Two apps get the same random clicks, answers and news. One may open a film before Play, the other never does.
+/// Whatever can be seen, is played or is told to the server has to be the same in both.
+namespace bloodfin
+
+/// The server and the player core around one of them.
+struct World {
+    s: State
+    /// The file mpv has open: its address, or "" for none; and how it was opened.
+    file: str = ""
+    start: f64 = 0.0
+    paused: bool = false
+    /// The tracks mpv plays.
+    aid: str = ""
+    sid: str = ""
+    /// What the server was told about playing, in order.
+    told_server: Vec<str> = []
+    /// Where the server has each film.
+    at_m: i64 = 6000000000
+    at_n: i64 = 0
+    /// The second film can't be asked for, or mpv can't open it. The same all along: a server that changes its mind
+    /// between the page and Play is the one thing the two may tell apart.
+    refused: bool = false
+    unopenable: bool = false
+}
+
+fn twin_item(id: str, ticks: i64) -> str { movie_json(id, ",\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false},\"MediaSources\":[{\"Id\":\"$id\"},{\"Id\":\"v2\"}]") }
+
+fn World.left(w: World, url: str) -> i64 { if url.contains("/n") { w.at_n } else { w.at_m } }
+
+/// Carries out what the app asked for until nothing is left to do.
+fn World.settle(mut w: World) {
+    for _ in 0u64..50 {
+        if w.s.outbox.is_empty() { return }
+        let jobs = std.mem.replace(mut w.s.outbox, [])
+        for j in jobs {
+            match j {
+                .Http { id, url, request, .. } => {
+                    if !w.s.tags.contains(id) { continue }
+                    if url.contains("/Sessions/Playing") {
+                        w.told_server.push("$url ${request.body}")
+                        if request.body.contains("\"PositionTicks\":") && url.contains("/Stopped") {
+                            // The server moves on to where it was told.
+                            let ticks = ticks_in(request.body)
+                            if request.body.contains("\"ItemId\":\"n\"") { w.at_n = ticks } else { w.at_m = ticks }
+                        }
+                        w.s.on_reply(id, 204, [])
+                    } else if url.contains("/PlaybackInfo") {
+                        w.s.on_reply(id, if w.refused && url.contains("/Items/n/") { 500 } else { 200 }, std.bytes.of_str(FILE))
+                    } else if url.contains("/UserItems/Resume") {
+                        let json = list_json([twin_item("m", w.at_m), twin_item("n", w.at_n)], 2)
+                        w.s.on_reply(id, 200, std.bytes.of_str(json))
+                    } else if url.contains("/UserData") {
+                        let json = left_json(w.left(url))
+                        w.s.on_reply(id, 200, std.bytes.of_str(json))
+                    } else if url.contains("/Items/m?") || url.contains("/Items/n?") {
+                        let json = if url.contains("/n?") { twin_item("n", w.at_n) } else { twin_item("m", w.at_m) }
+                        w.s.on_reply(id, 200, std.bytes.of_str(json))
+                    } else {
+                        w.s.on_reply(id, 404, [])
+                    }
+                }
+                .Load(l) => {
+                    w.file = l.url.clone()
+                    w.start = l.start
+                    w.paused = l.paused
+                    w.aid = l.audio.clone()
+                    w.sid = l.subtitle.clone()
+                    w.s.on_news(.Opening)
+                    if w.unopenable && l.url.contains("/Videos/n/") {
+                        w.file = ""
+                        w.s.on_news(.Ended { reason: .Failed, message: "no", at: NOWHERE })
+                    } else {
+                        w.s.on_news(.Flag { name: "pause", value: l.paused })
+                        w.s.on_news(.Loaded)
+                        w.s.on_news(.Number { name: "duration", value: 6000.0 })
+                        w.s.on_news(.Restarted)
+                    }
+                }
+                .Unveil(l) => {
+                    // It must be the very file `Load` would have opened, down to its tracks; only the start may be
+                    // the same place within what mpv keeps of it.
+                    assert w.file == l.url && w.aid == l.audio && w.sid == l.subtitle
+                    assert w.start == l.start || (w.start != 0.0 && l.start != 0.0 && (w.start - l.start).abs() < 0.01)
+                    w.paused = l.paused
+                    w.s.on_news(.Flag { name: "pause", value: l.paused })
+                }
+                .ClosePlayer => w.file = ""
+                .Set { name, value } => if !w.file.is_empty() {
+                    if name == "aid" { w.aid = value.clone() }
+                    if name == "sid" { w.sid = value.clone() }
+                    if name == "pause" {
+                        w.paused = value == "yes"
+                        w.s.on_news(.Flag { name: "pause", value: w.paused })
+                    }
+                }
+                .Command(args) => if args.len() > 0 && args[0] == "stop" { w.file = "" }
+                _ => {}
+            }
+        }
+    }
+    assert false
+}
+
+fn ticks_in(body: str) -> i64 {
+    let at = body.find("\"PositionTicks\":") ?? return 0
+    let n: i64 = 0
+    for b in std.bytes.of_str(body[at + 16..body.len()]) {
+        if b < '0' || b > '9' { break }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    n
+}
+
+/// One click, or something that happens by itself.
+fn World.does(mut w: World, what: u64) {
+    match what {
+        0 => act(mut w.s, .Open("m"))
+        1 => act(mut w.s, .Open("n"))
+        2 => act(mut w.s, .Back)
+        3 => act(mut w.s, .Play { id: "m", resume: true })
+        4 => act(mut w.s, .Play { id: "m", resume: false })
+        5 => act(mut w.s, .Play { id: "n", resume: true })
+        6 => press(mut w.s, .Stop)
+        7 => press(mut w.s, .Toggle)
+        8 => press(mut w.s, .Audio(4))
+        9 => press(mut w.s, .Subtitle(-1))
+        10 => press(mut w.s, .Volume(30.0))
+        11 => press(mut w.s, .Mute)
+        12 => press(mut w.s, .Speed(1.5))
+        13 => press(mut w.s, .SeekBy(30.0))
+        14 => press(mut w.s, .Limit(if w.s.prefs.bitrate == 0 { 3000000 } else { 0 }))
+        // Another device watched on.
+        15 => w.at_m += 600000000
+        16 => press(mut w.s, .SubtitleSize(1.2))
+        17 => w.s.holds_back = !w.s.holds_back
+        // The connection of an open file says something on its own.
+        18 => if !w.file.is_empty() { w.s.on_news(.Number { name: "demuxer-cache-time", value: 700.0 }) }
+        19 => if !w.file.is_empty() {
+            w.file = ""
+            w.s.on_news(.Ended { reason: .Failed, message: "lost", at: NOWHERE })
+        }
+        _ => press(mut w.s, .Frame(true))
+    }
+}
+
+/// What a user or the server could tell the two apart by.
+fn World.seen(w: World) -> str {
+    let p = w.s.player
+    let open = if p.is_open() { "${p.item.id} ready=${p.ready} started=${p.started} paused=${p.paused} at=${decimal(p.position)} audio=${p.way.audio} sub=${p.way.subtitle} error=${p.error}" } else { "" }
+    let file = if p.is_open() && !w.file.is_empty() { "file=${w.file}@${decimal(w.start)} aid=${w.aid} sid=${w.sid} paused=${w.paused}" } else { "" }
+    "$open | $file | volume=${decimal(w.s.prefs.volume)} muted=${w.s.prefs.muted} bitrate=${w.s.prefs.bitrate} | queue=${w.s.queue.items.len()} | pages=${w.s.pages.len()} | toasts=${w.s.toasts.len()} | ${std.text.join(w.told_server, "\n")}"
+}
+
+/// The near server: nothing is opened early for a page that was there at once.
+fn World.forget_trips(mut w: World, near: bool) {
+    if near { for p in mut w.s.pages { p.trip = 0 } }
+}
+
+/// Runs one story in both. `early` is the only thing that differs.
+fn story(seed: u64, early: bool, steps: u64) -> (Vec<str>, u64) {
+    let w = World { s: signed_in(), refused: seed % 4 == 0, unopenable: seed % 4 == 1 }
+    // Off as it ships, the one without opens nothing: the other has it on.
+    w.s.prefs.ready_film = early
+    // The home page arrives, from which both films are known.
+    w.settle()
+    let rng = seed
+    let log: Vec<str> = []
+    let taken: u64 = 0
+    w.does(0)
+    for i in 0u64..steps {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let what = (rng >> 33) % 21
+        // Sometimes the next click comes before the answers to this one. Not after Play: what a click does to a film
+        // whose answers are on their way depends on which of them comes first, today as well.
+        let hurried = (rng >> 12) % 5 == 0 && !(what == 3 || what == 4 || what == 5)
+        w.does(what)
+        if hurried && i + 1 < steps { continue }
+        // The page's answer takes its time.
+        w.s.now += LONG_TRIP
+        w.settle()
+        w.forget_trips(!early)
+        for _ in 0u64..3 {
+            let _ = w.s.tick()
+            w.s.now += SECOND
+            let _ = w.s.tick()
+            w.s.now += LONG_TRIP
+            w.settle()
+            w.forget_trips(!early)
+        }
+        if w.s.ready is .Some(r) && r.news.len() > 0 { taken += 1 }
+        log.push("$i $what ${w.seen()}")
+    }
+    (log, taken)
+}
+
+test "with and without a film opened early the app shows, plays and tells the server the same" {
+    let early: u64 = 0
+    for seed in 1u64..151 {
+        let (with, made) = story(seed, true, 30)
+        let (without, none) = story(seed, false, 30)
+        early += made
+        assert none == 0
+        assert with.len() == without.len()
+        for i in 0u64..with.len() {
+            if with[i] != without[i] {
+                dbg(seed)
+                dbg(with[i].clone())
+                dbg(without[i].clone())
+                assert false
+            }
+        }
+    }
+    // Or the two were never different, and the test proves nothing.
+    assert early > 200
+}
