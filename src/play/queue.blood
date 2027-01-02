@@ -50,6 +50,8 @@ pub struct Ahead {
     queued: bool = false
     /// It was asked about before its last seconds, as a song after a song is.
     early: bool = false
+    /// Its options hold the switch.
+    fast: bool = false
 }
 
 pub fn Queue.is_list(q: Queue) -> bool { q.items.len() > 1 }
@@ -417,8 +419,12 @@ fn State.ahead_place(mut s: State, id: str, data: Option<UserData>) {
 fn State.queue_ahead(mut s: State) {
     let .Some(a) = s.player.ahead else { return }
     if !a.has_way || !a.has_start || a.queued || s.player.over { return }
-    let next = Ahead { queued: true, ..a.clone() }
-    let load = Load { follow: true, ..s.load(next.item, next.way, next.start) }
+    let load = Load { follow: true, ..s.load(a.item, a.way, a.start) }
+    let next = Ahead { queued: true, fast: load.fast, ..a.clone() }
+    // mpv opens the next title early by the options of the one that plays, which would hand it a switch it may not
+    // have. Take it out of this one first, once it is open; never put it in this way.
+    load.unswitch = s.player.fast && !load.fast
+    if load.unswitch { s.player.fast = false }
     s.player.ahead = .Some(move next)
     s.outbox.push(.Load(move load))
 }
