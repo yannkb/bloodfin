@@ -324,7 +324,8 @@ fn identify_rows(p: Panel) -> Vec<Row> {
     if found.is_empty() { out.push(.Note(p.none_found("Nothing was found. The server only asks the sources that are turned on for this title's library."))) }
     let tiles: Vec<Tile> = []
     for x in found {
-        let url = word(x, "ImageUrl")
+        // The server names TMDB's pictures in full size, about ten times the bytes that a tile needs.
+        let url = word(x, "ImageUrl").replace("image.tmdb.org/t/p/original/", "image.tmdb.org/t/p/w342/")
         tiles.push(Tile {
             picture: if url.is_empty() { .None } else { .Some(far_picture(url)) }, label: word(x, "Name"), detail: "${word(x, "ProductionYear")} ${word(x, "SearchProviderName")}"
             open: [ask("Is it this one?", "${word(x, "Name")} ${word(x, "ProductionYear")}\n${word(x, "Overview")}", "Yes, Replace Everything", call("POST", "/Items/RemoteSearch/Apply/${p.id}?replaceAllImages=true", "The server is fetching the right description.", std.json.encode(x)))]
