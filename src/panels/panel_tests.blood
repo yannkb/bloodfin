@@ -1018,3 +1018,20 @@ test "backups come newest first" {
     for r in s.rows_of(s.page().panel) { if r is .Line(l) { paths.push(last_piece(l.detail, " · ")) } }
     assert paths == ["/b/3.zip", "/b/2.zip", "/b/1.zip"]
 }
+
+/// The native part takes a kept picture for good when its address has a tag (`jf_picture_start` in native/net.m).
+test "a new poster has a new address, and an address without a tag doesn't say it has one" {
+    let i = Item { id: "m", kind: "Movie", image_tags: Map.new() }
+    i.image_tags.insert("Primary", "old")
+    let .Some(was) = i.poster() else { assert false; return }
+    i.image_tags.insert("Primary", "new")
+    let .Some(now) = i.poster() else { assert false; return }
+    assert was.path.ends_with("&tag=old") && now.path.ends_with("&tag=new")
+
+    // The server's list of libraries names a picture's title but no tag.
+    let p = page_with("libraries", "folders", "[{\"Name\":\"Films\",\"ItemId\":\"l\",\"PrimaryImageItemId\":\"m\"}]")
+    let s = State {}
+    let tile = ""
+    for r in s.rows_of(p) { if r is .Line(l) && l.picture is .Some(x) { tile = x.path.clone() } }
+    assert tile.starts_with("/Items/m/Images/Primary?") && !tile.contains("tag=")
+}
