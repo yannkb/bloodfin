@@ -12,19 +12,51 @@ const FIELD_H: f32 = 30.0
 const FIELD_W: f32 = 300.0
 const SAVE_H: f32 = 56.0
 
+/// A page of rows as it was last made. Making it costs as much as its documents hold, such as a log of 100 MB, and
+/// only a message, an answer or a turn with news changes what comes out, but for how long ago something was.
+pub struct Made {
+    /// The state's revision, the second and the page it was made for. A log shows no ages, so its rows last a minute.
+    revision: u64 = 0
+    at: i64 = 0
+    page: u64 = 0
+    has: bool = false
+    title: str = ""
+    rows: Vec<Row> = []
+}
+
+/// Makes the page that shows, unless what is there still holds. True when it did.
+pub fn Made.make(mut m: Made, s: State) -> bool {
+    let page = s.page().key
+    let at = if s.page().panel.name == "log" { s.wall / 60 } else { s.wall }
+    if m.revision == s.revision && m.at == at && m.page == page { return false }
+    let p = s.page().panel
+    let has = s.has_docs(p)
+    m.title = if has || is_section(p.name) { s.title_of(p) } else { "" }
+    m.rows = if has { s.rows_of(p) } else { [] }
+    m.has = has
+    m.revision = s.revision
+    m.at = at
+    m.page = page
+    true
+}
+
 fn panel_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
     let p = s.page().panel
     let side: f32 = if is_section(section_of(p.name)) { SIDE_W } else { 0.0 }
     let w = std.num.min<f32>(s.w - side - 2.0 * PAD, PANEL_W)
     let st = v.style(ui.Style { fade_enter: true })
     let pad = ui.Insets { left: side + PAD, right: PAD, top: BAR_H + 16.0, bottom: s.foot() + (if p.asks_to_save() { SAVE_H + 30.0 } else { 36.0 }) }
+    let _ = want.made.make(s)
+    let has = want.made.has
     v.scroll("page-${s.page().key}", ui.Box { style: st, w: .Fill, h: .Fill, gap: 10.0, pad }) { mut v =>
-        let has = s.has_docs(p)
         v.row("head", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 34.0 }, gap: 10.0, align: .Center }) { mut v =>
-            fill_line(mut v, "title", if has || is_section(p.name) { s.title_of(p) } else { "" }, 24.0, ui.FACE_BOLD, TEXT)
+            fill_line(mut v, "title", want.made.title, 24.0, ui.FACE_BOLD, TEXT)
         }
         if has {
-            rows_view(mut v, s, mut want, s.rows_of(p), w)
+            // They are lent to the drawing, which also writes to `want`.
+            let rows = std.mem.replace(mut want.made.rows, [])
+            rows_view(mut v, s, mut want, rows, w)
+            want.made.rows = move rows
         } else if p.failed.is_empty() {
             v.col("loading", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 260.0 }, align: .Center, justify: .Center }) { mut v => spinner(mut v, "spin", 24.0) }
         } else {
@@ -36,7 +68,7 @@ fn panel_page(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         }
     }
     if side > 0.0 { side_list(mut v, s) }
-    if p.asks_to_save() && s.has_docs(p) { save_bar(mut v, s, side) }
+    if p.asks_to_save() && has { save_bar(mut v, s, side) }
 }
 
 /// Whether the bar with Save shows: something was changed, or the page makes something new.

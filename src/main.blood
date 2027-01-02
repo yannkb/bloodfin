@@ -36,12 +36,12 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
     update(mut s, move m, mut c)
 }
 
-/// `draw` with nothing wanted yet: only the last frame counts.
+/// `draw` with nothing wanted yet: only the last frame counts. A page of rows stays made.
 fn draw_frame(s: State, mut v: ui.View<Msg>, mut want: Wants) {
-    let drawn = Wants {}
+    let drawn = Wants { made: std.mem.replace(mut want.made, Made {}) }
     draw(s, mut v, mut drawn)
     // The toolkit also draws to ask what an input hits. Such a draw leaves out what it doesn't ask, and isn't shown.
-    if !v.is_probe { want = drawn }
+    if v.is_probe { want.made = std.mem.replace(mut drawn.made, Made {}) } else { want = drawn }
 }
 
 pub fn main() -> u8 {

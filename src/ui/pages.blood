@@ -21,6 +21,7 @@ pub fn State.track_id(s: State) -> ui.Id {
 /// Draws the window. `want` gets every picture the frame has a place for.
 pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Wants) {
     let playing = s.player.fills()
+    if playing || s.session.is_none() || s.photos.is_open() || s.pages.is_empty() || s.page().kind != .Panel { want.made = Made {} }
     let base = v.style(ui.Style { bg: if s.sees_through() { .None } else { .Some(ink(if playing || s.photos.is_open() { 0x000000 } else { BG })) } })
     v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, ctrl: true }, .Fullscreen)

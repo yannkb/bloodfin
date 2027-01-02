@@ -256,7 +256,7 @@ fn log_rows(p: Panel) -> Vec<Row> {
     let text = p.str("log")
     let all = text.lines()
     let from = if all.len() > LOG_LINES { all.len() - LOG_LINES } else { 0 }
-    let out: Vec<Row> = [Row.Buttons([knob("Load Again", "arrow.clockwise", .Reload), knob("Copy All", "doc.on.doc", Msg.Copy(text.clone()))])]
+    let out: Vec<Row> = [Row.Buttons([knob("Load Again", "arrow.clockwise", .Reload), knob("Copy All", "doc.on.doc", .CopyLog)])]
     if from > 0 { out.push(.Note("The last $LOG_LINES of ${all.len()} lines.")) }
     for i in from..all.len() { out.push(.Text(all[i].clone())) }
     out

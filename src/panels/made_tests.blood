@@ -1,0 +1,167 @@
+/// Pages of rows that stay made between frames.
+namespace bloodfin
+
+/// All that a message of a row does, as far as these pages have them.
+fn row_msg(m: Msg) -> str {
+    match m {
+        .Show { name, id } => "show $name $id"
+        .Edit { path, how, text } => "edit $path $how $text"
+        .Side(x) => "side $x"
+        .Copy(x) => "copy $x"
+        _ => "msg"
+    }
+}
+
+fn told_knobs(all: Vec<Knob>) -> str { std.text.join(["${k.label} ${row_msg(k.msg)}" for k in all], ",") }
+
+/// All that rows show and do, in one text.
+fn told_rows(rows: Vec<Row>) -> str {
+    let out: Vec<str> = []
+    for r in rows {
+        out.push(match r {
+            .Head(t) => "head $t"
+            .Note(t) => "note $t"
+            .Text(t) => "text $t"
+            .Fact { name, value } => "fact $name $value"
+            .Tiles(all) => std.text.join([x.0.clone() for x in all], " ")
+            .Sides(all) => std.text.join([x.0.clone() for x in all], " ")
+            .Buttons(all) => told_knobs(all)
+            .Line(l) => "line ${l.title}|${l.detail}|${l.bad}|${l.picture.is_some()}|${told_knobs(l.buttons)}|${std.text.join([row_msg(m) for m in l.open], ",")}"
+            .Edit(e) => "edit ${e.path} ${e.label} ${e.note} ${match e.input { .Switch { on, .. } => "$on", .Text { now, .. } => now.clone(), .Long(x) => x.clone(), .Pick { now, .. } => now.clone(), .Folder(x) => x.clone() }}"
+            .Gallery(all) => std.text.join([t.label.clone() for t in all], ",")
+        })
+    }
+    std.text.join(out, "\n")
+}
+
+fn told_made(m: Made) -> str { "${m.has} ${m.title}\n${told_rows(m.rows)}" }
+
+fn told_anew(s: State) -> str {
+    let p = s.page().panel
+    let has = s.has_docs(p)
+    "$has ${if has || is_section(p.name) { s.title_of(p) } else { "" }}\n${told_rows(if has { s.rows_of(p) } else { [] })}"
+}
+
+test "a page of rows is made once until something may have changed it" {
+    let s = open_page("activity", "", [("/System/ActivityLog/Entries", "{\"Items\":[{\"Name\":\"a\",\"Date\":\"2026-12-23T10:00:00Z\"}],\"TotalRecordCount\":1}")])
+    let m = Made {}
+    assert m.make(s)
+    assert !m.make(s) && told_made(m) == told_anew(s)
+    // How long ago it was changes with the time.
+    s.wall += 3600
+    assert m.make(s) && told_made(m) == told_anew(s)
+    act(mut s, .Side("users"))
+    assert m.make(s) && told_made(m) == told_anew(s)
+}
+
+test "the whole log is copied, and no row holds it" {
+    let text = std.text.join(["line $n" for n in 0..2000u64], "\\n")
+    let s = open_page("log", "x.log", [("/System/Logs/Log", text.replace("\\n", "\n"))])
+    let rows = s.rows_of(s.page().panel)
+    assert rows.len() == 1502 && told_rows([rows[0].clone()]).len() < 100
+    act(mut s, button_of(s, "Copy All"))
+    let copied: u64 = 0
+    for j in s.outbox { if j is .Copy(t) { copied = t.lines().len() } }
+    let said = false
+    for t in s.toasts { if t.text == "Copied." { said = true } }
+    assert copied == 2000 && said
+}
+
+test "how long ago something was is made anew as its minute turns, and a log lasts a minute" {
+    let s = open_page("activity", "", [("/System/ActivityLog/Entries", "{\"Items\":[{\"Name\":\"a\",\"Date\":\"2026-12-23T10:00:30Z\"}],\"TotalRecordCount\":1}")])
+    s.wall = unix("2026-12-23T10:01:05Z")
+    let m = Made {}
+    assert m.make(s) && told_rows(m.rows).contains("just now")
+    s.wall += 25
+    assert m.make(s) && told_rows(m.rows).contains("1 min ago")
+    let l = open_page("log", "x.log", [("/System/Logs/Log", "a\nb")])
+    let ml = Made {}
+    assert ml.make(l)
+    l.wall += 1
+    assert !ml.make(l)
+    l.wall += 60
+    assert ml.make(l)
+}
+
+fn listed_docs(n: u64, seed: u64) -> str {
+    let all = ["{\"Id\":\"$i\",\"Name\":\"n${(seed + i) % 7}\",\"guid\":\"g$i\",\"name\":\"p${(seed + i) % 5}\",\"category\":\"c${(seed + i) % 3}\",\"overview\":\"o$seed\",\"Date\":\"2026-12-2${(seed + i) % 9}T10:00:${10 + (seed + i) % 50}Z\",\"DateLastActivity\":\"2026-12-23T1${(seed + i) % 9}:${10 + (seed + i) % 50}:00Z\",\"Size\":$seed,\"Status\":\"Active\",\"AccessToken\":\"k$i\",\"AppName\":\"a$seed\"}" for i in 0..n]
+    "[${std.text.join(all, ",")}]"
+}
+
+/// Some answer to the request `url` of a page of rows.
+fn some_answer(url: str, seed: u64) -> (i32, str) {
+    let n = seed % 6
+    if seed % 11 == 0 { return (500, "broken") }
+    if url.contains("/System/Logs/Log") { return (200, std.text.join(["at $seed line $i" for i in 0..n], "\n")) }
+    if url.contains("ActivityLog") || url.contains("/Devices") { return (200, "{\"Items\":${listed_docs(n, seed)},\"TotalRecordCount\":${n + seed % 3}}") }
+    if url.contains("/System/Configuration") { return (200, "{\"LogFileRetentionDays\":$n,\"ActivityLogRetentionDays\":3}") }
+    if url.contains("/System/Info") { return (200, "{\"HasPendingRestart\":${seed % 2 == 0}}") }
+    (200, listed_docs(n, seed))
+}
+
+test "a page as it was made is what it would be made now, whatever was done and answered" {
+    let s = signed_in()
+    s.me.policy.is_administrator = true
+    s.wall = unix("2026-12-23T10:30:15Z")
+    act(mut s, .Show { name: "logs", id: "" })
+    let m = Made {}
+    let seed: u64 = 7
+    let done: u64 = 0
+    for _ in 0..3000u64 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let r = seed / 65536
+        match r % 16 {
+            0 => {
+                let (name, id) = [("logs", ""), ("log", "x.log"), ("activity", ""), ("devices", ""), ("users", ""), ("plugins", ""), ("keys", "")][r / 16 % 7]
+                act(mut s, .Show { name: name.clone(), id: id.clone() })
+            }
+            1 => act(mut s, .Side(["", "users", "server", "catalog", "sources"][r / 16 % 5].clone()))
+            2 => act(mut s, .More)
+            3 => act(mut s, .Reload)
+            4 => act(mut s, .Edit { path: "config.LogFileRetentionDays", how: .Text, text: "${r / 16 % 100}" })
+            5 => s.wall += if r % 2 == 0 { (r % 5 + 1).to_i64() } else { (r / 16 % 200).to_i64() }
+            6 => act(mut s, .Back)
+            _ => {
+                let asked: Vec<(u64, str)> = []
+                for j in s.outbox { if j is .Http { id, url, .. } && s.tags.contains(id) { asked.push((id, url.clone())) } }
+                if !asked.is_empty() {
+                    let (id, url) = asked[r / 16 % asked.len()].clone()
+                    let (status, body) = some_answer(url, r / 16)
+                    s.on_reply(id, status, std.bytes.of_str(body))
+                }
+            }
+        }
+        if s.session.is_none() || s.pages.is_empty() || s.page().kind != .Panel { act(mut s, .Show { name: "logs", id: "" }) }
+        let _ = m.make(s)
+        assert told_made(m) == told_anew(s)
+        if m.rows.len() > 1 { done += 1 }
+    }
+    assert done > 1000
+}
+
+test "rows are let go when the page that made them is left" {
+    provide { ui.WindowHost } {
+        let s = open_page("log", "x.log", [("/System/Logs/Log", "one\ntwo\nthree")])
+        s.prefs.width = 1000.0
+        s.prefs.height = 700.0
+        s.w = 1000.0
+        s.h = 700.0
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(1)
+        let want = Wants {}
+        let frames: u64 = 0
+        while frames < 2 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+            frames += 1
+            r.invalidate(ui.app.MAIN)
+        }
+        assert frames == 2 && want.made.rows.len() == 4
+        s.go_home()
+        frames = 0
+        while frames < 2 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+            frames += 1
+            r.invalidate(ui.app.MAIN)
+        }
+        assert frames == 2 && want.made.rows.is_empty()
+    }
+}

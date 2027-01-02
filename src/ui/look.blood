@@ -278,7 +278,7 @@ fn menu_backdrop(mut v: ui.View<Msg>, move close: Msg) {
 // ---------------------------------------------------------------- pictures
 
 /// What a frame leaves behind: the pictures it has a place for, and the title under the pointer, by its id.
-pub struct Wants { pictures: Vec<Picture> = [], pointed: str = "" }
+pub struct Wants { pictures: Vec<Picture> = [], pointed: str = "", made: Made = Made {} }
 
 /// A picture from the server in a frame of its shape, or `symbol` until it is there.
 fn picture_box(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, p: Option<Picture>, size: ui.Size, radius: f32, symbol: str) {

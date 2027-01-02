@@ -466,6 +466,8 @@ pub enum Msg {
     Answer
     Dismiss
     Copy(str)
+    /// The whole log that shows, which is too large to be carried in its button.
+    CopyLog
     /// Copies where another player finds the file of a title.
     CopyAddress(str)
     Visit(str)
@@ -647,6 +649,9 @@ pub struct State {
     held: Vec<Held> = []
     last_id: u64 = 0
     outbox: Vec<Job> = []
+
+    /// Counts what may have changed what shows: messages, answers and turns with news.
+    revision: u64 = 1
 }
 
 pub fn State.new_id(mut s: State) -> u64 {
@@ -704,6 +709,7 @@ pub fn State.next_tick(s: State) -> Option<u64> {
 
 /// Everything the pointer and keyboard can do.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    s.revision += 1
     if s.would_lose_changes(msg) { s.ask_to_leave(move msg); return }
     // A choice closes the menu it was made in, but only once it is carried out: that can take what the menu knows.
     let open = if s.title_menu is .Some(m) && msg.is_choice() { m.item.id.clone() } else { "" }
@@ -937,6 +943,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 for m in q.then { update(mut s, filled(m, q.blanks), mut cmds) }
             }
         }
+        .CopyLog => if !s.pages.is_empty() { update(mut s, .Copy(s.page().panel.str("log")), mut cmds) }
         .Copy(text) => {
             s.outbox.push(.Copy(move text))
             s.say("Copied.")
