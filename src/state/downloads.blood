@@ -47,6 +47,34 @@ fn State.fetch_file(mut s: State, i: Item, open: bool) {
     s.next_download()
 }
 
+/// The size of the file a download of it gives: the source that is the title itself, not another version.
+pub fn own_size(i: Item) -> i64 {
+    for m in i.media_sources { if m.id == i.id { return m.size ?? 0 } }
+    0
+}
+
+/// What was looked for is in the folder already, or not: downloads the rest.
+fn State.on_looked(mut s: State, move all: Vec<Item>, there: Vec<str>, token: str) {
+    // Signed out or another account since it was asked.
+    if s.session is .None || token != s.token() { return }
+    s.download_all(move all, there, true)
+}
+
+/// Downloads the files of these titles, those that are there already left out.
+fn State.download_all(mut s: State, move all: Vec<Item>, there: Vec<str>, looked: bool) {
+    let here: Set<str> = Set.new()
+    for id in there { here.insert(id.clone()) }
+    // Where the folder was looked into, only what it holds counts for a title of known size, not what came before.
+    let new = [i.clone() for i in all if if looked && own_size(i) > 0 { !here.contains(i.id) } else { !s.has_file(i.id) }]
+    // Those that came before stay as they are, unless all of them did and nothing was looked for.
+    let list = if new.is_empty() && !looked { all.clone() } else { new }
+    for i in list { s.fetch_file(i, false) }
+    let rest = all.len() - list.len()
+    s.say(if list.is_empty() && !all.is_empty() { "All ${all.len()} files are already there" } else {
+        "${if list.len() == 1 { "Downloading “${list[0].name}”" } else { "Downloading ${list.len()} files" }}${if rest == 0 { "" } else if rest == 1 { "; one other is there already" } else { "; $rest others are there already" }}"
+    })
+}
+
 /// Whether the file of this title has come.
 fn State.has_file(s: State, id: str) -> bool {
     for d in s.downloads { if d.item.id == id && d.how == .Done { return true } }

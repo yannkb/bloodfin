@@ -367,6 +367,8 @@ pub enum Job {
     Copy(str)
     /// Open an address in the browser.
     Visit(str)
+    /// Look which of these are in the Downloads folder already; its token says for whom.
+    LookFor { token: str, all: Vec<Item> }
     /// Save what is there as a file called `name` in the Downloads folder.
     Fetch { id: u64, url: str, token: str, name: str }
     /// Stop it, and drop what is there of it.

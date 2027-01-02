@@ -229,6 +229,127 @@ test "what came already isn't fetched again with the rest" {
     assert [d.item.id.clone() for d in s.downloads] == ["c", "a", "b"] && s.downloads[1].how == .Running
 }
 
+fn sized(id: str, size: i64) -> Item { Item { id: id.clone(), name: "Film $id", kind: "Episode", container: .Some("mkv"), media_sources: [Source { id: id.clone(), size: .Some(size) }] } }
+
+/// Runs what the outside does with `.LookFor`: the folder says which of them are there.
+fn looked(mut s: State, all: Vec<Item>, there: Vec<str>) {
+    let token = ""
+    let rest: Vec<Job> = []
+    for j in s.outbox {
+        if j is .LookFor { token: t, .. } { token = t.clone() } else { rest.push(j.clone()) }
+    }
+    s.outbox = move rest
+    s.on_looked(all.clone(), there, token)
+}
+
+test "a title's size is the size of its own file, not of another version" {
+    let both = Item { id: "a".clone(), name: "Film a", kind: "Movie", media_sources: [Source { id: "other", size: .Some(900) }, Source { id: "a", size: .Some(100) }] }
+    assert own_size(both) == 100
+    // Another version alone says nothing of the file itself, nor no size at all.
+    assert own_size(Item { id: "a".clone(), media_sources: [Source { id: "other", size: .Some(900) }] }) == 0
+    assert own_size(sized("a", 0)) == 0 && own_size(film("a")) == 0
+    let s = signed_in()
+    s.on_gathered([both, Item { id: "b".clone(), name: "Film b", media_sources: [Source { id: "other", size: .Some(900) }] }], .Download)
+    assert s.downloads.is_empty()
+    looked(mut s, [], [])
+}
+
+test "Download All says one true sentence of what came and what was there" {
+    let s = signed_in()
+    let all: Vec<Item> = [sized("a", 100), sized("b", 100), sized("c", 100)]
+    // One fails: nothing of the two that were there is said to have come.
+    s.on_gathered(all.clone(), .Download)
+    assert s.downloads.is_empty()
+    looked(mut s, all.clone(), ["a", "b"])
+    assert [d.item.id.clone() for d in s.downloads] == ["c"] && fetches(s) == ["Film c.mkv tok"]
+    assert s.toasts[s.toasts.len() - 1].text == "Downloading “Film c”; 2 others are there already"
+    s.on_reply(s.downloads[0].id, 404, [])
+    assert s.downloads[0].how == .Failed && !s.toasts[s.toasts.len() - 1].text.contains("Downloaded")
+    // All of them there: one sentence, nothing fetched, and nothing new on the list.
+    s.outbox = []
+    s.on_gathered(all.clone(), .Download)
+    looked(mut s, all.clone(), ["a", "b", "c"])
+    assert s.downloads.len() == 1 && s.outbox.is_empty() && s.toasts[s.toasts.len() - 1].text == "All 3 files are already there"
+    // Two there, one to come that came before the other way: the failed c is asked for again, and said as fetched.
+    s.on_gathered([sized("a", 100), sized("c", 100)], .Download)
+    assert s.downloads.len() == 1
+    looked(mut s, [sized("a", 100), sized("c", 100)], ["a"])
+    assert [d.item.id.clone() for d in s.downloads] == ["c"] && fetches(s) == ["Film c.mkv tok"] && s.toasts[s.toasts.len() - 1].text == "Downloading “Film c”; one other is there already"
+    s.on_reply(s.downloads[0].id, 200, std.bytes.of_str("5\n/Downloads/Film c.mkv"))
+    assert s.toasts[s.toasts.len() - 1].text == "Downloaded “Film c”"
+    // And "Download" on one title, as it is today, fetches it again.
+    s.outbox = []
+    s.on_gathered([sized("c", 100)], .Download)
+    assert s.downloads.len() == 1 && s.downloads[0].how == .Running && fetches(s) == ["Film c.mkv tok"] && s.toasts[s.toasts.len() - 1].text == "Downloading “Film c”"
+}
+
+fn fetching(s: State) -> bool {
+    for j in s.outbox { if j is .Fetch { .. } { return true } }
+    false
+}
+
+test "a single title is fetched as it always was, also while its show is still waiting" {
+    let s = signed_in()
+    // Without a size, as it comes: no look into the folder.
+    s.on_gathered([film("a"), film("b")], .Download)
+    assert fetches(s) == ["Film a.mkv tok"] && s.downloads.len() == 2
+    // "Download" on one that waits behind another is not looked at either, and asks for nothing new.
+    let t = signed_in()
+    t.home.shelves = [Shelf { key: "latest-v", items: [sized("a", 100), sized("b", 100), sized("c", 100)] }]
+    t.on_gathered([sized("a", 100), sized("b", 100), sized("c", 100)], .Download)
+    looked(mut t, [sized("a", 100), sized("b", 100), sized("c", 100)], ["b"])
+    assert [d.item.id.clone() for d in t.downloads] == ["a", "c"] && fetches(t) == ["Film a.mkv tok"]
+    act(mut t, .Download("c"))
+    assert fetches(t) == ["Film a.mkv tok"] && t.downloads.len() == 2
+    t.on_reply(t.downloads[0].id, 404, [])
+    assert fetches(t) == ["Film a.mkv tok", "Film c.mkv tok"] && t.downloads[1].how == .Running
+    act(mut t, .DropDownload(t.downloads[0].id))
+    t.on_reply(t.downloads[0].id, 200, std.bytes.of_str("5\n/Downloads/Film c.mkv"))
+    // And "Download" on one whose file is there already fetches it again, as it did before.
+    t.outbox = []
+    act(mut t, .Download("c"))
+    assert t.downloads.len() == 1 && t.downloads[0].how == .Running && fetches(t) == ["Film c.mkv tok"]
+}
+
+test "a file deleted after Download All in the same session comes again" {
+    let s = signed_in()
+    let all: Vec<Item> = [sized("a", 100), sized("b", 100), sized("c", 100)]
+    // Nothing there: all three come, and are on the list as done.
+    s.on_gathered(all.clone(), .Download)
+    looked(mut s, all.clone(), [])
+    assert [d.item.id.clone() for d in s.downloads] == ["a", "b", "c"] && fetches(s) == ["Film a.mkv tok"]
+    let ids = [d.id for d in s.downloads]
+    for n in 0..3 { s.on_reply(ids[n], 200, std.bytes.of_str("100\n/Downloads/Film ${"abc"[n..n + 1]}.mkv")) }
+    for d in s.downloads { assert d.how == .Done }
+    // One is deleted in the Finder: the folder holds two, though the list still called all three done.
+    s.outbox = []
+    s.on_gathered(all.clone(), .Download)
+    looked(mut s, all.clone(), ["a", "c"])
+    // The two that are there stay as they were on the list; only b comes again.
+    assert [d.item.id.clone() for d in s.downloads] == ["a", "c", "b"] && fetches(s) == ["Film b.mkv tok"]
+    assert s.downloads[2].how == .Running && s.toasts[s.toasts.len() - 1].text == "Downloading “Film b”; 2 others are there already"
+    // An empty list reads as it did before.
+    let e = signed_in()
+    e.on_gathered([], .Download)
+    assert e.downloads.is_empty() && e.toasts[e.toasts.len() - 1].text == "Downloading 0 files"
+}
+
+test "a look that comes back after signing out or another account changes nothing" {
+    let s = signed_in()
+    let all: Vec<Item> = [sized("a", 100), sized("b", 100)]
+    s.on_gathered(all.clone(), .Download)
+    // Another account takes over before the folder was looked at.
+    s.enter(Session { server: "http://srv", server_name: "Srv", user_id: "v", user_name: "Bo", token: "other" })
+    s.outbox = []
+    s.on_looked(all.clone(), [], "tok")
+    assert s.downloads.is_empty() && !fetching(s) && s.toasts.is_empty()
+    // And signing out.
+    act(mut s, .SignOut)
+    s.outbox = []
+    s.on_looked(all, ["a", "b"], "other")
+    assert s.downloads.is_empty() && !fetching(s) && s.toasts.is_empty()
+}
+
 test "one word tells of all that came, and of nothing that came before" {
     let s = signed_in()
     s.fetch_file(film("a"), false)

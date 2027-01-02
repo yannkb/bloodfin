@@ -72,12 +72,10 @@ fn State.on_gathered(mut s: State, move all: Vec<Item>, how: Purpose) {
         .Next => s.enqueue(all, true)
         .Last => s.enqueue(all, false)
         .Download => {
-            // Those that came before stay as they are, unless all of them did.
-            let new = [i.clone() for i in all if !s.has_file(i.id)]
-            let list = if new.is_empty() { all.clone() } else { new }
-            for i in list { s.fetch_file(i, false) }
-            let rest = all.len() - list.len()
-            s.say("${if list.len() == 1 { "Downloading “${list[0].name}”" } else { "Downloading ${list.len()} files" }}${if rest == 0 { "" } else if rest == 1 { "; one other is there already" } else { "; $rest others are there already" }}")
+            // A single title, or none whose file the server tells the size of: fetched as it comes.
+            let known = [i.id.clone() for i in all if own_size(i) > 0]
+            if all.len() > 1 && !known.is_empty() { s.outbox.push(.LookFor { token: s.token(), all: move all }) }
+            else { s.download_all(move all, [], false) }
         }
     }
 }
