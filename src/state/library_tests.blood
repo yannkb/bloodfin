@@ -528,6 +528,7 @@ test "the guide neither loses nor doubles channels" {
     act(mut s, .LoadRest)
     assert answer(mut s, "startIndex=100&", 200, channels_json(100, 50, 150)) && s.page().guide.channels.len() == 150
     // Without its programmes a guide says nothing, so it says why.
+    s.load_more()
     assert answer(mut s, "/LiveTv/Programs", 500, "") && answer(mut s, "/LiveTv/Programs", 500, "") && s.toasts.len() == 1
 }
 

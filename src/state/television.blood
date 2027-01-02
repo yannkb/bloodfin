@@ -5,6 +5,8 @@ namespace bloodfin
 pub const GUIDE_SPAN: i64 = 10800
 const GUIDE_STEP: i64 = 1800
 const CHANNELS_AT_ONCE: u64 = 100
+/// A part whose request failed: asked for again once another answer comes in, or the time changes.
+const PART_FAILED: u64 = std.u64.MAX
 
 /// Something to be recorded, once or each time it is on.
 @derive(std.Json, Eq) @std.Json(rename_all: "PascalCase")
@@ -33,8 +35,8 @@ pub struct Guide {
     total: u64 = 0
     /// By channel.
     shows: Map<str, Vec<Item>> = Map.new()
-    /// The newest request for them.
-    asked: u64 = 0
+    /// The newest request for the programmes of each part of CHANNELS_AT_ONCE channels, 0 to ask, `PART_FAILED` once one failed.
+    asked: Vec<u64> = []
 }
 
 // ---------------------------------------------------------------- shelves
@@ -83,40 +85,101 @@ fn State.on_channels(mut s: State, id: u64, page: u64, body: [u8]) -> bool {
     let .Some(ix) = s.page_index(page) else { return true }
     if s.pages[ix].asked != id { return true }
     let .Some(r) = decoded<Items>(body) else { return false }
-    if s.pages[ix].restart { s.pages[ix].guide.channels = [] }
+    let anew = s.pages[ix].restart
+    if anew {
+        s.pages[ix].guide.channels = []
+        s.pages[ix].guide.asked = []
+    }
     s.pages[ix].restart = false
     s.pages[ix].listing = false
+    let from = s.pages[ix].guide.channels.len()
     for c in r.items { s.pages[ix].guide.channels.push(c.clone()) }
     s.pages[ix].guide.total = if r.items.is_empty() { s.pages[ix].guide.channels.len() } else { r.total_record_count }
-    s.load_listings(ix)
+    let parts = (s.pages[ix].guide.channels.len() + CHANNELS_AT_ONCE - 1) / CHANNELS_AT_ONCE
+    while s.pages[ix].guide.asked.len() < parts { s.pages[ix].guide.asked.push(0) }
+    // A part that wasn't full changed, and new ones have nothing yet.
+    for part in from / CHANNELS_AT_ONCE..s.pages[ix].guide.asked.len() { s.pages[ix].guide.asked[part] = 0 }
     true
 }
 
 @derive(std.Json) @std.Json(rename_all: "PascalCase")
 struct ListingsBody { user_id: str, channel_ids: Vec<str>, min_end_date: str, max_start_date: str, sort_by: Vec<str>, enable_images: bool = false, enable_total_record_count: bool = false, fields: Vec<str> }
 
-/// Asks what the guide's channels show in the time it stands at.
-fn State.load_listings(mut s: State, ix: u64) {
-    let g = s.pages[ix].guide
-    if g.channels.is_empty() { return }
-    // One that ends right at the edge has nothing to show.
-    let body = ListingsBody {
-        user_id: s.uid(), channel_ids: [c.id.clone() for c in g.channels], min_end_date: iso_time(g.from + 1), max_start_date: iso_time(g.from + GUIDE_SPAN - 1), sort_by: ["StartDate"], fields: ["ChannelInfo"]
-    }
-    s.send(.Listings(s.pages[ix].key), Request.post("/LiveTv/Programs", body))
-    s.pages[ix].guide.asked = s.last_id
+/// The parts of CHANNELS_AT_ONCE channels that the rows in and around the window touch.
+fn State.parts_near(s: State, have: u64) -> (u64, u64) {
+    let (first, last) = s.rows(have, GUIDE_ROW)
+    if last <= first { return (0, 0) }
+    (first / CHANNELS_AT_ONCE, (last - 1) / CHANNELS_AT_ONCE + 1)
 }
 
-fn State.on_listings(mut s: State, id: u64, page: u64, body: [u8]) {
-    let .Some(ix) = s.page_index(page) else { return }
-    if s.pages[ix].guide.asked != id { return }
-    let .Some(r) = decoded<Items>(body) else { s.toast(problem(UNREADABLE)); return }
-    let all: Map<str, Vec<Item>> = Map.new()
-    for c in s.pages[ix].guide.channels {
-        let on = [i.clone() for i in r.items if i.channel_id is .Some(at) && at == c.id]
-        if !on.is_empty() { all.insert(c.id.clone(), move on) }
+/// Asks for the programmes of one part of the guide's channels.
+fn State.ask_listings(mut s: State, ix: u64, part: u64) {
+    let g = s.pages[ix].guide
+    let from = part * CHANNELS_AT_ONCE
+    let to = std.num.min(from + CHANNELS_AT_ONCE, g.channels.len())
+    if from >= to { return }
+    // One that ends right at the edge has nothing to show.
+    let body = ListingsBody {
+        user_id: s.uid(), channel_ids: [g.channels[n].id.clone() for n in from..to], min_end_date: iso_time(g.from + 1), max_start_date: iso_time(g.from + GUIDE_SPAN - 1), sort_by: ["StartDate"], fields: ["ChannelInfo"]
     }
-    s.pages[ix].guide.shows = move all
+    s.send(.Listings { page: s.pages[ix].key, part }, Request.post("/LiveTv/Programs", body))
+    s.pages[ix].guide.asked[part] = s.last_id
+}
+
+/// What the guide shows is out of date: asks for the parts near the window, and the rest when they come near.
+fn State.load_listings(mut s: State, ix: u64) {
+    let have = s.pages[ix].guide.channels.len()
+    let parts = (have + CHANNELS_AT_ONCE - 1) / CHANNELS_AT_ONCE
+    s.pages[ix].guide.asked = Vec.filled(parts, 0)
+    let (a, b) = s.parts_near(have)
+    // Parts away from the window keep no programmes of the time before: they go until they are asked for.
+    let kept: Map<str, Vec<Item>> = Map.new()
+    let (from, to) = (std.num.min(a * CHANNELS_AT_ONCE, have), std.num.min(b * CHANNELS_AT_ONCE, have))
+    for n in from..to {
+        let c = s.pages[ix].guide.channels[n].id.clone()
+        if s.pages[ix].guide.shows.remove(c.clone()) is .Some(on) { kept.insert(c, move on) }
+    }
+    s.pages[ix].guide.shows = move kept
+    for part in a..b { s.ask_listings(ix, part) }
+}
+
+/// Asks for the parts near the window that still have to be asked for.
+fn State.ask_listings_near(mut s: State, ix: u64) {
+    let have = s.pages[ix].guide.channels.len()
+    let (a, b) = s.parts_near(have)
+    for part in a..b {
+        if part < s.pages[ix].guide.asked.len() && s.pages[ix].guide.asked[part] == 0 { s.ask_listings(ix, part) }
+    }
+}
+
+/// A part's request failed: says why, and asks it again later, not every turn.
+fn State.fail_listings(mut s: State, id: u64, page: u64, part: u64, why: str) {
+    let .Some(ix) = s.page_index(page) else { return }
+    if part >= s.pages[ix].guide.asked.len() || s.pages[ix].guide.asked[part] != id { return }
+    s.toast(why)
+    s.pages[ix].guide.asked[part] = PART_FAILED
+}
+
+fn State.on_listings(mut s: State, id: u64, page: u64, part: u64, body: [u8]) {
+    let .Some(ix) = s.page_index(page) else { return }
+    if part >= s.pages[ix].guide.asked.len() || s.pages[ix].guide.asked[part] != id { return }
+    let .Some(r) = decoded<Items>(body) else { s.fail_listings(id, page, part, problem(UNREADABLE)); return }
+    let by: Map<str, Vec<Item>> = Map.new()
+    for i in r.items {
+        let .Some(at) = i.channel_id else { continue }
+        let on = by.remove(at) ?? []
+        on.push(i.clone())
+        by.insert(at.clone(), move on)
+    }
+    let from = part * CHANNELS_AT_ONCE
+    let to = std.num.min(from + CHANNELS_AT_ONCE, s.pages[ix].guide.channels.len())
+    for n in from..to {
+        let c = s.pages[ix].guide.channels[n].id.clone()
+        if by.remove(c) is .Some(on) { s.pages[ix].guide.shows.insert(c.clone(), move on) }
+        else { let _ = s.pages[ix].guide.shows.remove(c) }
+    }
+    // Another answer is in: a part that failed is asked again when it is near the window.
+    for n in 0..s.pages[ix].guide.asked.len() { if s.pages[ix].guide.asked[n] == PART_FAILED { s.pages[ix].guide.asked[n] = 0 } }
 }
 
 /// Moves the guide to the time `to`.
