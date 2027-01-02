@@ -275,6 +275,17 @@ void jf_picture_start(uint64_t ident, const uint8_t *url, size_t url_len, const 
     }
 }
 
+void jf_icon_start(uint64_t ident, uint32_t side) {
+    setup();
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *at = [NSBundle.mainBundle pathForResource:@"icon" ofType:@"icns"];
+        NSData *data = at ? [NSData dataWithContentsOfFile:at] : nil;
+        uint32_t w = side, h = side;
+        NSData *px = data ? decoded(data, true, &w, &h) : nil;
+        finish(ident, px ? 200 : JF_BAD_PICTURE, px, w, h);
+    });
+}
+
 // Sheets of timeline previews: many small pictures in one big one, of which the pointer wants one at a time.
 // Kept unpacked, 23 MB each, so only the last two are.
 @interface JfSheet : NSObject

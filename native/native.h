@@ -46,6 +46,8 @@ void jf_picture_start(uint64_t id, const uint8_t *url, size_t url_len, const uin
 void jf_sheet_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len);
 int32_t jf_sheet_crop(uint64_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst, size_t cap);
 void jf_sheets_drop(void);
+// The app's own icon out of its bundle, answered like a picture; `side` is its width and height.
+void jf_icon_start(uint64_t id, uint32_t side);
 // Saves a reply as the file `path`, or beside it under the next free name. Its answer comes when it is done: the
 // number of bytes, a line feed and the path. One that broke off goes on where it was when it is started again
 // with the same id, unless it was forgotten.

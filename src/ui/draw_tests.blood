@@ -149,6 +149,18 @@ test "a photo album that was found shows" {
     }
 }
 
+test "the page to connect shows the icon of the app, not a logo of its own" {
+    provide { ui.WindowHost } {
+        let s = State { w: 1000.0, h: 700.0 }
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(1)
+        let want = Wants {}
+        assert r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on)
+        assert want.pictures.len() == 1 && want.pictures[0].path == APP_ICON && want.pictures[0].whole
+    }
+}
+
 test "the show of an episode has a name to click on" {
     provide { ui.WindowHost } {
         let s = signed_in()

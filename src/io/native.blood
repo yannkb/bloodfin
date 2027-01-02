@@ -19,6 +19,7 @@ pub extern service Native {
 
     fn http_start(id: u64, method: [u8], url: [u8], headers: [u8], body: [u8], seconds: u32) = "jf_http_start"
     fn picture_start(id: u64, url: [u8], headers: [u8], w: u32, h: u32, whole: i32) = "jf_picture_start"
+    fn icon_start(id: u64, side: u32) = "jf_icon_start"
     fn sheet_start(id: u64, url: [u8], headers: [u8]) = "jf_sheet_start"
     fn sheet_crop(id: u64, x: u32, y: u32, w: u32, h: u32, mut dst: [u8]) -> i32 = "jf_sheet_crop"
     fn sheets_drop() = "jf_sheets_drop"

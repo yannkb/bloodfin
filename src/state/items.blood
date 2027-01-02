@@ -288,6 +288,9 @@ pub struct Picture {
     whole: bool = false
 }
 
+/// The path of the app's own icon, which comes out of its bundle and not from a server.
+pub const APP_ICON: str = "icon of this app"
+
 fn picture(item: str, kind: str, tag: str, w: u32, h: u32) -> Option<Picture> {
     .Some(Picture { path: with_query("/Items/$item/Images/$kind", [("fillWidth", "$w"), ("fillHeight", "$h"), ("quality", "90"), ("format", "Jpg"), ("tag", tag.clone())]), w, h })
 }

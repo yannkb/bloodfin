@@ -381,7 +381,7 @@ fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         o.waiting.insert(id, p.clone())
         // Artwork to choose from isn't on the server yet.
         let url = if p.path.starts_with("/") { "${s.base()}${p.path}" } else { p.path.clone() }
-        Native.picture_start(id, std.bytes.of_str(url), [], p.w, p.h, if p.whole { 1 } else { 0 })
+        if p.path == APP_ICON { Native.icon_start(id, p.w) } else { Native.picture_start(id, std.bytes.of_str(url), [], p.w, p.h, if p.whole { 1 } else { 0 }) }
     }
     let stale: Vec<u64> = []
     o.waiting.for_each { id, p => if !wanted.contains(p.path) { stale.push(id) } }

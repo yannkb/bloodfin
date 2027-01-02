@@ -1,4 +1,4 @@
-<img src="assets/icon.svg" alt="A shark fin made of blood, in a sea of blood" width="144">
+<img src="assets/icon.svg" alt="A twisted red ring whose hole is a play symbol" width="144">
 
 # Bloodfin
 
