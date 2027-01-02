@@ -36,6 +36,9 @@ fn Tag.question(t: Tag) -> str {
     }
 }
 
+/// The answer a request brings anew, as the page names it; a list has no question of its own, as paging uses the empty one.
+fn Tag.old_name(t: Tag) -> str { match t { .Grid { page } => "grid $page", _ => t.question() } }
+
 /// Whether the same was asked again after request `id`.
 fn State.is_asked_anew(s: State, id: u64, tag: Tag) -> bool {
     let what = tag.question()
@@ -93,6 +96,8 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
     }
     if status < 200 || status >= 300 {
         if tag is .Marked { path, .. } { s.next_mark(path) }
+        // Also when it was asked again since: a failure of that one would find it still showing.
+        s.drop_old(tag)
         // Whoever asked the same again gets an answer to that.
         if !s.is_asked_anew(id, tag) { s.on_failure(id, move tag, status, reason(status, body)) }
         return
@@ -147,7 +152,9 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             if s.page().kind != .Home { s.home.stale = true; return }
             s.ask_shelves(0, s.home_shelves(), true, true)
         }
-        .Shelf { page, key } => if !s.on_shelf(page, key, body) { s.on_failure(id, .Shelf { page, key }, UNREADABLE, problem(UNREADABLE)) }
+        .Shelf { page, key } => if s.on_shelf(page, key, body) {
+            if s.page_index(page) is .Some(ix) { s.pages[ix].old_remove("shelf $page $key") }
+        } else { s.on_failure(id, .Shelf { page, key }, UNREADABLE, problem(UNREADABLE)) }
         .Upcoming(page) => s.on_upcoming(page, body)
         .Advice(page) => s.on_advice(page, body)
         .Found(page) => if s.page_index(page) is .Some(ix) && decoded<Found>(body) is .Some(f) { s.pages[ix].found = f.clone() }
@@ -161,6 +168,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let .Some(ix) = s.page_index(page) else { return }
             if s.pages[ix].asked != id { return }
             let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Grid { page }, UNREADABLE, problem(UNREADABLE)); return }
+            s.pages[ix].old_remove("grid $page")
             s.on_grid(ix, r)
         }
         .Faces(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
@@ -170,6 +178,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Item(page) => {
             let .Some(ix) = s.page_index(page) else { return }
             let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE, problem(UNREADABLE)); return }
+            s.pages[ix].old_remove("item $page")
             s.pages[ix].loading = false
             s.pages[ix].people = [person_item(p) for p in item.people]
             s.pages[ix].take_item(item)
@@ -296,6 +305,7 @@ fn reason(status: i32, body: [u8]) -> str {
 }
 
 fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why: str) {
+    s.drop_old(tag)
     match move tag {
         .Server(_) => {
             s.form.busy = false

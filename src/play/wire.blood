@@ -176,6 +176,8 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
         s.wire.ask_at = .None
         s.wire.tries = std.num.min<u64>(s.wire.tries + 1, 6)
         s.wire.open_at = .Some(s.now + std.num.min<u64>(SECOND << s.wire.tries, LONGEST_WAIT))
+        // News may be lost while it is down, so nothing from before stays good.
+        s.changes += 1
         return false
     }
     let .Some(m) = decoded<Said>(body) else { return false }
@@ -184,6 +186,8 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
         s.wire.was_away = s.wire.tries > 0
         s.wire.tries = 0
         s.wire.asks = 0
+        // What was fetched while it was down may have missed something.
+        s.changes += 1
         s.ask_awake()
     }
     match m.message_type {
@@ -192,7 +196,8 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
             s.wire.alive_at = .Some(s.now)
         }
         "LibraryChanged" => s.renew_soon(true)
-        "UserDataChanged" => if decoded<SaidSeen>(body) is .Some(x) && x.data.user_id == s.uid() { s.on_seen(x.data.user_data_list) }
+        // A change also when the page in sight says so already: others may not.
+        "UserDataChanged" => if decoded<SaidSeen>(body) is .Some(x) && x.data.user_id == s.uid() { s.changes += 1; s.on_seen(x.data.user_data_list) }
         // It may be about what they can see.
         "UserUpdated" => { s.send(.Me, Request.me()); s.renew_soon(true) }
         "SyncPlayGroupUpdate" => s.on_party_news(body)
@@ -238,6 +243,7 @@ fn State.on_awake(mut s: State, id: u64, status: i32) {
 }
 
 fn State.renew_soon(mut s: State, lists: bool) {
+    s.changes += 1
     s.wire.renew_at = .Some(s.now + SETTLE)
     if lists { s.wire.lists_too = true }
 }

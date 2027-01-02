@@ -1263,6 +1263,7 @@ fn State.end_report(mut s: State) {
     // That gave back a channel's tuner too. Said twice, it would take it from someone else who watches the channel.
     s.player.way.source.live_stream_id = .None
     if !s.player.item.keeps_place() { return }
+    s.changes += 1
     let (id, title, left, watched) = (s.player.kept_as.clone(), s.player.item.id.clone(), s.player.left_at(), s.player.is_watched())
     s.each_copy(id) { mut d =>
         if watched { d.played = true }

@@ -305,9 +305,12 @@ fn State.open_library(mut s: State, v: Item, side: str) {
         // The sides are one page to the user, so Back leads out of them all.
         let ix = s.top()
         next.key = s.new_id()
-        s.pages[ix] = move next
+        next.as_of = s.changes
+        s.keep(std.mem.replace(mut s.pages[ix], move next))
+        s.recall(ix)
     } else {
         let _ = s.push_page(move next)
+        s.recall(s.top())
     }
     if s.prefs.sides.lookup(v.id) != .Some(at.clone()) {
         s.prefs.sides.insert(v.id.clone(), at)
