@@ -130,6 +130,13 @@ fn fetches(s: State) -> Vec<str> {
     out
 }
 
+/// The requests of files that were asked for since the start.
+fn fetch_ids(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in s.outbox { if j is .Fetch { id, .. } { out.push(id) } }
+    out
+}
+
 fn film(id: str) -> Item { Item { id: id.clone(), name: "Film $id", kind: "Movie", container: .Some("mkv") } }
 
 test "files come one after another, and a failure doesn't hold up the next" {
@@ -193,8 +200,8 @@ test "a download that broke off goes on, or starts over with a new token" {
     let s = signed_in()
     s.fetch_file(film("a"), false)
     let a = s.downloads[0].id
-    s.on_reply(a, -1005, [])
-    assert s.downloads[0].how == .Failed && s.downloads[0].why == "The connection was lost."
+    s.on_reply(a, 401, [])
+    assert s.downloads[0].how == .Failed && s.downloads[0].why == "Your account isn't allowed to do that."
     act(mut s, .AgainDownload(a))
     assert s.downloads[0].id == a && s.downloads[0].how == .Running && s.downloads[0].why.is_empty()
     s.on_reply(a, 401, [])
@@ -210,7 +217,7 @@ test "all of a long show is fetched, and the list begins with the one under way"
     assert !sent(s, "/Items?userId=u&parentId=s").contains("&limit=")
     assert answer(mut s, "/Items?userId=u&parentId=s", 200, list_json([movie_json("$i", "") for i in 0u64..400], 400))
     assert s.downloads.len() == 400
-    for i in 0..2u64 { let id = s.downloads[i].id; s.on_reply(id, if i == 0 { 200 } else { -1005 }, std.bytes.of_str("5\n/d/$i.mkv")) }
+    for i in 0..2u64 { let id = s.downloads[i].id; s.on_reply(id, if i == 0 { 200 } else { 404 }, std.bytes.of_str("5\n/d/$i.mkv")) }
     let order = s.downloads_in_order()
     assert order.len() == 400 && order[0] == 2 && order[1] == 1 && order[2] == 3 && order[399] == 0
 }
@@ -378,6 +385,327 @@ test "downloads go on when another account takes over" {
     // A token that is no longer good for the file says nothing about the account in use.
     s.on_reply(b, 401, [])
     assert s.downloads[1].how == .Failed && s.uid() == "boss"
+}
+
+test "a download broken by the line waits and goes on under the same id" {
+    let s = signed_in()
+    s.toasts = []
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let (a, b) = (s.downloads[0].id, s.downloads[1].id)
+    s.on_reply(a, -1005, [])
+    assert s.downloads[0].how == .Waiting && s.downloads[0].detail() == "Waiting for the connection"
+    assert s.downloads[1].how == .Waiting && fetch_ids(s) == [a] && s.toasts.len() == 1
+    assert s.toasts[0].text == "“Film a” is waiting for the connection."
+    // The loop wakes for the try, not every half second for progress.
+    let at = s.next_tick() ?? 0
+    assert at == s.now + 2 * SECOND
+    s.now = at - SECOND
+    let _ = s.tick()
+    assert fetch_ids(s) == [a] && s.next_tick() == .Some(at)
+    s.now = at
+    let _ = s.tick()
+    assert s.downloads[0].how == .Running && s.downloads[1].how == .Waiting && fetch_ids(s) == [a, a]
+    s.on_far(a, 100.0, 200.0)
+    s.on_reply(a, 200, std.bytes.of_str("200\n/Downloads/Film a.mkv"))
+    assert s.downloads[0].how == .Done && s.downloads[1].how == .Running && fetch_ids(s) == [a, a, b]
+    // What the server refuses still fails at once, and lets the next start.
+    s.on_reply(b, 404, [])
+    assert s.downloads[1].how == .Failed && s.toasts[s.toasts.len() - 2].text == "“Film b” couldn't be downloaded. The server doesn't have that."
+    assert s.toasts[s.toasts.len() - 1].text == "Downloaded “Film a”"
+}
+
+test "a failure of the line waits, while a refusal of the server or disk fails" {
+    for status in [-1001i32, -1003, -1004, -1005, -1006, -1009, -1200, 502, 503, 504] {
+        let s = signed_in()
+        s.fetch_file(film("a"), false)
+        s.fetch_file(film("b"), false)
+        s.on_reply(s.downloads[0].id, status, [])
+        assert s.downloads[0].how == .Waiting && s.downloads[0].detail() == "Waiting for the connection" && s.downloads[1].how == .Waiting
+    }
+    for status in [400i32, 401, 403, 404, 500, 2, 3, -3001] {
+        let s = signed_in()
+        s.fetch_file(film("a"), false)
+        s.fetch_file(film("b"), false)
+        s.on_reply(s.downloads[0].id, status, [])
+        assert s.downloads[0].how == .Failed && s.downloads[1].how == .Running
+    }
+}
+
+test "tries after the line breaks off come later each time, up to thirty seconds" {
+    let s = signed_in()
+    s.wire.ever_up = true
+    s.fetch_file(film("a"), false)
+    let id = s.downloads[0].id
+    let waits: Vec<u64> = []
+    for _ in 0..6 {
+        s.on_reply(id, -1005, [])
+        assert s.downloads[0].how == .Waiting
+        s.toasts = []
+        let at = s.next_tick() ?? 0
+        waits.push((at - s.now) / SECOND)
+        s.now = at
+        let _ = s.tick()
+        assert s.downloads[0].how == .Running
+    }
+    assert waits == [2, 4, 8, 16, 30, 30]
+}
+
+test "a file that brings no new byte gives up while the server answers, but a line that does not keeps waiting" {
+    let s = signed_in()
+    s.wire.up = true
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let a = s.downloads[0].id
+    for _ in 0..2 {
+        s.on_reply(a, -1005, [])
+        assert s.downloads[0].how == .Waiting && s.downloads[1].how == .Waiting
+        s.toasts = []
+        s.now = s.next_tick() ?? s.now
+        let _ = s.tick()
+        assert s.downloads[0].how == .Running
+    }
+    // The third try with no new byte marks it failed as before, and the next one starts.
+    s.on_reply(a, -1005, [])
+    assert s.downloads[0].how == .Failed && s.downloads[0].why == "The connection was lost." && s.downloads[1].how == .Running
+    assert [t.text.clone() for t in s.toasts] == ["“Film a” couldn't be downloaded. The connection was lost."]
+    // A line that was up and is gone keeps it waiting, however many tries bring no byte.
+    let t = signed_in()
+    t.wire.ever_up = true
+    t.fetch_file(film("a"), false)
+    let id = t.downloads[0].id
+    for _ in 0..6 {
+        t.on_reply(id, -1005, [])
+        assert t.downloads[0].how == .Waiting
+        t.toasts = []
+        t.now = t.next_tick() ?? t.now
+        let _ = t.tick()
+        assert t.downloads[0].how == .Running
+    }
+    // A server that is starting answers 503 while the live connection is gone: it is tried again, never marked failed.
+    let u = signed_in()
+    u.wire.ever_up = true
+    u.fetch_file(film("a"), false)
+    let top = u.downloads[0].id
+    for _ in 0..5 {
+        u.on_reply(top, 503, [])
+        assert u.downloads[0].how == .Waiting
+        u.toasts = []
+        u.now = u.next_tick() ?? u.now
+        let _ = u.tick()
+        assert u.downloads[0].how == .Running
+    }
+}
+
+test "a proxy that answers 504 for one file fails it after three tries and the rest follow" {
+    let s = signed_in()
+    s.wire.up = true
+    s.wire.ever_up = true
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let id = s.downloads[0].id
+    for _ in 0..2 {
+        s.on_reply(id, 504, [])
+        assert s.downloads[0].how == .Waiting && s.downloads[1].how == .Waiting
+        s.toasts = []
+        s.now = s.next_tick() ?? s.now
+        let _ = s.tick()
+        assert s.downloads[0].how == .Running
+    }
+    s.on_reply(id, 504, [])
+    assert s.downloads[0].how == .Failed && s.downloads[1].how == .Running
+}
+
+test "without a live connection ever, a file that brings no byte still fails after three tries" {
+    let s = signed_in()
+    assert !s.wire.up && !s.wire.ever_up
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let id = s.downloads[0].id
+    for _ in 0..2 {
+        s.on_reply(id, -1005, [])
+        assert s.downloads[0].how == .Waiting && s.downloads[1].how == .Waiting
+        s.toasts = []
+        s.now = s.next_tick() ?? s.now
+        let _ = s.tick()
+        assert s.downloads[0].how == .Running
+    }
+    s.on_reply(id, -1005, [])
+    assert s.downloads[0].how == .Failed && s.downloads[1].how == .Running
+}
+
+test "a live connection that was up and is gone keeps the file waiting" {
+    let s = signed_in()
+    s.on_wire(1, std.bytes.of_str("{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}"))
+    assert s.wire.up && s.wire.ever_up
+    let _ = s.on_wire(0, [])
+    assert !s.wire.up && s.wire.ever_up
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let id = s.downloads[0].id
+    for _ in 0..5 {
+        s.on_reply(id, -1005, [])
+        assert s.downloads[0].how == .Waiting && s.downloads[1].how == .Waiting
+        s.toasts = []
+        s.now = s.next_tick() ?? s.now
+        let _ = s.tick()
+        assert s.downloads[0].how == .Running
+    }
+    s.on_wire(1, std.bytes.of_str("{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}"))
+    assert s.wire.up && s.wire.ever_up
+}
+
+test "a new byte gives the tries back" {
+    let s = signed_in()
+    s.wire.up = true
+    s.fetch_file(film("a"), false)
+    let id = s.downloads[0].id
+    for _ in 0..2 {
+        s.on_reply(id, -1005, [])
+        assert s.downloads[0].how == .Waiting
+        s.toasts = []
+        s.now = s.next_tick() ?? s.now
+        let _ = s.tick()
+    }
+    s.on_far(id, 10.0, 100.0)
+    for _ in 0..2 {
+        s.on_reply(id, -1005, [])
+        assert s.downloads[0].how == .Waiting
+        s.toasts = []
+        s.now = s.next_tick() ?? s.now
+        let _ = s.tick()
+    }
+    s.on_reply(id, -1005, [])
+    assert s.downloads[0].how == .Failed
+}
+
+test "waiting for the line keeps the Mac awake for ten minutes without a byte, and a wake tries again" {
+    let s = signed_in()
+    s.toasts = []
+    s.fetch_file(film("a"), false)
+    let id = s.downloads[0].id
+    let started = s.now
+    s.on_reply(id, -1005, [])
+    assert s.is_fetching()
+    act(mut s, .Quit)
+    assert s.quit_by.is_none() && s.question is .Some(q) && q.text == "“Film a” is still on the way to your Downloads folder."
+    act(mut s, .Escape)
+    s.now = started + 10 * 60 * SECOND - SECOND
+    assert s.is_fetching()
+    s.now = started + 10 * 60 * SECOND
+    assert !s.is_fetching()
+    // After a sleep the loop wakes and tries again. A line that stays silent doesn't keep it awake.
+    let _ = s.tick()
+    assert s.downloads[0].how == .Running && !s.is_fetching()
+    s.on_far(id, 1.0, 100.0)
+    assert s.is_fetching()
+    s.on_reply(id, -1005, [])
+    assert s.is_fetching()
+}
+
+test "one that waits for the line is kept by Clear, and dropping it starts the next" {
+    let s = signed_in()
+    s.toasts = []
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let (a, b) = (s.downloads[0].id, s.downloads[1].id)
+    s.on_reply(a, -1005, [])
+    act(mut s, .TidyDownloads)
+    assert s.downloads.len() == 2 && s.downloads[0].how == .Waiting && s.downloads[0].detail() == "Waiting for the connection" && s.downloads[1].how == .Waiting
+    act(mut s, .DropDownload(a))
+    assert s.downloads.len() == 1 && s.downloads[0].id == b && s.downloads[0].how == .Running && fetch_ids(s) == [a, b]
+    let forgot: u64 = 0
+    for j in s.outbox { if j is .Forget(id) && id == a { forgot += 1 } }
+    assert forgot == 1
+}
+
+test "Try Again on another and a new download do not jump ahead of one waiting for the line" {
+    let s = signed_in()
+    s.toasts = []
+    s.fetch_file(film("a"), false)
+    let a = s.downloads[0].id
+    s.on_reply(a, 404, [])
+    s.fetch_file(film("b"), false)
+    s.fetch_file(film("c"), false)
+    let b = s.downloads[1].id
+    s.on_reply(b, -1005, [])
+    assert fetch_ids(s) == [a, b] && s.downloads[1].how == .Waiting
+    act(mut s, .AgainDownload(a))
+    s.fetch_file(film("d"), false)
+    assert fetch_ids(s) == [a, b] && s.downloads[0].how == .Waiting && s.downloads[1].how == .Waiting && s.downloads[2].how == .Waiting && s.downloads[3].how == .Waiting
+    s.toasts = []
+    let at = s.next_tick() ?? 0
+    assert at == s.now + 2 * SECOND
+    s.now = at
+    let _ = s.tick()
+    // The one that broke off goes on where it was, before the rest.
+    assert s.downloads[1].how == .Running && s.downloads[0].how == .Waiting && fetch_ids(s) == [a, b, b]
+    s.on_reply(b, 200, std.bytes.of_str("5\n/Downloads/Film b.mkv"))
+    assert s.downloads[0].how == .Running && s.downloads[2].how == .Waiting && s.downloads[3].how == .Waiting
+}
+
+test "one waiting for the line goes on through another account and signing out" {
+    let s = signed_in()
+    s.fetch_file(film("a"), false)
+    s.on_reply(s.downloads[0].id, -1005, [])
+    s.enter(Session { server: "http://srv", server_name: "Srv", user_id: "v", user_name: "Bo", token: "other" })
+    assert s.downloads.len() == 1 && s.downloads[0].how == .Waiting && s.downloads[0].token == "tok"
+    s.wire.open_at = .None
+    s.toasts = []
+    s.now = s.next_tick() ?? s.now
+    let _ = s.tick()
+    assert s.downloads[0].how == .Running
+    let t = signed_in()
+    t.fetch_file(film("b"), false)
+    t.on_reply(t.downloads[0].id, -1005, [])
+    act(mut t, .SignOut)
+    assert t.session.is_none() && t.downloads.len() == 1 && t.downloads[0].how == .Waiting
+    t.toasts = []
+    t.now = t.next_tick() ?? t.now
+    let _ = t.tick()
+    assert t.downloads[0].how == .Running
+}
+
+test "Try Again on one waiting for the line starts it at once" {
+    let s = signed_in()
+    s.toasts = []
+    s.fetch_file(film("a"), false)
+    s.fetch_file(film("b"), false)
+    let a = s.downloads[0].id
+    s.on_reply(a, -1005, [])
+    assert s.downloads[0].how == .Waiting && fetch_ids(s) == [a]
+    act(mut s, .AgainDownload(a))
+    assert s.downloads[0].how == .Running && fetch_ids(s) == [a, a] && s.downloads[1].how == .Waiting
+}
+
+test "a book waiting for the line opens when it finally comes" {
+    let s = signed_in()
+    s.toasts = []
+    s.fetch_file(Item { id: "book", name: "Emma", kind: "Book", path: .Some("/books/Emma.epub") }, true)
+    let id = s.downloads[0].id
+    s.on_reply(id, -1005, [])
+    assert s.downloads[0].how == .Waiting && s.downloads[0].open
+    s.now = s.next_tick() ?? s.now
+    let _ = s.tick()
+    assert s.downloads[0].how == .Running && s.downloads[0].open
+    s.on_reply(id, 200, std.bytes.of_str("5\n/Downloads/Emma.epub"))
+    assert s.downloads[0].how == .Done && files_shown(s) == ["opened /Downloads/Emma.epub"]
+}
+
+test "one outage says so once, however many tries" {
+    let s = signed_in()
+    s.wire.ever_up = true
+    s.toasts = []
+    s.fetch_file(film("a"), false)
+    let id = s.downloads[0].id
+    s.on_reply(id, -1005, [])
+    assert [t.text.clone() for t in s.toasts] == ["“Film a” is waiting for the connection."]
+    for _ in 0..2 {
+        s.now = s.next_tick() ?? s.now
+        let _ = s.tick()
+        s.on_reply(id, -1005, [])
+        assert s.toasts.len() == 1
+    }
 }
 
 test "signing out of another account leaves this one alone" {

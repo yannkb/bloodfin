@@ -335,7 +335,7 @@ fn download_row(mut v: ui.View<Msg>, d: Download) {
             fill_line(mut v, "detail", d.detail(), 11.0, ui.FACE_REGULAR, if d.how == .Failed { BAD } else { MUTED })
         }
         if done { icon_button(mut v, "show", "magnifyingglass", "Show in Finder", IconLook { side: 26.0, size: 12.0, left: true }, .OpenFile { path: d.path.clone(), in_finder: true }) }
-        if d.how == .Failed { icon_button(mut v, "again", "arrow.clockwise", "Try again", IconLook { side: 26.0, size: 12.0, left: true }, .AgainDownload(d.id)) }
+        if d.how == .Failed || (d.how == .Waiting && d.try_at.is_some()) { icon_button(mut v, "again", "arrow.clockwise", "Try again", IconLook { side: 26.0, size: 12.0, left: true }, .AgainDownload(d.id)) }
         icon_button(mut v, "drop", "xmark", if done || d.how == .Failed { "Take off the list" } else { "Stop" }, IconLook { side: 26.0, size: 11.0, left: true }, .DropDownload(d.id))
     }
 }

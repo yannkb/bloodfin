@@ -19,6 +19,8 @@ const LONGEST_WAIT: u64 = 5 * SECOND
 pub struct Wire {
     /// The server has said something on it.
     up: bool = false
+    /// It was up at least once since signing in.
+    ever_up: bool = false
     /// When to open it (again).
     open_at: Option<u64> = .None
     tries: u64 = 0
@@ -183,6 +185,7 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
     let .Some(m) = decoded<Said>(body) else { return false }
     if !s.wire.up {
         s.wire.up = true
+        s.wire.ever_up = true
         s.wire.was_away = s.wire.tries > 0
         s.wire.tries = 0
         s.wire.asks = 0
