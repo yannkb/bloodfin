@@ -188,15 +188,38 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     }
     if changed { r.invalidate(ui.app.MAIN) }
     // News from outside ends the sleep. A timer of the toolkit's would bring a message, and each message draws.
-    let until = s.next_tick() ?? s.now + LONGEST_SLEEP
-    if o.peeker.is_open() && o.peek_until > s.now { until = std.num.min<u64>(until, o.peek_until) }
-    r.set_idle_wait_ms(if o.slides { 12 } else if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 })
+    r.set_idle_wait_ms(o.sleep_ms(s, mut r))
 
     let .Some(by) = s.quit_by else { return true }
     if s.owes_reports() && s.now < by { return true }
     // The process must not end under a player that is still ending.
     Native.mpv_finish()
     false
+}
+
+/// How long the window's loop may sleep after this turn, in milliseconds.
+fn Outside.sleep_ms(o: Outside, s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> u64 {
+    let until = s.next_tick() ?? s.now + LONGEST_SLEEP
+    if o.peeker.is_open() && o.peek_until > s.now { until = std.num.min<u64>(until, o.peek_until) }
+    let ms: u64 = if o.slides { 12 } else if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 }
+    // A frame still to be drawn is drawn by the next `r.next`, which then sleeps. What it wants, such as pictures, is only
+    // read by the turn after that. A film that plays in the window has a turn soon in any case, and often a frame due:
+    // without the exception each would bring one more.
+    let film = s.player.fills() && s.player.started && !s.player.paused
+    if !film && frame_due(mut r) { std.num.min<u64>(ms, ui.app.ACTIVE_WAIT_MS) } else { ms }
+}
+
+/// Whether the window has changed since it was last drawn.
+fn frame_due(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let due = false
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lease) {
+        let slot = move lease
+        due = slot.session.has_work()
+        r.restore_slot(ix, move slot)
+    }
+    due
 }
 
 /// Reads what only the window knows: its size, the pointer, and where the long list is.
