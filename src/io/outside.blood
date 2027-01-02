@@ -486,8 +486,8 @@ fn Outside.player_news(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app
         s.on_news(e.clone())
         changed = true
     }
-    let (at, cached) = o.mpv.clock()
-    s.on_clock(at, cached)
+    let (at, cached, flow) = o.mpv.clock()
+    s.on_clock(at, cached, flow)
     if o.layer != 0 { return changed }
     let newest = o.mpv.frame()
     if newest != o.frame && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) {
@@ -633,8 +633,9 @@ fn Outside.open_player(mut o: Outside, mut s: State) -> bool needs { Native } {
 fn Outside.make_screen(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
     if o.layer == 0 && s.prefs.own_layer {
         o.layer = Native.video_open(r.window_handle(ui.app.MAIN))
-        if o.layer != 0 { o.mpv.show_in(o.layer) }
     }
+    // A new mpv has to be told, too.
+    if o.layer != 0 { o.mpv.show_in(if o.small != 0 { o.small } else { o.layer }) }
     s.player.layered = o.layer != 0
     // What follows leaves the picture that shows alone.
     if o.layer == 0 && !(l.follow && o.frame != 0) && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => { let _ = reserve_video_slot(mut w, slot) } } }
@@ -737,6 +738,10 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .KeepAccounts => o.keep_accounts(mut s)
         .KeepPrefs => o.unkept = true
         .Load(l) => o.load(mut s, mut r, l)
+        .DropPlayer => {
+            o.mpv.close()
+            o.mpv = Mpv {}
+        }
         .Command(args) => o.mpv.command(args)
         .Set { name, value } => o.mpv.set(name, value)
         .NowPlaying => if s.player.is_open() {

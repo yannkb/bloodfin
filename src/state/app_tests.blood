@@ -52,6 +52,7 @@ fn told(s: State) -> Vec<str> {
             .Set { name, value } => out.push("$name=$value")
             .Load(l) => out.push("${if l.follow { "follow" } else { "load" }} ${l.url} start=${decimal(l.start)} aid=${l.audio} sid=${l.subtitle}")
             .ClosePlayer => out.push("close")
+            .DropPlayer => out.push("drop")
             _ => {}
         }
     }

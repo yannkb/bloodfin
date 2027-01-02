@@ -9,7 +9,7 @@ pub extern service Native {
     fn mpv_set(player: u64, name: [u8], value: [u8]) = "jf_mpv_set"
     fn mpv_observe(player: u64, id: u64, name: [u8], format: i32) = "jf_mpv_observe"
     fn mpv_unobserve(player: u64, id: u64) = "jf_mpv_unobserve"
-    fn mpv_clock(player: u64, mut cached: f64) -> f64 = "jf_mpv_clock"
+    fn mpv_clock(player: u64, mut cached: f64, mut flow: f64) -> f64 = "jf_mpv_clock"
     fn mpv_resize(player: u64, w: u32, h: u32) = "jf_mpv_resize"
     fn mpv_layer(player: u64, layer: u64) = "jf_mpv_layer"
     fn mpv_frame(player: u64) -> u64 = "jf_mpv_frame"

@@ -14,15 +14,15 @@ void jf_mpv_command(uint64_t player, const uint8_t *args, size_t len); // argume
 void jf_mpv_set(uint64_t player, const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len);
 void jf_mpv_observe(uint64_t player, uint64_t id, const uint8_t *name, size_t len, int32_t format); // an mpv_format
 void jf_mpv_unobserve(uint64_t player, uint64_t id); // everything observed with that id
-double jf_mpv_clock(uint64_t player, double *cached); // the position and the end of the cache in seconds, NAN while unknown
+double jf_mpv_clock(uint64_t player, double *cached, double *flow); // the position and the end of the cache in seconds, and the bytes a second that come in, NAN while unknown
 void jf_mpv_resize(uint64_t player, uint32_t w, uint32_t h); // in pixels
 void jf_mpv_layer(uint64_t player, uint64_t layer); // frames go there from now on, see `jf_video_open`; 0 for none
 void jf_mpv_seen(int32_t on); // whether anyone can see the window; frames nobody sees aren't drawn
 uint64_t jf_mpv_frame(uint64_t player); // grows with each finished frame, 0 before the first
 int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot); // binds the newest frame; 1 when bound
 // The next event the app follows: a JF_EV_* kind, or 0 once the queue is empty. `name` gets the property's
-// name padded with zeros; a text is fetched with `jf_mpv_text`. "time-pos" and "demuxer-cache-time" never
-// come up here, only in `jf_mpv_clock`.
+// name padded with zeros; a text is fetched with `jf_mpv_text`. "time-pos" and "demuxer-cache-time" never come
+// up here, only in `jf_mpv_clock`. So does the number "cache-speed", which also comes up once a film goes on again.
 int32_t jf_mpv_next(uint64_t player, uint8_t *name, size_t name_cap, double *number, uint64_t *text_len);
 void jf_mpv_text(uint8_t *dst, size_t cap);
 
