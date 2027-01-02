@@ -42,7 +42,8 @@ void jf_http_start(uint64_t id, const uint8_t *method, size_t method_len, const 
 // A picture, cached on disk and answered as RGBA: its middle in the shape of `w` by `h` and no larger, or all
 // of it with `whole`. With `w` 0 the file as it is.
 void jf_picture_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, uint32_t w, uint32_t h, int32_t whole);
-// A sheet of small pictures, kept unpacked for `jf_sheet_crop`, which copies a part as RGBA; 0 when it is gone.
+// A sheet of small pictures, unpacked for `jf_sheet_crop`, which copies a part as RGBA; 0 when it is gone.
+// The last two stay unpacked. Up to 32 MB aren't fetched again until `jf_sheets_drop`.
 void jf_sheet_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len);
 int32_t jf_sheet_crop(uint64_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst, size_t cap);
 void jf_sheets_drop(void);

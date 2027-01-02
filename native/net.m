@@ -21,6 +21,7 @@
 @end
 
 static NSURLSession *api, *pictures;
+static NSCache<NSURL *, NSData *> *kept;                          // sheets of previews, as they came
 static NSMutableArray<JfReply *> *replies;                        // finished, oldest first
 static NSMutableDictionary<NSNumber *, NSURLSessionTask *> *live; // by request id
 static JfReply *current;                                          // between `next` and `take`
@@ -138,6 +139,9 @@ static void setup(void) {
         pictures = [NSURLSession sessionWithConfiguration:c];
         replies = [NSMutableArray array];
         live = [NSMutableDictionary dictionary];
+        kept = [NSCache new];
+        // A film of three hours has about 20 MB of them.
+        kept.totalCostLimit = 32 << 20;
         files = [JfDownload new];
         files.to = [NSMutableDictionary dictionary];
         files.far = [NSMutableDictionary dictionary];
@@ -303,7 +307,8 @@ void jf_icon_start(uint64_t ident, uint32_t side) {
 }
 
 // Sheets of timeline previews: many small pictures in one big one, of which the pointer wants one at a time.
-// Kept unpacked, 23 MB each, so only the last two are.
+// Unpacked they take 23 MB each, so only the last two stay that way. The others are kept as they came, in
+// memory only, and unpacked again instead of fetched again.
 @interface JfSheet : NSObject
 @property uint64_t ident;
 @property NSData *px;
@@ -313,29 +318,42 @@ void jf_icon_start(uint64_t ident, uint32_t side) {
 @end
 
 static NSMutableArray<JfSheet *> *sheets;
+static uint64_t drops; // one that was on its way through a drop isn't kept
+
+static void unpack(uint64_t ident, NSData *data, NSURL *url, uint64_t asked) {
+    CGImageRef img = open_image(data);
+    JfSheet *s = [JfSheet new];
+    s.ident = ident;
+    if (img) {
+        s.w = CGImageGetWidth(img);
+        s.h = CGImageGetHeight(img);
+        s.px = drawn(img, s.w, s.h, CGRectMake(0, 0, s.w, s.h));
+        CGImageRelease(img);
+    }
+    if (s.px) {
+        @synchronized(replies) {
+            if (asked == drops) {
+                [kept setObject:data forKey:url cost:data.length];
+                if (!sheets) sheets = [NSMutableArray array];
+                [sheets addObject:s];
+                if (sheets.count > 2) [sheets removeObjectAtIndex:0];
+            }
+        }
+    }
+    finish(ident, s.px ? 200 : JF_BAD_PICTURE, nil, 0, 0);
+}
 
 void jf_sheet_start(uint64_t ident, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len) {
     @autoreleasepool {
         setup();
-        fetch(ident, request(url, url_len, headers, headers_len, @[ @"https", @"http" ]), ^(NSData *data) {
-            CGImageRef img = open_image(data);
-            JfSheet *s = [JfSheet new];
-            s.ident = ident;
-            if (img) {
-                s.w = CGImageGetWidth(img);
-                s.h = CGImageGetHeight(img);
-                s.px = drawn(img, s.w, s.h, CGRectMake(0, 0, s.w, s.h));
-                CGImageRelease(img);
-            }
-            if (s.px) {
-                @synchronized(replies) {
-                    if (!sheets) sheets = [NSMutableArray array];
-                    [sheets addObject:s];
-                    if (sheets.count > 2) [sheets removeObjectAtIndex:0];
-                }
-            }
-            finish(ident, s.px ? 200 : JF_BAD_PICTURE, nil, 0, 0);
-        });
+        NSURLRequest *r = request(url, url_len, headers, headers_len, @[ @"https", @"http" ]);
+        NSURL *u = r.URL;
+        uint64_t asked = drops;
+        NSData *had = u ? [kept objectForKey:u] : nil;
+        // On the session's queue, as for one that was fetched: they stay in the order they are told in.
+        if (had) [api.delegateQueue addOperationWithBlock:^{ @autoreleasepool { unpack(ident, had, u, asked); } }];
+        // Kept as a copy in one piece: what the session gives, once it was read, takes twice its size.
+        else fetch(ident, r, ^(NSData *data) { unpack(ident, [NSData dataWithBytes:data.bytes length:data.length], u, asked); });
     }
 }
 
@@ -353,7 +371,11 @@ int32_t jf_sheet_crop(uint64_t ident, uint32_t x, uint32_t y, uint32_t w, uint32
 
 void jf_sheets_drop(void) {
     setup();
-    @synchronized(replies) { [sheets removeAllObjects]; }
+    @synchronized(replies) {
+        drops++;
+        [sheets removeAllObjects];
+        [kept removeAllObjects];
+    }
 }
 
 // --- Downloads
