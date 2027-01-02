@@ -29,6 +29,10 @@ const DISK_SHARE: f64 = 4.0
 /// With less than this left on the disk, in bytes, nothing is read ahead onto it. Looked at every so often.
 const LEAST_ROOM: f64 = 3000000000.0
 const ROOM_EVERY: u64 = 20 * SECOND
+/// So many seconds of the next title are read ahead while it waits in mpv: enough for it to start, and no more.
+const WAIT_SECS: f64 = 30.0
+/// mpv's own `cache-secs`: as far as the memory it may take reaches.
+const ALL_SECS: f64 = 3600000.0
 
 pub struct Outside {
     /// Where settings are kept, or "" to keep nothing.
@@ -46,6 +50,12 @@ pub struct Outside {
     /// The film is read ahead onto the disk, and when to look at the room left there.
     far: bool = false
     room_at: u64 = 0
+    /// mpv's `cache-secs` for what plays now and for the next file, which a follow load would mix with `far`.
+    secs: f64 = ALL_SECS
+    next_secs: f64 = ALL_SECS
+    next_id: str = ""
+    /// The next title waits in mpv with only `WAIT_SECS` read ahead.
+    held: bool = false
     /// The newest frame shown, when frames aren't shown in a layer.
     frame: u64 = 0
     layer: u64 = 0
@@ -175,6 +185,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         for j in std.mem.take(mut s.outbox) { o.carry_out(mut s, mut r, j) }
         changed = true
     }
+    o.hold_ahead(s)
     if o.unkept {
         o.unkept = false
         o.keep_prefs(mut s)
@@ -677,6 +688,13 @@ fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
     let room = o.disk_room()
     o.far = s.prefs.read_ahead && !s.player.near && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < room && room > LEAST_ROOM && !o.dir.is_empty()
     let ahead = if o.far { "cache-on-disk=yes,cache-secs=1200,demuxer-max-bytes=100MiB,demuxer-max-back-bytes=30MiB" } else { "demuxer-max-bytes=150MiB,demuxer-max-back-bytes=50MiB" }
+    if l.follow {
+        o.next_secs = if o.far { 1200.0 } else { ALL_SECS }
+        o.next_id = if s.player.ahead is .Some(a) { a.item.id.clone() } else { "" }
+    } else {
+        o.secs = if o.far { 1200.0 } else { ALL_SECS }
+        o.next_id = ""
+    }
     // A list with the name of a film would send mpv to any address. What follows a real one mustn't be opened early:
     // mpv does that by the rules of what plays.
     let lists = if l.list { "access-references=yes,demuxer-lavf-o=,prefetch-playlist=no" } else { std.text.join(one_file(), ",") }
@@ -686,6 +704,17 @@ fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
         o.mpv.set("pause", if l.paused { "yes" } else { "no" })
     }
     o.mpv.command(["loadfile", l.url.clone(), if l.follow { "append-play" } else { "replace" }, "-1", options])
+}
+
+/// Keeps the next video from being read to its end while it waits in mpv, and gives the read-ahead back when it plays.
+fn Outside.hold_ahead(mut o: Outside, s: State) needs { Native } {
+    if !o.next_id.is_empty() && s.player.item.id == o.next_id { o.secs = o.next_secs; o.next_id = "" }
+    let waits = s.holds_ahead()
+    if waits == o.held { return }
+    o.held = waits
+    if !o.mpv.is_open() { return }
+    if waits { o.mpv.set("cache-secs", decimal(WAIT_SECS)) }
+    else { o.mpv.set("cache-secs", decimal(o.secs)) }
 }
 
 /// `ONE_FILE` as mpv's options.
@@ -759,6 +788,8 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             o.mpv = Mpv {}
             o.end_peeks(mut r)
             o.far = false
+            o.held = false
+            o.next_id = ""
             o.frame = 0
             if o.layer != 0 { Native.video_close() }
             o.layer = 0
