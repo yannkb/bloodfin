@@ -250,7 +250,8 @@ fn State.open_detail(mut s: State, move i: Item) {
 /// The list on a page about a title: the songs of an album, what is in a collection, what a channel shows.
 fn list_of(i: Item) -> Option<Filter> {
     match i.kind {
-        "MusicAlbum" => .Some(Filter { parent: i.id.clone(), order: "ParentIndexNumber,IndexNumber,SortName" })
+        // Its direct children are all its songs to the server, also those in disc folders. Recursive, it lists the folders too and searches the whole library.
+        "MusicAlbum" => .Some(Filter { parent: i.id.clone(), recursive: false, order: "ParentIndexNumber,IndexNumber,SortName" })
         "Playlist" => .Some(Filter { path: "/Playlists/${i.id}/Items", order: "-" })
         "BoxSet" => .Some(Filter { parent: i.id.clone(), recursive: false, order: "-" })
         "TvChannel" => .Some(Filter { path: "/LiveTv/Programs", order: "StartDate", fixed: [("channelIds", i.id.clone()), ("hasAired", "false"), ("fields", "ChannelInfo")] })
