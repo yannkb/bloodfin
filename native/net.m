@@ -282,6 +282,8 @@ void jf_picture_start(uint64_t ident, const uint8_t *url, size_t url_len, const 
         if (w && h && [r.URL.query containsString:@"tag="]) r.cachePolicy = NSURLRequestReturnCacheDataElseLoad;
         fetch(ident, r, ^(NSData *data) {
             uint32_t ow = w, oh = h;
+            // Cancelled after its data had come: nobody waits for it, so it isn't unpacked.
+            @synchronized(replies) { if (!live[@(ident)]) return; }
             NSData *px = w && h ? decoded(data, whole, &ow, &oh) : data;
             if (!px) forget(ident);
             finish(ident, px ? 200 : JF_BAD_PICTURE, px, ow, oh);
@@ -462,7 +464,7 @@ void jf_line_close(void) {
 void jf_http_cancel(uint64_t ident) {
     setup();
     NSURLSessionTask *t;
-    @synchronized(replies) { t = live[@(ident)]; }
+    @synchronized(replies) { t = live[@(ident)]; [live removeObjectForKey:@(ident)]; }
     [t cancel];
 }
 
