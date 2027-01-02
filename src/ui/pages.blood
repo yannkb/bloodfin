@@ -105,12 +105,12 @@ fn sign_in(mut v: ui.View<Msg>, s: State, mut want: Wants) {
             match s.form.stage {
                 .Server => {
                     field(mut v, "server", "Server address", s.form.server, .Server, .Connect)
-                    submit(mut v, s, "Connect", .Connect)
+                    submit(mut v, s.is_connecting(), "Connect", .Connect)
                 }
                 .Account => {
                     field(mut v, "user", "User name", s.form.user, .User, .SignIn)
                     password_field(mut v, "password", "Password", s.form.password, .SignIn)
-                    submit(mut v, s, "Sign In", .SignIn)
+                    submit(mut v, s.form.busy, "Sign In", .SignIn)
                     v.row("other", ui.Box { gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                         button(mut v, "quick", .Quiet, "", "Use Quick Connect", .StartQuick)
                         button(mut v, "change", .Quiet, "", "Change Server", .ChangeServer)
@@ -185,8 +185,7 @@ fn app_mark(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, side: f32)
     v.decorative()
 }
 
-fn submit(mut v: ui.View<Msg>, s: State, label: str, move msg: Msg) {
-    let busy = s.form.busy
+fn submit(mut v: ui.View<Msg>, busy: bool, label: str, move msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(ink(ACCENT)), hover_bg: .Some(ink(ACCENT_HOVER)), radius: 8.0, opacity: if busy { 0.7 } else { 1.0 } })
     v.row("submit", ui.Box { style: st, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)

@@ -86,6 +86,16 @@ test "a channel on another device can't be wound" {
     }
 }
 
+test "the button to connect spins only for the address being tried" {
+    provide { ui.WindowHost, Native, std.sys.Host } {
+        let spin = ui.key("root").child("sign-in").child("form").child("submit").child("spin")
+        let s = State { form: Form { server: "nas:8096", url: "http://nas:8096", busy: true } }
+        assert placed(s.clone(), 1000.0, 700.0, spin).is_some()
+        s.form.server = "nas:8097"
+        assert placed(move s, 1000.0, 700.0, spin).is_none()
+    }
+}
+
 test "each episode in the menu of the queue has its own name" {
     provide { ui.WindowHost } {
         let s = signed_in()
