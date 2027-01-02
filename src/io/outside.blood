@@ -12,7 +12,7 @@ const FULL: i32 = 1
 /// The film is there to see in the small window, not on its way there or back.
 const OUT: i32 = 2
 
-/// Pictures kept as textures. The window has room for 256, and each poster takes 0.8 MB. While a film plays
+/// Pictures kept as textures. The window has room for 1,024, and each poster takes 0.8 MB. While a film plays
 /// the pages' own are of no use, and come back from the disk.
 const PICTURE_ROOM: u64 = 150
 const PICTURE_ROOM_PLAYING: u64 = 24

@@ -177,7 +177,8 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
         if turns < 3 || now - since < 30000000 { continue }
         if at >= steps.len() {
             left = now
-            post(mut r, ui.engine.EV_QUIT, 0, 0, 0)
+            // As Cmd+Q does. The step `quit` takes the window's close button.
+            post(mut r, ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
             continue
         }
         let line: str = steps[at].trim()

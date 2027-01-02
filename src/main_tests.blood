@@ -1,0 +1,42 @@
+/// The window, as macOS drives it.
+namespace bloodfin
+
+/// Draws `s` and lets macOS end the app `times` times, each time after the question that came before was answered with no.
+/// `mods` tells the menu, Cmd+Q and a logout (`ui.QUIT_APP`) from the window's close button (0). Gives the state at the end,
+/// or nothing when the window was gone by then.
+fn told_to_quit(move s: State, mods: u32, times: u64) -> Option<State> needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    let want = Wants {}
+    let (turns, told): (u64, u64) = (0, 0)
+    while r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+        turns += 1
+        r.invalidate(ui.app.MAIN)
+        if turns % 4 != 0 { continue }
+        if told == times { return .Some(s) }
+        s.question = .None
+        post(mut r, ui.engine.EV_QUIT, mods, 0, 0)
+        told += 1
+    }
+    .None
+}
+
+test "the close button, Cmd+Q and a logout leave it to the app when to end" {
+    provide { ui.WindowHost } {
+        for mods in [0u32, ui.QUIT_APP] {
+            // Still there, to tell the server where the film stopped.
+            let .Some(s) = told_to_quit(signed_in(), mods, 1) else { assert false; return }
+            assert s.quit_by.is_some()
+        }
+    }
+}
+
+test "Cmd+Q asks each time while a file is on its way" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.downloads = [Download { id: 1, item: Item { name: "Movie" }, name: "x", how: .Waiting }]
+        let .Some(after) = told_to_quit(move s, ui.QUIT_APP, 2) else { assert false; return }
+        assert after.quit_by.is_none() && asked(after) == "Quit now?"
+    }
+}
