@@ -164,6 +164,18 @@ test "the others wait for one whose stream stalls" {
     assert (s.party.expected(s.now) - s.player.position).abs() < 0.001
 }
 
+test "a group's film is not opened anew: the others would have to be told" {
+    let s = group_plays()
+    s.on_news(.Flag { name: "paused-for-cache", value: true })
+    s.outbox = []
+    for _ in 0..400 {
+        s.now += SECOND / 2
+        s.on_clock(100.0, NOWHERE, 1000.0)
+        let _ = s.tick()
+    }
+    assert sent(s, "/System/Info/Public").is_empty() && !was_told(s, "drop")
+}
+
 test "the end of a group's title" {
     let s = group_plays()
     s.on_news(.Ended { reason: .Finished, message: "", at: 6000.0 })
@@ -214,6 +226,22 @@ test "a group started during a film brings the film" {
     assert s.player.is_open()
     let queue = sent(s, "/SyncPlay/SetNewQueue")
     assert queue.contains("\"PlayingQueue\":[\"m\"]") && queue.contains("\"StartPositionTicks\":500000000")
+}
+
+test "a group and its film stay as they are when the connection is opened anew by itself" {
+    let s = group_plays()
+    // The server answered the first ping, and from then on nothing comes any more.
+    let _ = s.on_wire(2, [])
+    s.outbox = []
+    for _ in 0..12 { if s.wire.up { s.now += 10 * SECOND; let _ = s.tick() } }
+    assert !s.wire.up && s.party.is_on() && s.in_party() && s.player.item.id == "m" && !s.player.paused
+    s.now += 2 * SECOND
+    let _ = s.tick()
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    assert answer(mut s, "/System/Info/Public", 200, "{}")
+    // The server is told that this one is still there, and the film isn't started over.
+    assert sent(s, "/SyncPlay/Join").contains("\"GroupId\":\"g\"") && s.in_party() && !s.player.paused
+    for j in s.outbox { assert !(j is .Load(_)) && !(j is .ClosePlayer) }
 }
 
 /// Has stopped watching along, and watches something of their own.
@@ -373,4 +401,30 @@ test "trying again after a failure is about the title that failed" {
     assert !t.in_party()
     press(mut t, .Retry)
     assert t.player.item.id == "m" && t.in_party()
+}
+
+/// Starts this list for the group, takes in its queue and adds it once more, within a count of steps that looking
+/// through the known titles for each of them breaks many times over.
+@budget(max_steps: 8000000)
+fn party_within(mut s: State, move films: Vec<Item>, move entries: Vec<PartyEntry>) {
+    s.play_for_all(films, 0, 0.0, Choices {})
+    s.party.entries = move entries
+    s.party.opens = false
+    s.open_party_title()
+    let again = s.queue.items.clone()
+    s.queue_for_all(again, false)
+}
+
+test "a long list of the group's is gone through once" {
+    let s = joined()
+    let films = [film("f$n") for n in 0u64..1000]
+    // The group's list has them the other way round, one of them twice, and one that the server never told about.
+    let entries = [PartyEntry { item_id: "f${999 - n}", playlist_item_id: "p$n" } for n in 0u64..1000]
+    entries.push(PartyEntry { item_id: "f7", playlist_item_id: "twice" })
+    entries.push(PartyEntry { item_id: "gone", playlist_item_id: "last" })
+    s.on_party_titles(["gone"], std.bytes.of_str(list_json([], 0)))
+    party_within(mut s, move films, move entries)
+    let q = s.queue.items
+    assert q.len() == 1002 && q[0].id == "f999" && q[999].id == "f0" && q[1000].id == "f7" && q[1001].name == "Unknown title"
+    assert [i.playlist_item_id.clone() for i in q.slice(1000, 1002)] == [.Some("twice"), .Some("last")]
 }

@@ -1,0 +1,55 @@
+/// Files that are in the Downloads folder already.
+namespace bloodfin
+
+fn put(path: str, bytes: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write(path, std.bytes.of_str(bytes))).is_ok() }
+
+fn on_disk(id: str, name: str, size: i64) -> Item {
+    Item { id: id.clone(), name: name.clone(), kind: "Episode", path: .Some("/media/$name"), media_sources: [Source { id: id.clone(), size: .Some(size) }] }
+}
+
+fn token_of(s: State) -> str {
+    for j in s.outbox { if j is .LookFor { token, .. } { return token.clone() } }
+    ""
+}
+
+test "a file in the folder is found again by its name and its size, and nothing else is" {
+    provide { std.sys.Host } {
+        let .Ok(t) = (try std.test.TempDir.with_prefix("bloodfin")) else { assert false; return }
+        let o = Outside { downloads: t.path().clone() }
+        assert put("${t.path()}/Film.mkv", "abc") && put("${t.path()}/Film 2.mkv", "abcde")
+        assert o.there_already("Film.mkv", 3) == .Some("${t.path()}/Film.mkv")
+        assert o.there_already("Film.mkv", 4) == .None && o.there_already("Other.mkv", 3) == .None
+        // A copy under a number, when the first is another size.
+        assert o.there_already("Film.mkv", 5) == .Some("${t.path()}/Film 2.mkv")
+        assert o.there_already("Film.mkv", 0) == .None
+        // A folder of that name is not the file.
+        assert (try std.sys.Fs.make_dir_all("${t.path()}/Dir.mkv")).is_ok()
+        assert o.there_already("Dir.mkv", 1) == .None
+        // Nowhere to look, or nothing of that name: fetched as ever.
+        let none = Outside { downloads: "${t.path()}/nowhere" }
+        assert none.there_already("Film.mkv", 3) == .None && o.there_already("", 3) == .None
+        let closed = (try t.close()).is_ok()
+        assert closed
+    }
+}
+
+test "Download All looks in the folder once, and what is there is not put on the list" {
+    provide { std.sys.Host } {
+        let .Ok(t) = (try std.test.TempDir.with_prefix("bloodfin")) else { assert false; return }
+        let o = Outside { downloads: t.path().clone() }
+        // One of these lies there under the name of another title, byte for byte the same: that is how it tells.
+        assert put("${t.path()}/Film a.mkv", "abc") && put("${t.path()}/Film b.mkv", "abcde") && put("${t.path()}/Film c.mkv", "abcde")
+        let (a, b, c, d) = (on_disk("a", "Film a.mkv", 3), on_disk("b", "Film b.mkv", 5), on_disk("c", "Film c.mkv", 4), on_disk("d", "Film d.mkv", 5))
+        let s = signed_in()
+        s.on_gathered([a.clone(), b.clone(), c.clone(), d.clone()], .Download)
+        // Nothing is asked for before the folder was looked at.
+        assert s.downloads.is_empty() && token_of(s) == "tok"
+        let there = o.look_for([a.clone(), b.clone(), c.clone(), d.clone()])
+        assert there == ["a", "b"]
+        s.on_looked([a, b, c, d], there, token_of(s))
+        // c is another size, d is nowhere: only those two come.
+        assert [x.item.id.clone() for x in s.downloads] == ["c", "d"] && s.toasts[s.toasts.len() - 1].text == "Downloading 2 files; 2 others are there already"
+        let closed = (try t.close()).is_ok()
+        assert closed
+    }
+}

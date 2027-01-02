@@ -8,7 +8,14 @@ fn opened(s: State) -> u64 {
     n
 }
 
-test "a lost connection is opened again, later each time" {
+/// How often pictures that failed were to be asked for again.
+fn retried(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .RetryPictures { n += 1 } }
+    n
+}
+
+test "a lost connection is opened again, later each time but soon enough" {
     let s = signed_in()
     assert opened(s) == 1
     let waits: Vec<u64> = []
@@ -19,10 +26,10 @@ test "a lost connection is opened again, later each time" {
         s.now = at
         s.tick()
     }
-    assert waits == [2, 4, 8, 16, 32, 60, 60, 60] && opened(s) == 9
+    assert waits == [2, 4, 5, 5, 5, 5, 5, 5] && opened(s) == 9
     // Once it is up again, what changed meanwhile is fetched, and the next loss is a first one.
     line_is_back(mut s)
-    assert s.wire.tries == 0 && s.wire.renew_at.is_some()
+    assert s.wire.tries == 0 && s.wire.renew_at.is_some() && retried(s) == 1
     assert sent(s, "/Sessions/Capabilities/Full").contains("\"SupportsMediaControl\":true")
 }
 
@@ -41,7 +48,7 @@ test "a server that is still starting is left alone until it answers" {
         s.now = at
         s.tick()
     }
-    assert waits == [2, 4, 6] && waiting(s, "/Sessions/Capabilities/Full") == 0 && waiting(s, "/Users/Me") == 0
+    assert waits == [2, 4, 5] && waiting(s, "/Sessions/Capabilities/Full") == 0 && waiting(s, "/Users/Me") == 0
     // The connection broke meanwhile. An answer to an older question says nothing about the new one.
     let early = s.clone()
     let _ = s.on_wire(0, [])
@@ -66,7 +73,7 @@ test "a server that is still starting is left alone until it answers" {
     // One that was there all the time is asked for nothing twice.
     let t = signed_in()
     line_is_back(mut t)
-    assert t.wire.renew_at.is_none() && waiting(t, "/Sessions/Capabilities/Full") == 1
+    assert t.wire.renew_at.is_none() && waiting(t, "/Sessions/Capabilities/Full") == 1 && retried(t) == 0
 }
 
 test "what the line of another account still says isn't for this one" {
@@ -112,6 +119,111 @@ test "the server hears a sign of life twice in the time it allows" {
     for _ in 0..4 { s.tick(); s.now += 15 * SECOND }
     for j in s.outbox { if j is .SendWire(m) && m.contains("KeepAlive") { n += 1 } }
     assert n == 2
+}
+
+/// How often it was pinged.
+fn pings(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .PingWire { n += 1 } }
+    n
+}
+
+/// A connection whose server asks for a sign of life every 30 s, a ping sent on it.
+fn pinged() -> State {
+    let s = signed_in()
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    s.tick()
+    s
+}
+
+/// Lets so much time pass, waking for each thing that is due.
+fn wait_out(mut s: State, long: u64) {
+    let end = s.now + long
+    loop {
+        let .Some(at) = s.wire.next_tick(false) else { break }
+        if at > end { break }
+        s.now = at
+        let _ = s.tick()
+    }
+    s.now = end
+}
+
+test "a connection that stops answering pings is opened again after two" {
+    let s = pinged()
+    assert pings(s) == 1 && !s.on_wire(2, [])
+    s.now += 30 * SECOND
+    s.tick()
+    assert pings(s) == 2 && s.wire.next_tick(false) == .Some(s.now + 10 * SECOND)
+    // One that didn't come is asked for again, and anything said counts.
+    wait_out(mut s, 10 * SECOND)
+    assert pings(s) == 3 && s.wire.up
+    hears(mut s, "{\"MessageType\":\"KeepAlive\"}")
+    assert s.wire.pong_by.is_none() && s.wire.missed == 0
+    wait_out(mut s, 20 * SECOND)
+    wait_out(mut s, 19 * SECOND)
+    assert s.wire.up && opened(s) == 1
+    wait_out(mut s, 2 * SECOND)
+    assert !s.wire.up && s.wire.open_at.is_some()
+    wait_out(mut s, 3 * SECOND)
+    assert opened(s) == 2
+}
+
+test "a server that never answers a ping is pinged once and keeps its connection" {
+    let s = pinged()
+    wait_out(mut s, 3600 * SECOND)
+    assert s.wire.up && opened(s) == 1 && pings(s) == 1
+}
+
+test "pongs that get lost on the way open the connection again only so often" {
+    // Each new connection answers the first ping and no other.
+    let s = pinged()
+    let _ = s.on_wire(2, [])
+    let times: Vec<u64> = []
+    let start = s.now
+    for _ in 0..1440 {
+        wait_out(mut s, 5 * SECOND)
+        if !s.wire.up {
+            times.push((s.now - start) / SECOND)
+            wait_out(mut s, 3 * SECOND)
+            hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+            s.tick()
+            let _ = s.on_wire(2, [])
+        }
+    }
+    // Two hours and more: not one time in each minute, but further and further apart.
+    assert times.len() <= 6 && times[0] < 60
+    for i in 1..times.len() { assert times[i] - times[i - 1] >= 300 << std.num.min<u64>(i - 1, 3) }
+}
+
+test "an answer that comes after a deadline still counts, one that was never in time doesn't" {
+    let s = pinged()
+    let _ = s.on_wire(2, [])
+    s.now += 30 * SECOND
+    s.tick()
+    wait_out(mut s, 12 * SECOND)
+    assert s.wire.missed == 1
+    assert !s.on_wire(2, []) && s.wire.missed == 0 && s.wire.pong_by.is_none()
+    wait_out(mut s, 15 * SECOND)
+    assert s.wire.up && opened(s) == 1
+    // Where every answer takes 25 s, the connection is left to itself.
+    let slow = pinged()
+    wait_out(mut slow, 25 * SECOND)
+    let _ = slow.on_wire(2, [])
+    wait_out(mut slow, 3600 * SECOND)
+    assert slow.wire.up && opened(slow) == 1 && pings(slow) == 1
+}
+
+test "another account, or none, starts the counting of pongs anew" {
+    for how in [0i64, 1] {
+        let s = pinged()
+        s.keep_session(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+        s.know_also([boss()])
+        let _ = s.on_wire(2, [])
+        wait_out(mut s, 55 * SECOND)
+        assert !s.wire.up && s.wire.deaf_wait > 0
+        if how == 0 { act(mut s, .SwitchTo(0)) } else { s.sign_out() }
+        assert s.wire.deaf_wait == 0 && s.wire.deaf_after == 0 && s.wire.pinged.is_none() && !s.wire.pongs && s.wire.pong_by.is_none() && s.wire.missed == 0
+    }
 }
 
 test "what another user sends can't make this app call other addresses, or end it" {
@@ -162,6 +274,42 @@ test "what was watched elsewhere shows here" {
     s.wire.renew_at = .None
     hears(mut s, left)
     assert s.wire.renew_at.is_none()
+}
+
+/// The news about many titles, within a count of steps that going over the list once for each of them breaks many times over.
+@budget(max_steps: 2000000)
+fn seen_within(mut s: State, move all: Vec<Seen>) { s.on_seen(all) }
+
+test "news about many titles goes over what shows once" {
+    let s = in_a_list()
+    s.pages[1].items = [film("f$n") for n in 0u64..1000]
+    seen_within(mut s, [Seen { item_id: "f$n", played: true } for n in 600u64..900])
+    assert [i.id.clone() for i in s.pages[1].items if i.user_data.played] == ["f$n" for n in 600u64..900] && s.wire.renew_at.is_some()
+}
+
+/// News that this title was seen. True when the shelves are to be fetched again for it.
+fn renews(mut s: State, id: str) -> bool {
+    s.wire.renew_at = .None
+    s.on_seen([Seen { item_id: id.clone(), played: true }])
+    s.wire.renew_at.is_some()
+}
+
+test "every copy is put right, also behind one that is up to date" {
+    let s = in_a_list()
+    let done = film("m")
+    done.user_data.played = true
+    s.home.shelves = [Shelf { key: "a", items: [film("m")] }]
+    s.pages[1].items = [move done]
+    assert renews(mut s, "m") && s.home.shelves[0].items[0].user_data.played
+    assert !renews(mut s, "m")
+    // One the app has nowhere may be new to a shelf. One that only the cast of a title has is looked up there.
+    assert renews(mut s, "new")
+    let who = Item { id: "p", name: "Somebody", kind: "Person", user_data: UserData { played: true } }
+    s.pages[1].people = [move who]
+    assert !renews(mut s, "p")
+    // What plays here keeps its own word, and the shelves are fetched all the same.
+    let t = playing(0)
+    assert renews(mut t, "m") && !t.player.item.user_data.played
 }
 
 test "another device controls what plays here, if it may" {

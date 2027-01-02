@@ -109,6 +109,7 @@ fn State.send_each(mut s: State, method: str, paths: Vec<str>, said: str) {
     s.batch.left += paths.len()
     s.batch.all += paths.len()
     s.batch.said = said.clone()
+    s.changes += 1
     for p in paths {
         let before: Vec<str> = if p.starts_with("/UserPlayedItems/") { s.unheard_of(last_piece(p.split("?")[0], "/")) } else { [] }
         s.send(.Each { before: move before, on: method == "POST" }, Request { method: method.clone(), path: p.clone() })

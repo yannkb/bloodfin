@@ -15,11 +15,95 @@ fn State.push_page(mut s: State, move p: Page) -> u64 {
     s.close_menus()
     let key = s.new_id()
     p.key = key
+    p.as_of = s.changes
     s.photos = Photos {}
     s.picks = []
     s.pages.push(move p)
-    if s.pages.len() > HISTORY { let _ = try s.pages.remove(0) }
+    if s.pages.len() > HISTORY && (try s.pages.remove(0)) is .Ok(gone) { s.keep(gone) }
     key
+}
+
+// ---------------------------------------------------------------- a page opened again
+
+fn Page.is_about(a: Page, b: Page) -> bool {
+    a.kind == b.kind && match a.kind { .Grid => a.library.id == b.library.id && a.side == b.side && a.title == b.title && a.filter == b.filter, .Detail => a.item.id == b.item.id, _ => false }
+}
+
+/// All there, and nothing has changed since it was opened.
+fn State.holds(s: State, p: Page) -> bool {
+    p.as_of == s.changes && p.error.is_empty() && match p.kind { .Grid => !p.restart, .Detail => p.full && p.item.media_sources.len() <= 1, _ => false }
+}
+
+/// Not what comes in another order each time or is moved by its place, not a library's shelves, not the page of a show or an episode.
+fn Page.may_show_again(p: Page) -> bool {
+    !(p.filter.is_random() || p.library.collection_type == .Some("livetv") || among(["Program", "TvChannel", "Recording", "Playlist", "Series", "Episode"], p.item.kind) || (p.kind == .Grid && !is_list(p.side)))
+}
+
+/// Keeps a page that was left, in place of an older one about the same.
+fn State.keep(mut s: State, p: Page) {
+    if !s.wire.up || !s.holds(p) || !p.may_show_again() { return }
+    let n = s.kept.len()
+    while n > 0 { n -= 1; if s.kept[n].is_about(p) { let _ = try s.kept.remove(n) } }
+    s.kept.push(p.glimpse())
+    if s.kept.len() > KEPT { let _ = try s.kept.remove(0) }
+}
+
+/// What of a page shows again. The rest of a long list is asked for anew as the user goes down.
+fn Page.glimpse(p: Page) -> Page {
+    Page {
+        key: p.key, kind: p.kind, title: p.title.clone(), library: p.library.clone(), side: p.side.clone(), filter: p.filter.clone(), as_of: p.as_of, full: p.full,
+        item: p.item.clone(), items: beginning(p.items), total: p.total, people: beginning(p.people),
+        shelves: [Shelf { key: x.key.clone(), title: x.title.clone(), items: beginning(x.items) } for x in p.shelves],
+    }
+}
+
+fn beginning(items: Vec<Item>) -> Vec<Item> { [items[i].clone() for i in 0..std.num.min<u64>(items.len(), KEPT_TITLES)] }
+
+fn Page.old_remove(mut p: Page, what: str) { p.old = [x.clone() for x in p.old if x != what] }
+
+/// Fills the page at `ix`, about to show, with what the last page about the same showed, until the answers take its place.
+fn State.recall(mut s: State, ix: u64) {
+    // Only while the live connection has stood since they were opened: the server tells every change on it.
+    if !s.wire.up || !s.pages[ix].may_show_again() { return }
+    let (best, at, left): (u64, Option<u64>, Option<u64>) = (0, .None, .None)
+    for n in 0..s.pages.len() { if n != ix && s.pages[n].key > best && s.pages[n].is_about(s.pages[ix]) && s.holds(s.pages[n]) { best = s.pages[n].key; at = .Some(n) } }
+    for n in 0..s.kept.len() { if s.kept[n].key > best && s.kept[n].is_about(s.pages[ix]) && s.holds(s.kept[n]) { best = s.kept[n].key; left = .Some(n) } }
+    let old = if left is .Some(n) { s.kept[n].glimpse() } else if at is .Some(n) { s.pages[n].glimpse() } else { return }
+    s.pages[ix].fill_from(move old)
+}
+
+fn Page.fill_from(mut p: Page, move old: Page) {
+    let key = p.key
+    p.items = std.mem.take(mut old.items)
+    p.total = old.total
+    if p.kind == .Grid || p.has_list() { p.old.push("grid $key") }
+    if p.kind != .Detail { return }
+    p.known = std.mem.replace(mut p.item, old.item.clone())
+    p.full = true
+    p.outdated = true
+    p.people = std.mem.take(mut old.people)
+    p.old.push("item $key")
+    p.shelves = std.mem.take(mut old.shelves)
+    for x in p.shelves { p.old.push("shelf $key ${x.key}") }
+}
+
+/// An answer failed or can't be read: what it was to bring doesn't stay as if it had, if another page answered it.
+fn State.drop_old(mut s: State, tag: Tag) {
+    let .Some(ix) = s.page_index(match tag { .Item(p) => p, .Grid { page } => page, .Shelf { page, .. } => page, _ => { return } }) else { return }
+    if !s.pages[ix].old.contains(tag.old_name()) { return }
+    s.pages[ix].old_remove(tag.old_name())
+    match tag {
+        .Item(_) => {
+            // What was marked since it was opened stays.
+            let data = if s.pages[ix].as_of == s.changes { s.pages[ix].known.user_data.clone() } else { s.pages[ix].item.user_data.clone() }
+            s.pages[ix].item = Item { user_data: data, ..s.pages[ix].known.clone() }
+            s.pages[ix].people = []
+            s.pages[ix].full = false
+        }
+        .Grid { .. } => { s.pages[ix].items = []; s.pages[ix].total = 0 }
+        .Shelf { key, .. } => if s.pages[ix].shelf(key) is .Some(n) { s.pages[ix].shelves[n].items = [] },
+        _ => {}
+    }
 }
 
 /// Closes the page's menu and that of a title.
@@ -58,6 +142,7 @@ fn State.go_search(mut s: State) {
 /// Opens a list of titles.
 fn State.open_grid(mut s: State, title: str, move filter: Filter) {
     let _ = s.push_page(Page { kind: .Grid, title: title.clone(), filter: move filter })
+    s.recall(s.top())
     s.load_grid(s.top(), 0)
 }
 
@@ -103,6 +188,7 @@ pub fn State.load_more(mut s: State) {
     if p.side == "guide" {
         let have = p.guide.channels.len()
         if !p.listing && p.list_error.is_empty() && have > 0 && have < p.guide.total && s.rows(have, GUIDE_ROW).1 + 4 >= have { s.load_channels(s.top(), have) }
+        s.ask_listings_near(s.top())
         return
     }
     if !p.has_list() { return }
@@ -244,13 +330,15 @@ fn State.open_detail(mut s: State, move i: Item) {
     let page = Page { kind: .Detail, item: move i }
     if list_of(page.item) is .Some(f) { page.filter = f.clone() }
     let _ = s.push_page(move page)
+    s.recall(s.top())
     s.load_detail(s.top())
 }
 
 /// The list on a page about a title: the songs of an album, what is in a collection, what a channel shows.
 fn list_of(i: Item) -> Option<Filter> {
     match i.kind {
-        "MusicAlbum" => .Some(Filter { parent: i.id.clone(), order: "ParentIndexNumber,IndexNumber,SortName" })
+        // Its direct children are all its songs to the server, also those in disc folders. Recursive, it lists the folders too and searches the whole library.
+        "MusicAlbum" => .Some(Filter { parent: i.id.clone(), recursive: false, order: "ParentIndexNumber,IndexNumber,SortName" })
         "Playlist" => .Some(Filter { path: "/Playlists/${i.id}/Items", order: "-" })
         "BoxSet" => .Some(Filter { parent: i.id.clone(), recursive: false, order: "-" })
         "TvChannel" => .Some(Filter { path: "/LiveTv/Programs", order: "StartDate", fixed: [("channelIds", i.id.clone()), ("hasAired", "false"), ("fields", "ChannelInfo")] })
@@ -269,6 +357,7 @@ fn State.load_detail(mut s: State, ix: u64) {
     s.pages[ix].outdated = false
     s.pages[ix].error = ""
     s.pages[ix].loading = !s.pages[ix].full
+    s.pages[ix].asked_at = s.now
     s.send(.Item(key), if item.is_program() { Request.get("/LiveTv/Programs/${item.id}", [("userId", uid.clone())]) } else { Request.item(uid, item.id) })
     let main = s.pages[ix].main.id.clone()
     if !main.is_empty() { s.send(.Version { page: key, id: main.clone() }, Request.item(uid, main)) }
@@ -376,13 +465,14 @@ fn State.back(mut s: State) {
     s.photos = Photos {}
     s.picks = []
     if s.pages.len() < 2 { return }
-    s.pages.truncate(s.pages.len() - 1)
+    if (try s.pages.pop()) is .Ok(gone) { s.keep(gone) }
     s.catch_up()
 }
 
 /// Something changed on the server: fetches again what the shown page shows, keeping it on screen meanwhile.
 /// The pages before it follow once they show again.
 pub fn State.refresh(mut s: State) {
+    s.changes += 1
     if s.pages.is_empty() { return }
     s.home.stale = true
     for p in mut s.pages { p.stale = true }
@@ -423,6 +513,7 @@ fn State.catch_up(mut s: State) {
 }
 
 fn State.reload(mut s: State) {
+    s.changes += 1
     match s.page().kind {
         .Grid => if is_list(s.page().side) { s.restart_grid() } else { s.load_page(s.top()) }
         .Search => s.ask_search()
@@ -435,7 +526,7 @@ fn State.reload(mut s: State) {
 /// Asks for what the search box says. Only the newest question matters.
 fn State.ask_search(mut s: State) {
     s.search.ask_at = .None
-    s.forget { _, t => t is .Search { .. } }
+    s.outrun_searches()
     s.search.fresh = []
     for p in mut s.pages { if p.kind == .Search { p.error = "" } }
     let text = s.search.text.trim()
@@ -446,6 +537,20 @@ fn State.ask_search(mut s: State) {
     }
     for path in ["/Items", "/Artists", "/Persons"] { s.send(.Search { text: text.clone(), path: path.clone() }, Request.search(s.uid(), text, path)) }
 }
+
+/// Calling off a request closes its connection, so that the next one has to open another, and the server works out
+/// the answer all the same. So at each place the oldest one under way runs to its end. The others are called off:
+/// no queue builds up, and connections stay free.
+fn State.outrun_searches(mut s: State) {
+    for path in ["/Items", "/Artists", "/Persons"] {
+        let oldest = std.u64.MAX
+        s.tags.for_each { id, t => if id < oldest && t.looks_at(path) { oldest = id } }
+        s.forget { id, t => id != oldest && t.looks_at(path) }
+        if oldest != std.u64.MAX { s.tags.insert(oldest, .Outrun(path.clone())) }
+    }
+}
+
+fn Tag.looks_at(t: Tag, place: str) -> bool { match t { .Search { path, .. } => path == place, .Outrun(path) => path == place, _ => false } }
 
 fn State.on_search(mut s: State, text: str, path: str, move found: Vec<Item>) {
     // Titles make the old results go. Artists and people join in, whenever they come, but not those of another question.
@@ -471,33 +576,39 @@ pub fn Search.found(x: Search, kind: str) -> Vec<Item> {
 
 // ---------------------------------------------------------------- watched and favourite
 
-/// Changes an item wherever it shows, ahead of the server's answer.
-fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
+/// Goes over every item that shows what a user has seen of it, once.
+fn State.every_copy(mut s: State, change: |mut Item| -> ()) {
     for p in mut s.pages {
-        if p.item.id == id { change(mut p.item.user_data) }
-        if p.main.id == id { change(mut p.main.user_data) }
-        for i in mut p.items { if i.id == id { change(mut i.user_data) } }
-        for i in mut p.episodes { if i.id == id { change(mut i.user_data) } }
-        for x in mut p.shelves { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-        for x in mut p.groups { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-        for i in mut p.guide.channels { if i.id == id { change(mut i.user_data) } }
+        change(mut p.item)
+        change(mut p.main)
+        for i in mut p.items { change(mut i) }
+        for i in mut p.episodes { change(mut i) }
+        for x in mut p.shelves { for i in mut x.items { change(mut i) } }
+        for x in mut p.groups { for i in mut x.items { change(mut i) } }
+        for i in mut p.guide.channels { change(mut i) }
     }
-    for x in mut s.home.shelves { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-    for x in mut s.search.shelves { for i in mut x.items { if i.id == id { change(mut i.user_data) } } }
-    for i in mut s.photos.items { if i.id == id { change(mut i.user_data) } }
-    for i in mut s.queue.items { if i.id == id { change(mut i.user_data) } }
-    for i in mut s.remote.queue.items { if i.id == id { change(mut i.user_data) } }
-    if s.player.item.id == id { change(mut s.player.item.user_data) }
-    if s.remote.player.item.id == id { change(mut s.remote.player.item.user_data) }
-    if s.title_menu is .Some(m) && m.item.id == id {
+    for x in mut s.home.shelves { for i in mut x.items { change(mut i) } }
+    for x in mut s.search.shelves { for i in mut x.items { change(mut i) } }
+    for i in mut s.photos.items { change(mut i) }
+    for i in mut s.queue.items { change(mut i) }
+    for i in mut s.remote.queue.items { change(mut i) }
+    change(mut s.player.item)
+    change(mut s.remote.player.item)
+    if s.title_menu is .Some(m) {
         let next = m.clone()
-        change(mut next.item.user_data)
+        change(mut next.item)
         s.title_menu = .Some(move next)
     }
 }
 
+/// Changes an item wherever it shows, ahead of the server's answer.
+fn State.each_copy(mut s: State, id: str, change: |mut UserData| -> ()) {
+    s.every_copy { mut i => if i.id == id { change(mut i.user_data) } }
+}
+
 /// Sends a mark, once the one before it about the same is answered: side by side they might reach the server the other way round.
 fn State.send_mark(mut s: State, move before: Vec<str>, on: bool, move request: Request) {
+    s.changes += 1
     let waits = false
     s.tags.for_each { _, t => if t is .Marked { path, .. } && path == request.path { waits = true } }
     if waits { s.held.push(Held { request: move request, before: move before, on }) } else { s.send(.Marked { path: request.path.clone(), before: move before, on }, move request) }
@@ -532,6 +643,7 @@ fn State.mark_played(mut s: State, id: str, on: bool) {
 
 /// Takes a title out of everything that shows it. Pages about it close.
 fn State.drop_item(mut s: State, id: str) {
+    s.changes += 1
     for p in mut s.pages {
         let n = p.items.len()
         p.items = without(p.items, id)

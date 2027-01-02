@@ -1,0 +1,497 @@
+/// What the live TV guide asks for and keeps, one part of channels at a time. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+fn guide_signed_in() -> State {
+    let s = signed_in()
+    s.wall = unix("2026-12-23T15:00:00Z")
+    s.views = [Item { id: "tv", name: "TV", kind: "UserView", collection_type: .Some("livetv") }]
+    act(mut s, .OpenSide { id: "tv", side: "guide" })
+    s
+}
+
+fn guide_one(cid: str, from: i64) -> str {
+    "{\"Id\":\"p-$cid-$from\",\"Name\":\"Programme $cid\",\"Type\":\"Program\",\"ChannelId\":\"$cid\",\"StartDate\":\"${iso_time(from + 1)}\",\"EndDate\":\"${iso_time(from + 1800)}\"}"
+}
+
+fn guide_body(cids: Vec<str>, from: i64) -> str {
+    let items: Vec<str> = []
+    for cid in cids { items.push(guide_one(cid, from)) }
+    let n = items.len()
+    list_json(items, n)
+}
+
+/// The requests for programmes still waiting, as `(id, channel ids, the time they were asked for)`.
+fn guide_pending(s: State) -> Vec<(u64, Vec<str>, i64)> {
+    let out: Vec<(u64, Vec<str>, i64)> = []
+    for j in s.outbox {
+        if j is .Http { id, url, request, .. } && s.tags.contains(id) && url.contains("/LiveTv/Programs") && request.method == "POST" {
+            if decoded<ListingsBody>(std.bytes.of_str(request.body)) is .Some(b) {
+                out.push((id, b.channel_ids.clone(), unix(b.min_end_date) - 1))
+            }
+        }
+    }
+    out
+}
+
+fn guide_all_requests(s: State) -> Vec<ListingsBody> {
+    let out: Vec<ListingsBody> = []
+    for j in s.outbox {
+        if j is .Http { url, request, .. } && url.contains("/LiveTv/Programs") && request.method == "POST" {
+            if decoded<ListingsBody>(std.bytes.of_str(request.body)) is .Some(b) { out.push(b.clone()) }
+        }
+    }
+    out
+}
+
+fn guide_check_parts(s: State) {
+    for b in guide_all_requests(s) { assert b.channel_ids.len() <= CHANNELS_AT_ONCE }
+}
+
+fn guide_parse_start(url: str) -> u64 {
+    let out = 0u64
+    for k in 0..20u64 { if url.contains("startIndex=${k * 100}&") { out = k * 100 } }
+    out
+}
+
+fn guide_pending_channels(s: State) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for j in s.outbox {
+        if j is .Http { id, url, .. } && s.tags.contains(id) && url.contains("/LiveTv/Channels") { out.push((id, guide_parse_start(url))) }
+    }
+    out
+}
+
+fn guide_answer_programs(mut s: State, status: i32) -> u64 {
+    let n: u64 = 0
+    for (id, cids, from) in guide_pending(s) {
+        if status == 200 {
+            s.on_reply(id, 200, std.bytes.of_str(guide_body(cids, from)))
+        } else {
+            s.on_reply(id, status, [])
+        }
+        n += 1
+    }
+    n
+}
+
+fn guide_ids(s: State, cid: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.page().guide.shows.get_view(cid) is .Some(all) { for i in all { out.push(i.id.clone()) } }
+    out
+}
+
+fn guide_trim(mut s: State) {
+    s.outbox = [j.clone() for j in s.outbox if j is .Http { id, url, .. } && s.tags.contains(id) && (url.contains("/LiveTv/Channels") || url.contains("/LiveTv/Programs"))]
+}
+
+test "the guide asks for programmes a part at a time near the window" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 1000))
+    assert s.page().guide.channels.len() == 100 && guide_pending(s).is_empty()
+    s.load_more()
+    let first = guide_pending(s)
+    assert first.len() == 1 && first[0].1.len() == 100 && first[0].1[0] == "c0" && first[0].1[99] == "c99"
+    let (id, cids, from) = first[0].clone()
+    s.on_reply(id, 200, std.bytes.of_str(guide_body(cids, from)))
+    assert guide_ids(s, "c0").len() == 1 && s.page().guide.shows.len() == 100
+    // The next channels come only when the window nears the end of those there.
+    s.pages[s.top()].list_y = -5000.0
+    s.load_more()
+    assert waiting(s, "/LiveTv/Channels") == 1
+    assert answer(mut s, "startIndex=100&", 200, channels_json(100, 100, 1000)) && s.page().guide.channels.len() == 200
+    // Their programmes wait for the next turn, and then only their own part is asked for.
+    assert guide_pending(s).is_empty()
+    s.load_more()
+    let next = guide_pending(s)
+    assert next.len() == 1 && next[0].1.len() == 100 && next[0].1[0] == "c100" && next[0].1[99] == "c199" && !next[0].1.contains("c0")
+    // Interleaved programmes are grouped by channel, and other parts keep theirs; a channel without one loses it.
+    let (id2, cids2, from2) = next[0].clone()
+    let items: Vec<str> = [guide_one("c100", from2), guide_one("c0", from2).replace("p-c0-", "hijack-"), guide_one("c102", from2), guide_one("c100", from2).replace("\"p-c100-", "\"second-c100-")]
+    let body = list_json(items, 4)
+    s.on_reply(id2, 200, std.bytes.of_str(body))
+    assert guide_ids(s, "c0")[0] == "p-c0-$from"
+    assert guide_ids(s, "c100").len() == 2 && guide_ids(s, "c100")[0] == "p-c100-$from2" && guide_ids(s, "c100")[1] == "second-c100-$from2"
+    assert guide_ids(s, "c102") == ["p-c102-$from2"] && guide_ids(s, "c101").is_empty()
+    assert s.page().guide.shows.len() >= 100
+}
+
+test "a part made fuller and a list begun again ask for their programmes again" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 50, 150)) && s.page().guide.channels.len() == 50
+    s.load_more()
+    let part = guide_pending(s)
+    assert part.len() == 1 && part[0].1.len() == 50
+    let (id, cids, from) = part[0].clone()
+    s.on_reply(id, 200, std.bytes.of_str(guide_body(cids, from)))
+    assert s.page().guide.shows.len() == 50 && guide_ids(s, "c0")[0] == "p-c0-$from"
+    // 50 more channels make the first part 100: it is asked for again with all of them, while what was there stays.
+    s.pages[s.top()].list_y = -2400.0
+    s.load_more()
+    assert answer(mut s, "startIndex=50&", 200, channels_json(50, 50, 150)) && s.page().guide.channels.len() == 100
+    assert guide_ids(s, "c0")[0] == "p-c0-$from" && guide_pending(s).is_empty()
+    s.load_more()
+    let whole = guide_pending(s)
+    assert whole.len() == 1 && whole[0].1.len() == 100 && whole[0].1[0] == "c0" && whole[0].1[99] == "c99"
+    let (id2, cids2, from2) = whole[0].clone()
+    s.on_reply(id2, 200, std.bytes.of_str(guide_body(cids2, from2)))
+    // The last 50 make a second part.
+    s.pages[s.top()].list_y = -5000.0
+    s.load_more()
+    assert answer(mut s, "startIndex=100&", 200, channels_json(100, 50, 150)) && s.page().guide.channels.len() == 150
+    s.load_more()
+    let second = guide_pending(s)
+    assert second.len() == 1 && second[0].1.len() == 50 && second[0].1[0] == "c100"
+    let (id3, cids3, from3) = second[0].clone()
+    s.on_reply(id3, 200, std.bytes.of_str(guide_body(cids3, from3)))
+    assert s.page().guide.shows.len() == 150 && guide_ids(s, "c100")[0] == "p-c100-$from3"
+    // Begun again, the list asks nothing until a turn runs, and old programmes of channels still there stay.
+    act(mut s, .Reload)
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 150)) && s.page().guide.channels.len() == 100
+    assert guide_pending(s).is_empty() && guide_ids(s, "c0")[0] == "p-c0-$from2"
+    s.pages[s.top()].list_y = 0.0
+    s.load_more()
+    let again = guide_pending(s)
+    assert again.len() == 1 && again[0].1.len() == 100 && again[0].1[0] == "c0" && again[0].1[99] == "c99"
+}
+
+test "changing the time asks only for the parts near the window" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 1000))
+    // Load all 1000 channels, as going down the guide does.
+    for start in 1..10u64 {
+        s.load_channels(s.top(), start * 100)
+        assert answer(mut s, "startIndex=${start * 100}&", 200, channels_json(start * 100, 100, 1000))
+    }
+    assert s.page().guide.channels.len() == 1000
+    // Programmes of part 0 and part 5 are there before the time moves.
+    s.pages[s.top()].list_y = 0.0
+    s.load_more()
+    let old0 = guide_pending(s)
+    assert old0.len() == 1 && old0[0].1.len() == 100
+    let (i0, c0, f0) = old0[0].clone()
+    s.on_reply(i0, 200, std.bytes.of_str(guide_body(c0, f0)))
+    s.pages[s.top()].list_y = -30000.0
+    s.load_more()
+    let old5 = guide_pending(s)
+    assert old5.len() == 1 && old5[0].1.len() == 100 && old5[0].1[0] == "c500"
+    let (i5, c5, f5) = old5[0].clone()
+    s.on_reply(i5, 200, std.bytes.of_str(guide_body(c5, f5)))
+    assert guide_ids(s, "c0")[0] == "p-c0-$f0" && guide_ids(s, "c500")[0] == "p-c500-$f5"
+    // At the top, moving the time by half a window asks for part 0 only.
+    s.pages[s.top()].list_y = 0.0
+    s.outbox = []
+    let old_from = s.page().guide.from
+    act(mut s, .GuideTo(old_from + GUIDE_SPAN / 2))
+    let moved = guide_pending(s)
+    assert moved.len() == 1 && moved[0].1.len() == 100 && moved[0].1[0] == "c0" && moved[0].1[99] == "c99" && !moved[0].1.contains("c100")
+    assert moved[0].2 != old_from && guide_ids(s, "c0")[0] == "p-c0-$f0" && guide_ids(s, "c500").is_empty()
+    let (i0n, c0n, f0n) = moved[0].clone()
+    s.on_reply(i0n, 200, std.bytes.of_str(guide_body(c0n, f0n)))
+    assert guide_ids(s, "c0")[0] == "p-c0-$f0n" && guide_ids(s, "c500").is_empty()
+    // Coming near part 5 asks for it at the new time, once.
+    s.pages[s.top()].list_y = -30000.0
+    s.load_more()
+    let new5 = guide_pending(s)
+    assert new5.len() == 1 && new5[0].1.len() == 100 && new5[0].1[0] == "c500" && new5[0].2 == f0n
+    // Near the end, only the last part is asked for.
+    s.pages[s.top()].list_y = -57000.0
+    s.load_more()
+    let last = guide_pending(s)
+    assert last.len() == 2
+    let newest = last[1].clone()
+    assert newest.1.len() == 100 && newest.1[0] == "c900" && newest.1[99] == "c999"
+}
+
+test "a failed part is asked again after another answer or a time change, not every turn" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 200))
+    s.load_more()
+    assert guide_answer_programs(mut s, 200) == 1
+    s.pages[s.top()].list_y = -5000.0
+    s.load_more()
+    assert answer(mut s, "startIndex=100&", 200, channels_json(100, 100, 200)) && s.page().guide.channels.len() == 200
+    // Moving the time asks for both parts the window touches.
+    let at = s.page().guide.from + GUIDE_SPAN / 2
+    act(mut s, .GuideTo(at))
+    let both = guide_pending(s)
+    assert both.len() == 2
+    let a = both[0].clone()
+    let b = both[1].clone()
+    assert a.1.len() == 100 && b.1.len() == 100 && a.1[0] == "c0" && b.1[0] == "c100"
+    // One fails: a toast, and no more requests while only turns pass.
+    s.on_reply(a.0, 500, [])
+    assert s.toasts.len() == 1 && guide_pending(s).len() == 1
+    let sent_before = guide_pending(s).len()
+    for _ in 0..30 { s.load_more() }
+    assert guide_pending(s).len() == sent_before
+    // The other answer comes in well: the failed one is asked for again.
+    s.on_reply(b.0, 200, std.bytes.of_str(guide_body(b.1, b.2)))
+    assert guide_ids(s, "c100").len() == 1
+    s.load_more()
+    let again = guide_pending(s)
+    assert again.len() == 1 && again[0].1.len() == 100 && again[0].1[0] == "c0"
+    s.on_reply(again[0].0, 200, std.bytes.of_str(guide_body(again[0].1, again[0].2)))
+    assert guide_ids(s, "c0").len() == 1 && guide_pending(s).is_empty()
+    // A server that always fails: once per part and time change, not once per turn.
+    s.outbox = []
+    let at2 = s.page().guide.from + GUIDE_SPAN / 2
+    act(mut s, .GuideTo(at2))
+    let asks = guide_pending(s).len()
+    assert asks == 2 && guide_answer_programs(mut s, 500) == 2
+    let before = guide_all_requests(s).len()
+    for _ in 0..30 { s.load_more() }
+    assert guide_all_requests(s).len() == before && guide_pending(s).is_empty()
+}
+
+test "scrolling fast to channel 1000 asks one part at a time and fills the rows in sight" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 1000))
+    for start in 1..10u64 {
+        s.pages[s.top()].list_y = -(s.page().guide.channels.len().to_f32() * 58.0)
+        s.load_more()
+        assert answer(mut s, "startIndex=${start * 100}&", 200, channels_json(start * 100, 100, 1000))
+    }
+    assert s.page().guide.channels.len() == 1000
+    s.pages[s.top()].list_y = -57000.0
+    s.load_more()
+    let all = guide_all_requests(s)
+    assert all.len() == 10
+    for b in all { assert b.channel_ids.len() == 100 }
+    assert guide_answer_programs(mut s, 200) == 10
+    let (first, last) = s.rows(1000, GUIDE_ROW)
+    assert last > first
+    for n in first..last {
+        let cid = s.page().guide.channels[n].id.clone()
+        assert !guide_ids(s, cid).is_empty()
+    }
+}
+
+test "moving the time drops programmes of parts away from the window" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 300))
+    s.load_channels(s.top(), 100)
+    assert answer(mut s, "startIndex=100&", 200, channels_json(100, 100, 300)) && s.page().guide.channels.len() == 200
+    s.pages[s.top()].list_y = 0.0
+    s.load_more()
+    let old0 = guide_pending(s)
+    assert old0.len() == 1 && old0[0].1.len() == 100
+    let (i0, c0, f0) = old0[0].clone()
+    s.on_reply(i0, 200, std.bytes.of_str(guide_body(c0, f0)))
+    s.pages[s.top()].list_y = -5000.0
+    s.load_more()
+    let old1 = guide_pending(s)
+    assert old1.len() == 1 && old1[0].1.len() == 100 && old1[0].1[0] == "c100"
+    let (i1, c1, f1) = old1[0].clone()
+    s.on_reply(i1, 200, std.bytes.of_str(guide_body(c1, f1)))
+    assert guide_ids(s, "c0")[0] == "p-c0-$f0" && guide_ids(s, "c100")[0] == "p-c100-$f1"
+    // The time moves on three times quickly, with no answer in between.
+    s.pages[s.top()].list_y = 0.0
+    s.outbox = []
+    let start = s.page().guide.from
+    let a = start + GUIDE_SPAN / 2
+    let b = a + GUIDE_SPAN / 2
+    let c = b + GUIDE_SPAN / 2
+    act(mut s, .GuideTo(a))
+    act(mut s, .GuideTo(b))
+    act(mut s, .GuideTo(c))
+    // Part 0 is near the window and keeps its old programmes until its answer; part 1 is away and loses them.
+    assert guide_ids(s, "c0")[0] == "p-c0-$f0" && guide_ids(s, "c100").is_empty()
+    let moved = guide_pending(s)
+    assert moved.len() == 3
+    for part in moved { assert part.1.len() == 100 && part.1[0] == "c0" && part.1[99] == "c99" }
+    assert moved[0].2 == a && moved[1].2 == b && moved[2].2 == c
+    // Late answers to the two former times change nothing; the newest fills part 0.
+    s.on_reply(moved[0].0, 200, std.bytes.of_str(guide_body(moved[0].1, moved[0].2)))
+    s.on_reply(moved[1].0, 200, std.bytes.of_str(guide_body(moved[1].1, moved[1].2)))
+    assert guide_ids(s, "c0")[0] == "p-c0-$f0"
+    s.on_reply(moved[2].0, 200, std.bytes.of_str(guide_body(moved[2].1, moved[2].2)))
+    assert guide_ids(s, "c0")[0] == "p-c0-$c" && guide_ids(s, "c100").is_empty()
+    // Scrolled to part 1, it shows nothing of the former time, then its new programmes.
+    s.pages[s.top()].list_y = -5000.0
+    s.load_more()
+    let new1 = guide_pending(s)
+    assert new1.len() == 1 && new1[0].1.len() == 100 && new1[0].1[0] == "c100" && new1[0].2 == c
+    assert guide_ids(s, "c100").is_empty()
+    s.on_reply(new1[0].0, 200, std.bytes.of_str(guide_body(new1[0].1, new1[0].2)))
+    assert guide_ids(s, "c100")[0] == "p-c100-$c" && guide_ids(s, "c0")[0] == "p-c0-$c"
+}
+
+test "a failed answer says nothing when its part moved on or the guide was left" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 200))
+    s.load_channels(s.top(), 100)
+    assert answer(mut s, "startIndex=100&", 200, channels_json(100, 100, 200))
+    s.pages[s.top()].list_y = -5000.0
+    s.load_more()
+    let first = guide_pending(s)
+    assert !first.is_empty()
+    let (id1, _, _) = first[0].clone()
+    // The time moves, so the answer to the former request is of no concern.
+    act(mut s, .GuideTo(s.page().guide.from + GUIDE_SPAN / 2))
+    s.toasts = []
+    s.on_reply(id1, 500, [])
+    assert s.toasts.is_empty()
+    // A failure for the part that waits now says it once.
+    assert answer_newest(mut s, "/LiveTv/Programs", 500, "")
+    assert s.toasts.len() == 1 && s.toasts[0].text == problem(500)
+    // A failure after the guide was left says nothing either.
+    s.toasts = []
+    act(mut s, .GuideTo(s.page().guide.from + GUIDE_SPAN / 2))
+    let left = guide_pending(s)
+    assert !left.is_empty()
+    let last = left[left.len() - 1].clone()
+    act(mut s, .Back)
+    assert s.page().kind != .Grid || s.page().side != "guide"
+    s.on_reply(last.0, 500, [])
+    assert s.toasts.is_empty()
+}
+
+test "recording a programme asks only for the parts near the window" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 200))
+    for start in 1..2u64 {
+        s.load_channels(s.top(), start * 100)
+        assert answer(mut s, "startIndex=${start * 100}&", 200, channels_json(start * 100, 100, 200))
+    }
+    s.pages[s.top()].list_y = 0.0
+    s.outbox = []
+    act(mut s, .Record { id: "prog", series: false })
+    assert answer(mut s, "/LiveTv/Timers/Defaults", 200, "{}")
+    assert answer(mut s, "/LiveTv/Timers", 204, "")
+    let asked = guide_pending(s)
+    assert asked.len() == 1 && asked[0].1.len() == 100 && asked[0].1[0] == "c0" && asked[0].1[99] == "c99"
+    let (id, cids, from) = asked[0].clone()
+    let body = list_json([guide_one("c0", from).replace("\"Type\":\"Program\"", "\"Type\":\"Program\",\"TimerId\":\"t\"")], 1)
+    s.on_reply(id, 200, std.bytes.of_str(body))
+    assert s.page().guide.shows.get_view("c0") is .Some(all) && all[0].timer_id == .Some("t") && all[0].id == "p-c0-$from"
+}
+
+fn guide_seed(cid: str, from: i64) -> u64 {
+    let h = (from % 1000003).to_u64()
+    let bytes = std.bytes.of_str(cid)
+    for b in bytes { h = (h * 131 + b.to_u64()) % 1000003 }
+    h
+}
+
+fn guide_expected(cid: str, from: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    if guide_seed(cid, from) % 13 == 0 { return out }
+    for k in 0..5u64 { out.push("p-$cid-$from-$k") }
+    out
+}
+
+fn guide_programs_json(cid: str, from: i64, k: u64) -> str {
+    let start = from - 900 + k.to_i64() * 2700
+    "{\"Id\":\"p-$cid-$from-$k\",\"Name\":\"Show $k\",\"Type\":\"Program\",\"ChannelId\":\"$cid\",\"StartDate\":\"${iso_time(start)}\",\"EndDate\":\"${iso_time(start + 2700)}\"}"
+}
+
+fn guide_answer(cids: Vec<str>, from: i64) -> str {
+    let items: Vec<str> = []
+    for cid in cids {
+        if guide_seed(cid, from) % 13 != 0 { for k in 0..5u64 { items.push(guide_programs_json(cid, from, k)) } }
+    }
+    let n = items.len()
+    list_json(items, n)
+}
+
+fn guide_channels_to(mut s: State, total: u64) {
+    let guard = 0u64
+    while s.page().guide.channels.len() < total && guard < 40 {
+        guard = guard + 1
+        let have = s.page().guide.channels.len()
+        s.pages[s.top()].list_y = -(have.to_f32() * 58.0)
+        s.load_more()
+        for (id, start) in guide_pending_channels(s) {
+            let left = total - start
+            let n = std.num.min(left, 100)
+            s.on_reply(id, 200, std.bytes.of_str(channels_json(start, n, total)))
+        }
+    }
+    assert s.page().guide.channels.len() == total
+}
+
+test "the guide keeps what the server has through random steps" {
+    let s = guide_signed_in()
+    assert answer(mut s, "/LiveTv/Channels", 200, channels_json(0, 100, 400))
+    let seed: u64 = 20261231
+    for step in 0..2500u64 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let a = (seed / 65536) % 100
+        let guide_top = s.page().kind == .Grid && s.page().side == "guide"
+        if a < 30 && guide_top {
+            let have = s.page().guide.channels.len()
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let row = if have > 0 { (seed / 100) % (have + 1) } else { 0 }
+            s.pages[s.top()].list_y = -(row.to_f32() * 58.0)
+            s.load_more()
+        } else if a < 65 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let programs = guide_pending(s)
+            let channels = guide_pending_channels(s)
+            if !programs.is_empty() && (seed % 3 != 0 || channels.is_empty()) {
+                let at = (seed / 100) % programs.len()
+                let (id, cids, from) = programs[at].clone()
+                let bad = (seed / 10000) % 7 == 0
+                if bad {
+                    s.on_reply(id, 500, [])
+                } else {
+                    s.on_reply(id, 200, std.bytes.of_str(guide_answer(cids, from)))
+                }
+            } else if !channels.is_empty() {
+                let at = (seed / 100) % channels.len()
+                let (id, start) = channels[at]
+                let left = 400 - start
+                let n = std.num.min(left, 100)
+                s.on_reply(id, 200, std.bytes.of_str(channels_json(start, n, 400)))
+            }
+        } else if a < 78 && guide_top {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let deltas: [i64; 4] = [-GUIDE_SPAN / 2, GUIDE_SPAN / 2, GUIDE_SPAN, -GUIDE_SPAN]
+            act(mut s, .GuideTo(s.page().guide.from + deltas[seed / 100 % 4]))
+        } else if a < 90 {
+            if s.page().kind == .Home {
+                act(mut s, .Back)
+            } else if guide_top {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                if seed % 2 == 0 {
+                    act(mut s, .GoHome)
+                } else {
+                    act(mut s, .Back)
+                    act(mut s, .OpenSide { id: "tv", side: "guide" })
+                }
+            }
+        } else if guide_top {
+            s.load_more()
+        }
+        guide_check_parts(s)
+        guide_trim(mut s)
+    }
+    // Back to the guide, with every channel loaded and the time set once more.
+    while s.page().kind != .Grid || s.page().side != "guide" { act(mut s, .Back) }
+    guide_channels_to(mut s, 400)
+    for (id, start) in guide_pending_channels(s) {
+        let n = std.num.min(400 - start, 100)
+        s.on_reply(id, 200, std.bytes.of_str(channels_json(start, n, 400)))
+    }
+    s.pages[s.top()].list_y = -(210.0 * 58.0)
+    let at = s.page().guide.from
+    act(mut s, .GuideTo(at))
+    guide_check_parts(s)
+    // Every answer still under way comes in well, in any order.
+    for _ in 0..10 {
+        for (id, start) in guide_pending_channels(s) {
+            let n = std.num.min(400 - start, 100)
+            s.on_reply(id, 200, std.bytes.of_str(channels_json(start, n, 400)))
+        }
+        for (id, cids, from) in guide_pending(s) { s.on_reply(id, 200, std.bytes.of_str(guide_answer(cids, from))) }
+        s.load_more()
+    }
+    assert guide_pending(s).is_empty() && guide_pending_channels(s).is_empty()
+    let from = s.page().guide.from
+    let (first, last) = s.rows(s.page().guide.channels.len(), GUIDE_ROW)
+    assert last > first
+    for n in first..last {
+        let cid = s.page().guide.channels[n].id.clone()
+        assert guide_ids(s, cid) == guide_expected(cid, from)
+    }
+}

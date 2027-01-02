@@ -8,10 +8,17 @@ namespace bloodfin
 pub const SECOND: u64 = 1000000000
 const PAGE_SIZE: u64 = 100
 const HISTORY: u64 = 40
+/// How many pages that were left are kept, and how many titles of a list in each.
+const KEPT: u64 = 24
+const KEPT_TITLES: u64 = 100
 /// How long quitting waits for the server to hear where playback stopped.
 const LAST_WORDS: u64 = 3 * SECOND
 /// The status of a reply that arrived but can't be read.
 const UNREADABLE: i32 = 0
+
+/// Whether a film is got ready while its title page shows, for whoever never chose otherwise. The one place to change
+/// what a new person gets.
+pub const READY_FIRST: bool = false
 
 /// Settings kept between runs.
 @derive(std.Json, Eq)
@@ -57,6 +64,8 @@ pub struct Prefs {
     passthrough: bool = false
     /// Songs play equally loud.
     same_loudness: bool = true
+    /// A film is got ready while its title page shows, when the server is far away.
+    ready_film: bool = READY_FIRST
 
     /// Shows whose last episode was seen this many days ago leave Next Up; 0 keeps them.
     next_up_days: u64 = 365
@@ -156,6 +165,12 @@ pub enum Menu { None, Libraries, User, Peers, Party, Downloads, Filter, Sort, Da
 pub struct Page {
     /// Replies find the page they belong to by this.
     key: u64 = 0
+    /// How much had changed when it was opened; see `State.changes`.
+    as_of: u64 = 0
+    /// What was known of its title when it was opened, before another page's word about it.
+    known: Item = Item {}
+    /// The questions another page answered, which it still shows; see `State.drop_old`.
+    old: Vec<str> = []
     kind: PageKind = .Home
     /// How far each shelf is scrolled to the right, by its key.
     strips: Map<str, f32> = Map.new()
@@ -206,6 +221,9 @@ pub struct Page {
     main: Item = Item {}
     /// `item` came from its own page and not from a list, so it has people, sources and all.
     full: bool = false
+    /// When the page asked for it, and how long the answer took: how far the server is.
+    asked_at: u64 = 0
+    trip: u64 = 0
     seasons: Vec<Item> = []
     season: str = ""
     /// By the user, who then wants to stay there.
@@ -251,7 +269,7 @@ pub enum Tag {
     Found(u64)
     Spoken(u64)
     Channels(u64)
-    Listings(u64)
+    Listings { page: u64, part: u64 }
     Timers(u64)
     Repeats(u64)
     /// How something is usually recorded.
@@ -266,6 +284,8 @@ pub enum Tag {
     Onward(str)
     /// What was found for a text at one of the places to look.
     Search { text: str, path: str }
+    /// A search at this place that newer text has overtaken. Whatever it finds is dropped.
+    Outrun(str)
     /// Played or favourite was set, by the request to `path`. `before` are the last words that are older; see `back_to_start`.
     Marked { path: str, before: Vec<str>, on: bool }
     Playback(u64)
@@ -335,6 +355,8 @@ pub enum Tag {
     Ignored
     /// Whether the server has started.
     Awake
+    /// Whether it still answers while a film's stream brings nothing.
+    Silent
 }
 
 /// A mark that waits; see `State.send_mark`.
@@ -349,6 +371,10 @@ pub enum Job {
     KeepPrefs
     /// Start the player core if it isn't running and play this.
     Load(Load)
+    /// Ends mpv, but not the player around it: the next `Load` starts a new one.
+    DropPlayer
+    /// Shows what was opened before anyone asked, and has it play as `Load` would have.
+    Unveil(Load)
     Command(Vec<str>)
     Set { name: str, value: str }
     /// Tell the system's media controls what plays and where it stands.
@@ -361,6 +387,8 @@ pub enum Job {
     Copy(str)
     /// Open an address in the browser.
     Visit(str)
+    /// Look which of these are in the Downloads folder already; its token says for whom.
+    LookFor { token: str, all: Vec<Item> }
     /// Save what is there as a file called `name` in the Downloads folder.
     Fetch { id: u64, url: str, token: str, name: str }
     /// Stop it, and drop what is there of it.
@@ -370,7 +398,10 @@ pub enum Job {
     /// The live connection to the server; see `wire.blood`.
     OpenWire { url: str, token: str }
     SendWire(str)
+    PingWire
     CloseWire
+    /// The server is back, so pictures that failed needn't wait to be asked for again.
+    RetryPictures
 }
 
 pub enum Msg {
@@ -462,6 +493,8 @@ pub enum Msg {
     Answer
     Dismiss
     Copy(str)
+    /// The whole log that shows, which is too large to be carried in its button.
+    CopyLog
     /// Copies where another player finds the file of a title.
     CopyAddress(str)
     Visit(str)
@@ -601,11 +634,19 @@ pub struct State {
 
     /// Visited pages; the last one shows. Empty until someone signs in.
     pages: Vec<Page> = []
+    /// Pages that were left, the last one at the end; see `State.recall`.
+    kept: Vec<Page> = []
+    /// Counts what changed: marks, play, deletion, news. A page keeps what it holds only while this hasn't moved.
+    changes: u64 = 0
     views: Vec<Item> = []
     home: Home = Home {}
     search: Search = Search {}
     photos: Photos = Photos {}
     player: Player = Player {}
+    /// The film of the page that shows, opened before anyone asked.
+    ready: Option<Ready> = .None
+    /// The window can't be seen, the line costs, or memory is short: nothing is got ready.
+    holds_back: bool = false
     queue: Queue = Queue {}
     /// The devices to play on, and the one in use instead of this Mac.
     peers: Vec<Peer> = []
@@ -643,6 +684,9 @@ pub struct State {
     held: Vec<Held> = []
     last_id: u64 = 0
     outbox: Vec<Job> = []
+
+    /// Counts what may have changed what shows: messages, answers and turns with news.
+    revision: u64 = 1
 }
 
 pub fn State.new_id(mut s: State) -> u64 {
@@ -681,18 +725,20 @@ pub fn State.tick(mut s: State) -> bool {
     s.tick_party()
     s.tick_remote()
     s.tick_wire()
+    s.tick_ready()
     s.tick_theme()
-    s.tick_photos() || s.toasts.len() != before
+    let woke = s.tick_downloads()
+    s.tick_photos() || woke || s.toasts.len() != before
 }
 
 /// The next moment `tick` has something to do.
 pub fn State.next_tick(s: State) -> Option<u64> {
     let at: Option<u64> = s.search.ask_at
+    for next in [s.ready_tick_at(), s.watch_tick_at()] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
     if s.quit_by is .Some(q) { at = .Some(std.num.min<u64>(at ?? q, q)) }
     if !s.pages.is_empty() && !s.player.fills() && s.page().panel.again_at is .Some(a) { at = .Some(std.num.min<u64>(at ?? a, a)) }
     for t in s.toasts { at = .Some(std.num.min<u64>(at ?? t.until, t.until)) }
-    for next in [s.player.next_tick(s.now), s.remote.next_tick(s.now), s.wire.next_tick(s.player.fills()), s.party_tick_at(), s.photo_tick_at()] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
-    if s.is_fetching() { let soon = s.now + SECOND / 2; at = .Some(std.num.min<u64>(at ?? soon, soon)) }
+    for next in [s.player.next_tick(s.now), s.remote.next_tick(s.now), s.wire.next_tick(s.player.fills()), s.party_tick_at(), s.photo_tick_at(), s.downloads_next_tick()] { if next is .Some(p) { at = .Some(std.num.min<u64>(at ?? p, p)) } }
     at
 }
 
@@ -700,6 +746,7 @@ pub fn State.next_tick(s: State) -> Option<u64> {
 
 /// Everything the pointer and keyboard can do.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    s.revision += 1
     if s.would_lose_changes(msg) { s.ask_to_leave(move msg); return }
     // A choice closes the menu it was made in, but only once it is carried out: that can take what the menu knows.
     let open = if s.title_menu is .Some(m) && msg.is_choice() { m.item.id.clone() } else { "" }
@@ -933,6 +980,7 @@ fn carry_out(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 for m in q.then { update(mut s, filled(m, q.blanks), mut cmds) }
             }
         }
+        .CopyLog => if !s.pages.is_empty() { update(mut s, .Copy(s.page().panel.str("log")), mut cmds) }
         .Copy(text) => {
             s.outbox.push(.Copy(move text))
             s.say("Copied.")

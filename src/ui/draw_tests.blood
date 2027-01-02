@@ -86,6 +86,16 @@ test "a channel on another device can't be wound" {
     }
 }
 
+test "the button to connect spins only for the address being tried" {
+    provide { ui.WindowHost, Native, std.sys.Host } {
+        let spin = ui.key("root").child("sign-in").child("form").child("submit").child("spin")
+        let s = State { form: Form { server: "nas:8096", url: "http://nas:8096", busy: true } }
+        assert placed(s.clone(), 1000.0, 700.0, spin).is_some()
+        s.form.server = "nas:8097"
+        assert placed(move s, 1000.0, 700.0, spin).is_none()
+    }
+}
+
 test "each episode in the menu of the queue has its own name" {
     provide { ui.WindowHost } {
         let s = signed_in()
@@ -103,6 +113,31 @@ test "the heart beside what plays is that of the film, whichever version of it p
         s.player = Player { key: 1, item: Item { id: "b", name: "Song", kind: "Audio" }, started: true, loaded: true, ready: true }
         act(mut s, .ShowPlaying("queue"))
         assert drawn(move s, 1000.0, 700.0).contains("Remove from favorites")
+    }
+}
+
+test "after a turn that leaves a frame to draw, the next one follows at once" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(1)
+        let want = Wants {}
+        assert r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on)
+        let o = Outside {}
+        // All is drawn and nothing is due.
+        assert o.sleep_ms(s, mut r) > 1000
+        // A reply or a message changed the page: the pictures it wants are known once it is drawn.
+        r.invalidate(ui.app.MAIN)
+        assert o.sleep_ms(s, mut r) <= ui.app.ACTIVE_WAIT_MS
+        assert r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on)
+        assert o.sleep_ms(s, mut r) > 1000
+        // A film that plays keeps its own pace, a quarter of a second. Music plays under the pages, and a paused film waits.
+        for (kind, paused, soon) in [("Movie", false, false), ("Movie", true, true), ("Audio", false, true)] {
+            s.player = Player { key: 1, item: Item { id: "i", name: "Title", kind: kind.clone() }, started: true, paused, report_at: 10000000000 }
+            r.invalidate(ui.app.MAIN)
+            assert (o.sleep_ms(s, mut r) <= ui.app.ACTIVE_WAIT_MS) == soon
+        }
     }
 }
 
@@ -316,5 +351,38 @@ test "the page in place of the film says when it waits, and leaves room for the 
         s.player.busy_since = .Some(0)
         assert placed(s.clone(), 760.0, 520.0, page.child("wait")).is_some()
         assert placed(s.clone(), 760.0, 520.0, page.child("back")) is .Some(b) && b.y == calm.y
+    }
+}
+
+test "a pointer that moves on a shelf leaves what the frame wanted" {
+    provide { ui.WindowHost } {
+        let s = signed_in()
+        s.w = 1240.0
+        s.h = 800.0
+        s.home.loaded = true
+        // More than the window holds: such a shelf hears the wheel, so the toolkit draws it to ask about every move.
+        let films: Vec<Item> = []
+        for n in 0..20u64 { if decoded<Item>(std.bytes.of_str(movie_json("$n", ",\"ImageTags\":{\"Primary\":\"t\"}"))) is .Some(i) { films.push(i.clone()) } }
+        s.home.shelves = [Shelf { key: "resume", items: move films }]
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        r.set_idle_wait_ms(1)
+        let want = Wants {}
+        let turn: u64 = 0
+        let wanted: u64 = 0
+        while turn < 10 && r.next(mut s, declare, { _w, s, mut v => draw_frame(s, mut v, mut want) }, on) {
+            turn += 1
+            if turn == 1 { r.invalidate(ui.app.MAIN) }
+            // Onto the first card, which lights up and so is drawn anew.
+            if turn == 3 { point(mut r, ui.engine.EV_MOVE, 100.0, 200.0) }
+            // On within the card, which changes nothing: only a probe follows.
+            if turn == 7 {
+                wanted = want.pictures.len()
+                assert wanted > 0 && !want.pointed.is_empty()
+                point(mut r, ui.engine.EV_MOVE, 104.0, 204.0)
+            }
+            if turn > 7 { assert want.pictures.len() == wanted && !want.pointed.is_empty() }
+        }
+        assert turn == 10
     }
 }

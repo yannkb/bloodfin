@@ -128,6 +128,48 @@ test "only a converted stream, a channel or what the server gets from elsewhere 
     }
 }
 
+/// A song or audiobook of `minutes` minutes.
+fn long_song(id: str, kind: str, minutes: i64) -> Item { Item { id: id.clone(), name: "Song $id", kind: kind.clone(), run_time_ticks: .Some(minutes * 60 * 10000000) } }
+
+/// What the server answers for a file in `container` with one sound track `track`. An empty container is left out.
+fn music_way(item: Item, container: str, track: str) -> Way {
+    let ct = if container.is_empty() { "" } else { "\"Container\":\"$container\"," }
+    let body = "{\"PlaySessionId\":\"ps\",\"MediaSources\":[{\"Id\":\"m\",$ct\"Protocol\":\"File\",\"DefaultAudioStreamIndex\":1,\"MediaStreams\":[$track]}]}"
+    let .Ok(w) = read_way(std.bytes.of_str(body), "http://srv", "tok", item, Choices {}) else { assert false; return Way {} }
+    w
+}
+
+test "a constant-rate MP3 of any length or a long FLAC in its own file may find its place by its tables" {
+    let book = long_song("m", "AudioBook", 300)
+    let song = long_song("m", "Audio", 3)
+    let mp3 = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let flac = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"flac\",\"SampleRate\":44100}"
+    assert song.fast_seek(music_way(song, "mp3", mp3.clone())) && book.fast_seek(music_way(book, "mp3", mp3.clone()))
+    assert book.fast_seek(music_way(book, "MP3", mp3.clone())) && book.fast_seek(music_way(book, "FLAC", flac.clone()))
+    assert book.fast_seek(music_way(book, "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":32000,\"SampleRate\":22050}"))
+    assert book.fast_seek(music_way(book, "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":144000,\"SampleRate\":22050}"))
+    assert book.fast_seek(music_way(book, "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":192000,\"SampleRate\":44100}"))
+    assert book.fast_seek(music_way(book, "flac", flac.clone()))
+    let ten = long_song("m", "Audio", 10)
+    assert ten.fast_seek(music_way(ten, "flac", flac.clone()))
+    for (item, container, track) in [
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":32000,\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":8000,\"SampleRate\":22050}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":144000,\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":192000,\"SampleRate\":22050}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"SampleRate\":44100}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":128000}")
+        (book.clone(), "mp3", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"BitRate\":128000,\"SampleRate\":44100}")
+        (long_song("m", "AudioBook", 9), "flac", flac.clone())
+        (long_song("m", "Audio", 9), "flac", flac.clone())
+        (long_song("m", "Movie", 300), "mp3", mp3.clone())
+        (book.clone(), "mka", mp3.clone())
+        (book.clone(), "m4b", "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"aac\",\"BitRate\":128000,\"SampleRate\":44100}")
+        (book.clone(), "", mp3.clone())
+    ] { assert !item.fast_seek(music_way(item, container, track)) }
+}
+
 test "tracks inside the file are switched by mpv's own numbers, files beside it are added once" {
     let s = playing(0)
     s.outbox = []
@@ -618,6 +660,132 @@ fn next_is_ready() -> State {
     assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && told(s).is_empty()
     assert answer(mut s, "/UserItems/e3/UserData", 200, left_json(200000000))
     s
+}
+
+fn music_answer(id: str, container: str, track: str) -> str {
+    "{\"MediaSources\":[{\"Id\":\"$id\",\"Container\":\"$container\",\"Protocol\":\"File\",\"SupportsDirectPlay\":true,\"DefaultAudioStreamIndex\":1,\"Size\":1000,\"MediaStreams\":[$track]}],\"PlaySessionId\":\"ps\"}"
+}
+
+test "a switched song takes its switch out of the one after it when that may not have it" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    for (first, second, unswitch) in [(cbr.clone(), vbr.clone(), true), (vbr.clone(), cbr.clone(), false), (cbr.clone(), cbr.clone(), false), (vbr.clone(), vbr.clone(), false)] {
+        let s = signed_in()
+        s.play_list([long_song("m", "AudioBook", 300), long_song("n", "AudioBook", 300)], 0, false, .Some(0.0))
+        assert answer(mut s, "/Items/m/PlaybackInfo", 200, music_answer("m", "mp3", first.clone()))
+        let opened = false
+        for j in s.outbox { if j is .Load(l) { opened = l.fast == (first == cbr) && !l.unswitch } }
+        assert opened
+        start_film(mut s, 18000.0)
+        s.outbox = []
+        plays_at(mut s, 17960.0)
+        assert answer(mut s, "/Items/n/PlaybackInfo", 200, music_answer("n", "mp3", second.clone())) && answer(mut s, "/UserItems/n/UserData", 200, left_json(0))
+        let found = false
+        for j in s.outbox { if j is .Load(l) && l.follow { found = l.fast == (second == cbr) && l.unswitch == unswitch } }
+        assert found
+    }
+}
+
+test "a song keeps the switch it was opened with after its length or track changes" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let flac = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"flac\",\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    // Opened as a long FLAC, then the full item says it is only 9 minutes.
+    let s = signed_in()
+    s.play_list([long_song("m", "AudioBook", 300), long_song("n", "AudioBook", 300)], 0, false, .Some(0.0))
+    assert answer(mut s, "/Items/m/PlaybackInfo", 200, music_answer("m", "flac", flac.clone()))
+    let opened = false
+    for j in s.outbox { if j is .Load(l) { opened = l.fast } }
+    assert opened
+    start_film(mut s, 18000.0)
+    s.on_playing("m", std.bytes.of_str("{\"Id\":\"m\",\"Name\":\"Short\",\"Type\":\"AudioBook\",\"RunTimeTicks\":5400000000}"))
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    assert answer(mut s, "/Items/n/PlaybackInfo", 200, music_answer("n", "mp3", vbr.clone())) && answer(mut s, "/UserItems/n/UserData", 200, left_json(0))
+    let found = false
+    for j in s.outbox { if j is .Load(l) && l.follow { found = !l.fast && l.unswitch } }
+    assert found
+    // Opened as a long constant MP3, then another sound track is chosen.
+    let t = signed_in()
+    t.play_list([long_song("m", "AudioBook", 300), long_song("n", "AudioBook", 300)], 0, false, .Some(0.0))
+    assert answer(mut t, "/Items/m/PlaybackInfo", 200, music_answer("m", "mp3", cbr.clone()))
+    opened = false
+    for j in t.outbox { if j is .Load(l) { opened = l.fast } }
+    assert opened
+    start_film(mut t, 18000.0)
+    press(mut t, .Audio(2))
+    t.outbox = []
+    plays_at(mut t, 17960.0)
+    assert answer(mut t, "/Items/n/PlaybackInfo", 200, music_answer("n", "mp3", vbr)) && answer(mut t, "/UserItems/n/UserData", 200, left_json(0))
+    found = false
+    for j in t.outbox { if j is .Load(l) && l.follow { found = !l.fast && l.unswitch } }
+    assert found
+}
+
+test "a follower that changes after the switch was taken out puts nothing back" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    let s = signed_in()
+    s.play_list([long_song("a", "Audio", 300), long_song("b", "Audio", 300), long_song("c", "Audio", 300), long_song("d", "Audio", 300)], 0, false, .Some(0.0))
+    assert answer(mut s, "/Items/a/PlaybackInfo", 200, music_answer("a", "mp3", cbr.clone()))
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    // b, variable, gets the switch taken out of a.
+    assert answer(mut s, "/Items/b/PlaybackInfo", 200, music_answer("b", "mp3", vbr))
+    let unswitched = false
+    for j in s.outbox { if j is .Load(l) && l.follow { unswitched = l.unswitch } }
+    assert unswitched
+    // b is taken out of the list: c, constant, comes next. Its Load asks for the switch, but nothing is put into a.
+    s.dequeue(1)
+    assert s.player.ahead.is_none()
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    assert waiting(s, "/Items/c/PlaybackInfo") == 1 && answer(mut s, "/Items/c/PlaybackInfo", 200, music_answer("c", "mp3", cbr.clone()))
+    let c_load = false
+    for j in s.outbox {
+        if j is .Load(l) && l.follow { c_load = l.fast && !l.unswitch }
+    }
+    assert c_load
+    // a ends; c was opened early behind a, but its own options hold the switch, so d, variable, has it taken out.
+    s.outbox = []
+    s.on_news(.Ended { reason: .Finished, message: "", at: 17999.99 })
+    assert s.player.item.id == "c" && s.player.fast
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    assert waiting(s, "/Items/d/PlaybackInfo") == 1 && answer(mut s, "/Items/d/PlaybackInfo", 200, music_answer("d", "mp3", vbr))
+    let nothing = false
+    for j in s.outbox { if j is .Load(l) && l.follow { nothing = !l.fast && l.unswitch } }
+    assert nothing
+}
+
+test "a constant song behind a variable one holds the switch for the next" {
+    let cbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":64000,\"SampleRate\":44100}"
+    let vbr = "{\"Index\":1,\"Type\":\"Audio\",\"Codec\":\"mp3\",\"BitRate\":26500,\"SampleRate\":44100}"
+    let s = signed_in()
+    s.play_list([long_song("v1", "Audio", 300), long_song("c", "Audio", 300), long_song("v2", "Audio", 300)], 0, false, .Some(0.0))
+    assert answer(mut s, "/Items/v1/PlaybackInfo", 200, music_answer("v1", "mp3", vbr.clone()))
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    // c, constant, follows v1: its options ask for the switch, so none is taken out.
+    assert answer(mut s, "/Items/c/PlaybackInfo", 200, music_answer("c", "mp3", cbr.clone()))
+    let c_load = false
+    for j in s.outbox { if j is .Load(l) && l.follow { c_load = l.fast && !l.unswitch } }
+    assert c_load
+    // v1 ends; c plays with its own options, which hold the switch.
+    s.outbox = []
+    s.on_news(.Ended { reason: .Finished, message: "", at: 17999.99 })
+    assert s.player.item.id == "c" && s.player.fast
+    start_film(mut s, 18000.0)
+    s.outbox = []
+    plays_at(mut s, 17960.0)
+    // v2, variable, follows c: the switch is taken out of c first.
+    assert waiting(s, "/Items/v2/PlaybackInfo") == 1 && answer(mut s, "/Items/v2/PlaybackInfo", 200, music_answer("v2", "mp3", vbr))
+    let v2 = false
+    for j in s.outbox { if j is .Load(l) && l.follow { v2 = !l.fast && l.unswitch } }
+    assert v2
 }
 
 test "the next episode is opened early and follows by itself" {
@@ -1191,4 +1359,364 @@ test "the next episode plays on in the small window" {
     assert !s.player.started
     s.look_small(true, true, true)
     assert s.small == .On && s.player.layered
+}
+
+/// Half seconds go by, mpv having seen the file come in at `flow` bytes a second all along.
+fn waits(mut s: State, seconds: u64, flow: f64 = 1000.0) {
+    for _ in 0..seconds * 2 {
+        s.now += SECOND / 2
+        s.on_clock(42.0, NOWHERE, flow)
+        let _ = s.tick()
+    }
+}
+
+/// A film that plays, and stands still waiting for more.
+fn standing() -> State {
+    let s = playing(0)
+    s.outbox = []
+    s.on_clock(42.0, NOWHERE, 1000.0)
+    stands_still(mut s)
+    s
+}
+
+fn stands_still(mut s: State) { s.on_news(.Flag { name: "paused-for-cache", value: true }) }
+
+fn questions(s: State) -> u64 { waiting(s, "/System/Info/Public") }
+
+fn replies(mut s: State, status: i32) -> bool { answer(mut s, "/System/Info/Public", status, "{}") }
+
+/// How often the stream was opened anew.
+fn drops(s: State) -> u64 { [x.clone() for x in told(s) if x == "drop"].len() }
+
+test "a silent stream is opened anew where it stands once the server answers beside it" {
+    let s = playing(0)
+    press(mut s, .Speed(1.5))
+    press(mut s, .SubtitleDelay(0.5))
+    hear_reports(mut s)
+    s.outbox = []
+    s.on_clock(42.0, NOWHERE, 1000.0)
+    stands_still(mut s)
+    waits(mut s, 19)
+    assert questions(s) == 0
+    waits(mut s, 2)
+    assert questions(s) == 1 && drops(s) == 0
+    assert replies(mut s, 200)
+    // The same stream of the same playback, without asking the server about the film.
+    let all = told(s)
+    assert drops(s) == 1 && all.len() == 2 && all[1] == "load http://srv/Videos/m/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag&ApiKey=tok start=42.000 aid=1 sid=1"
+    // Only the progress of the same playback was told meanwhile.
+    assert waiting(s, "/PlaybackInfo") == 0 && waiting(s, "/Sessions/Playing/Stopped") == 0
+    assert s.player.is_busy() && s.player.speed == 1.5 && s.player.subtitle_delay == 0.5
+    // It stands where it was until the new one is there, and says nothing of the old one.
+    plays_at(mut s, 0.0)
+    assert s.player.position == 42.0
+    hear_reports(mut s)
+    s.on_news(.Loaded)
+    s.on_news(.Restarted)
+    assert !s.player.is_busy() && waiting(s, "/Sessions/Playing") == 0
+}
+
+test "a question that got no answer is asked once more at once, then waited on" {
+    let s = standing()
+    waits(mut s, 21)
+    assert questions(s) == 1
+    assert replies(mut s, -1001) && questions(s) == 1 && drops(s) == 0
+    assert replies(mut s, 200) && drops(s) == 1
+    // Twice no answer: nothing for 20 s. An answer with an error too, even the first time.
+    let t = standing()
+    waits(mut t, 21)
+    assert replies(mut t, -1000) && questions(t) == 1
+    assert replies(mut t, -1004) && questions(t) == 0
+    waits(mut t, 19)
+    assert questions(t) == 0
+    waits(mut t, 2)
+    assert questions(t) == 1 && replies(mut t, 503) && drops(t) == 0 && questions(t) == 0
+    waits(mut t, 19)
+    assert questions(t) == 0
+    waits(mut t, 2)
+    assert questions(t) == 1 && replies(mut t, 200) && drops(t) == 1
+}
+
+test "a line that is gone has nothing opened anew, and is asked again and again" {
+    let s = standing()
+    let n: u64 = 0
+    let since: u64 = 0
+    // Two hours, looked at every half second. Every question gets its time limit of 5 s and no answer.
+    for _ in 0..14400 {
+        s.now += SECOND / 2
+        s.on_clock(42.0, NOWHERE, 1000.0)
+        let _ = s.tick()
+        if questions(s) > 0 && since == 0 { since = s.now }
+        if since != 0 && s.now >= since + 5 * SECOND { assert replies(mut s, -1001); n += 1; since = 0 }
+    }
+    // No answer costs two time limits of 5 s, then a wait of 20 s: never more than 2 in 30 s.
+    assert drops(s) == 0 && n >= 450 && n <= 480
+    since = 0
+    for _ in 0..120 {
+        s.now += SECOND / 2
+        s.on_clock(42.0, NOWHERE, 1000.0)
+        let _ = s.tick()
+        if questions(s) > 0 { assert replies(mut s, 200); since += 1 }
+    }
+    assert drops(s) == 1 && since == 1
+}
+
+test "what is slow, paused, unknown or whole is left alone" {
+    let s = standing()
+    // Something comes, however little.
+    for n in 0..30 { waits(mut s, 8, 1001.0 + n.to_f64()) }
+    s.on_news(.Flag { name: "pause", value: true })
+    waits(mut s, 200)
+    s.on_news(.Flag { name: "pause", value: false })
+    s.on_news(.Flag { name: "paused-for-cache", value: false })
+    waits(mut s, 200)
+    // It stands, and more can be played every few seconds, though the speed reads the same.
+    stands_still(mut s)
+    for n in 0..480 {
+        s.now += SECOND / 2
+        s.on_clock(42.0, 43.0 + (n / 16).to_f64(), 1000.0)
+        let _ = s.tick()
+    }
+    assert questions(s) == 0
+    // mpv doesn't say how fast it comes in.
+    waits(mut s, 200, NOWHERE)
+    assert questions(s) == 0 && drops(s) == 0
+}
+
+test "music, a converted film and one that may be a list go as mpv takes them" {
+    let s = standing()
+    s.player.way.transcoding = true
+    waits(mut s, 200)
+    s.player.way.transcoding = false
+    s.player.way.source.protocol = "Http"
+    waits(mut s, 200)
+    s.player.way.source.protocol = "File"
+    s.player.item.kind = "Audio"
+    waits(mut s, 200)
+    assert questions(s) == 0 && drops(s) == 0
+}
+
+test "an answer that comes too late opens nothing" {
+    // A byte came.
+    let s = standing()
+    waits(mut s, 21)
+    waits(mut s, 1, 2000.0)
+    assert replies(mut s, 200) && drops(s) == 0
+    // Paused.
+    let t = standing()
+    waits(mut t, 21)
+    t.on_news(.Flag { name: "pause", value: true })
+    assert replies(mut t, 200) && drops(t) == 0
+    // Stopped: the server hears where the film was left.
+    let u = standing()
+    waits(mut u, 21)
+    hear_reports(mut u)
+    press(mut u, .Stop)
+    assert sent(u, "/Sessions/Playing/Stopped").contains("\"PositionTicks\":420000000")
+    assert replies(mut u, 200) && drops(u) == 0 && !u.player.is_open()
+}
+
+test "a stop, a pause or a jump right after a stream was opened anew keeps the place" {
+    let s = standing()
+    hear_reports(mut s)
+    waits(mut s, 21)
+    assert replies(mut s, 200) && drops(s) == 1
+    hear_reports(mut s)
+    press(mut s, .Stop)
+    let said = sent(s, "/Sessions/Playing/Stopped")
+    assert said.contains("\"PositionTicks\":420000000") && said.contains("\"PlaySessionId\":\"ps\"")
+    let t = standing()
+    waits(mut t, 21)
+    assert replies(mut t, 200)
+    press(mut t, .Toggle)
+    // The new mpv is told after what it is to open, and then says so.
+    assert told(t)[told(t).len() - 1] == "pause=yes"
+    t.on_news(.Flag { name: "pause", value: true })
+    press(mut t, .SeekTo(3000.0))
+    t.on_news(.Loaded)
+    t.on_news(.Restarted)
+    assert t.player.paused && t.player.position == 42.0
+    let u = standing()
+    press(mut u, .SeekTo(3000.0))
+    u.on_news(.Flag { name: "seeking", value: true })
+    for _ in 0..42 {
+        u.now += SECOND / 2
+        u.on_clock(3000.0, NOWHERE, 1000.0)
+        let _ = u.tick()
+    }
+    assert replies(mut u, 200) && told(u).any(|x| x.contains("start=3000.000"))
+}
+
+/// The film plays for `seconds` from `from`.
+fn film_plays(mut s: State, from: f64, seconds: u64) {
+    for n in 0..seconds * 2 + 1 {
+        s.now += SECOND / 2
+        s.on_clock(from + n.to_f64() / 2.0, NOWHERE, 2000.0)
+        let _ = s.tick()
+    }
+}
+
+test "a stream opened anew has its sound filter, tracks and second subtitle again" {
+    let s = playing(0)
+    press(mut s, .ClearVoices(true))
+    s.on_news(sound_tracks("6"))
+    press(mut s, .Second(0))
+    s.outbox = []
+    s.on_clock(42.0, NOWHERE, 1000.0)
+    stands_still(mut s)
+    waits(mut s, 21)
+    assert replies(mut s, 200)
+    assert told(s).any(|x| x.ends_with("aid=1 sid=1"))
+    s.outbox = []
+    s.on_news(.Loaded)
+    assert was_told(s, "sub-add http://srv/sub/0.srt auto")
+    s.outbox = []
+    s.on_news(sound_tracks("6"))
+    assert was_told(s, "af=$VOICES")
+    s.on_news(.Text { name: "track-list", value: "[{\"id\":2,\"type\":\"sub\",\"external\":true,\"external-filename\":\"http://srv/sub/0.srt\"}]" })
+    assert was_told(s, "secondary-sid=2")
+}
+
+test "a pause clicked before the answer comes is not lost" {
+    let s = standing()
+    waits(mut s, 21)
+    assert questions(s) == 1
+    press(mut s, .Toggle)
+    assert replies(mut s, 200)
+    s.on_news(.Flag { name: "pause", value: true })
+    assert drops(s) == 0 && !was_told(s, "load") && s.player.paused && s.player.position == 42.0
+    // Playing again, the silence begins anew.
+    press(mut s, .Toggle)
+    s.on_news(.Flag { name: "pause", value: false })
+    waits(mut s, 19)
+    assert questions(s) == 0
+    waits(mut s, 2)
+    assert questions(s) == 1 && replies(mut s, 200) && drops(s) == 1
+}
+
+test "a title handed to mpv early is got ready again when the stream is opened anew" {
+    let s = next_is_ready()
+    s.outbox = []
+    s.on_clock(1760.0, NOWHERE, 1000.0)
+    stands_still(mut s)
+    for _ in 0..42 {
+        s.now += SECOND / 2
+        s.on_clock(1760.0, NOWHERE, 1000.0)
+        let _ = s.tick()
+    }
+    hear_reports(mut s)
+    assert questions(s) == 1 && replies(mut s, 200)
+    // The new mpv gets the same stream; the next title is not kept from the old one.
+    assert drops(s) == 1 && told(s).any(|x| x.contains("start=1760.000")) && s.player.ahead.is_none()
+    hear_reports(mut s)
+    s.outbox = []
+    s.on_news(.Loaded)
+    s.on_news(.Restarted)
+    plays_at(mut s, 1760.2)
+    assert waiting(s, "/Items/e3/PlaybackInfo") == 1 && waiting(s, "/UserItems/e3/UserData") == 1
+    assert answer(mut s, "/Items/e3/PlaybackInfo", 200, FILE) && answer(mut s, "/UserItems/e3/UserData", 200, left_json(200000000))
+    assert std.text.join(told(s), "\n").contains("follow ")
+    s.outbox = []
+    s.on_news(.Ended { reason: .Finished, message: "", at: 1799.99 })
+    assert s.player.item.id == "e3" && s.player.position == 20.0 && s.player.opened && waiting(s, "/PlaybackInfo") == 0
+    s.on_news(.Opening)
+    start_film(mut s, 1800.0)
+    assert s.player.started && sent(s, "/Sessions/Playing").contains("\"ItemId\":\"e3\"")
+}
+
+test "a stream is opened anew three times at most, waiting twice as long each time" {
+    let s = standing()
+    let after: Vec<u64> = []
+    let since = s.now
+    // Two hours, looked at every half second.
+    for _ in 0..14400 {
+        s.now += SECOND / 2
+        s.on_clock(42.0, NOWHERE, 1000.0)
+        let _ = s.tick()
+        s.outbox = [j.clone() for j in s.outbox if !(j is .DropPlayer)]
+        if replies(mut s, 200) {
+            after.push((s.now - since) / SECOND)
+            since = s.now
+            s.on_news(.Loaded)
+            stands_still(mut s)
+        }
+    }
+    assert after == [20, 40, 80] && s.player.error.is_empty()
+    // Once it has played for a while, it has them all again: not after a little, nor by a jump.
+    s.on_news(.Flag { name: "paused-for-cache", value: false })
+    film_plays(mut s, 42.0, 100)
+    s.on_clock(3000.0, NOWHERE, 2000.0)
+    stands_still(mut s)
+    waits(mut s, 200, 2000.0)
+    assert questions(s) == 0
+    s.on_news(.Flag { name: "paused-for-cache", value: false })
+    film_plays(mut s, 3000.0, 100)
+    stands_still(mut s)
+    waits(mut s, 21, 2000.0)
+    assert questions(s) == 1
+}
+
+test "a stream that can't be opened anew has the server asked again" {
+    let s = standing()
+    waits(mut s, 21)
+    assert replies(mut s, 200)
+    s.outbox = []
+    s.on_news(.Ended { reason: .Failed, message: "loading failed", at: NOWHERE })
+    assert s.player.error.is_empty() && sent(s, "/PlaybackInfo").contains("\"StartTimeTicks\":420000000")
+    assert answer(mut s, "/PlaybackInfo", -1004, "")
+    assert s.player.error.contains("accepting connections") && s.player.position == 42.0
+}
+
+/// All that would leave the app, and where the film is.
+fn all_it_does(mut s: State) -> str {
+    let out = told(s)
+    for j in s.outbox { if j is .Http { url, request, .. } { out.push("${request.method} $url ${request.body}") } }
+    s.outbox = []
+    "${std.text.join(out, "\n")} at ${decimal(s.player.position)} ${s.player.paused} ${s.player.is_busy()}"
+}
+
+test "a line that never falls silent gives the same jobs and reports as no watch at all" {
+    let a = playing(0)
+    let b = playing(0)
+    a.outbox = []
+    b.outbox = []
+    let seed: u64 = 1
+    let read = 0.0
+    let at = 0.0
+    for step in 0..4000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let op = seed / 65536 % 12
+        // Only one of the two can tell how far mpv has read: the other has nothing to watch.
+        for watched in [true, false] {
+            let half: u64 = 0
+            while half < (if op == 0 { 120 } else { 1 }) {
+                half += 1
+                let bytes = if watched { read + half.to_f64() } else { NOWHERE }
+                if watched { tried(mut a, op, at + step.to_f64() / 10.0, bytes, half) } else { tried(mut b, op, at + step.to_f64() / 10.0, bytes, half) }
+            }
+        }
+        read += 200.0
+        assert all_it_does(mut a) == all_it_does(mut b)
+    }
+}
+
+/// One order or one piece of news, and half a second of playing.
+fn tried(mut s: State, op: u64, at: f64, read: f64, half: u64) {
+    if half == 1 {
+        match op {
+            1 => stands_still(mut s)
+            2 => s.on_news(.Flag { name: "paused-for-cache", value: false })
+            3 => s.on_news(.Flag { name: "seeking", value: true })
+            4 => s.on_news(.Flag { name: "seeking", value: false })
+            5 => press(mut s, .Toggle)
+            6 => s.on_news(.Flag { name: "pause", value: true })
+            7 => s.on_news(.Flag { name: "pause", value: false })
+            8 => press(mut s, .SeekTo(at + 100.0))
+            9 => hear_reports(mut s)
+            _ => {}
+        }
+    }
+    s.now += SECOND / 2
+    s.on_clock(at, NOWHERE, read)
+    let _ = s.tick()
 }

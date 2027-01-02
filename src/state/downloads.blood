@@ -4,6 +4,14 @@ namespace bloodfin
 @derive(Copy, Eq, Show)
 pub enum Loading { Waiting, Running, Done, Failed }
 
+/// How long it waits before trying again after the line broke off: 2, 4, 8 ... 30 seconds at most.
+const WAIT_FIRST: u64 = 2 * SECOND
+const WAIT_MOST: u64 = 30 * SECOND
+/// Tries in a row without a new byte, while the server answers for the rest, before it is marked failed.
+const DRY_MOST: u64 = 3
+/// How long a download keeps the Mac awake without a byte.
+const AWAKE_MOST: u64 = 10 * 60 * SECOND
+
 pub struct Download {
     /// Its request; also what the list knows it by.
     id: u64
@@ -21,6 +29,14 @@ pub struct Download {
     why: str = ""
     /// It is to be opened when it is there.
     open: bool = false
+    /// When it is tried again after the line broke off, and what came of it.
+    try_at: Option<u64> = .None
+    /// Failures in a row since its last byte, and those while the server answered for the rest.
+    tries: u64 = 0
+    dry: u64 = 0
+    /// Most bytes of it that came so far, and when the last byte came or it last started without one.
+    most: f64 = 0.0
+    byte_at: u64 = 0
 }
 
 /// Fetches the file of a title.
@@ -45,6 +61,34 @@ fn State.fetch_file(mut s: State, i: Item, open: bool) {
     let id = s.new_id()
     s.downloads.push(Download { id, item: i.clone(), name: file_name(i), url: "${s.base()}/Items/${i.id}/Download", token: s.token(), open })
     s.next_download()
+}
+
+/// The size of the file a download of it gives: the source that is the title itself, not another version.
+pub fn own_size(i: Item) -> i64 {
+    for m in i.media_sources { if m.id == i.id { return m.size ?? 0 } }
+    0
+}
+
+/// What was looked for is in the folder already, or not: downloads the rest.
+fn State.on_looked(mut s: State, move all: Vec<Item>, there: Vec<str>, token: str) {
+    // Signed out or another account since it was asked.
+    if s.session is .None || token != s.token() { return }
+    s.download_all(move all, there, true)
+}
+
+/// Downloads the files of these titles, those that are there already left out.
+fn State.download_all(mut s: State, move all: Vec<Item>, there: Vec<str>, looked: bool) {
+    let here: Set<str> = Set.new()
+    for id in there { here.insert(id.clone()) }
+    // Where the folder was looked into, only what it holds counts for a title of known size, not what came before.
+    let new = [i.clone() for i in all if if looked && own_size(i) > 0 { !here.contains(i.id) } else { !s.has_file(i.id) }]
+    // Those that came before stay as they are, unless all of them did and nothing was looked for.
+    let list = if new.is_empty() && !looked { all.clone() } else { new }
+    for i in list { s.fetch_file(i, false) }
+    let rest = all.len() - list.len()
+    s.say(if list.is_empty() && !all.is_empty() { "All ${all.len()} files are already there" } else {
+        "${if list.len() == 1 { "Downloading “${list[0].name}”" } else { "Downloading ${list.len()} files" }}${if rest == 0 { "" } else if rest == 1 { "; one other is there already" } else { "; $rest others are there already" }}"
+    })
 }
 
 /// Whether the file of this title has come.
@@ -107,33 +151,93 @@ fn State.lost_file(mut s: State, path: str) {
 /// Starts the next one when none is under way.
 fn State.next_download(mut s: State) {
     for d in s.downloads { if d.how == .Running { return } }
+    // One that waits for the connection holds the place: when its time comes it goes on, and nothing else goes first.
     for n in 0..s.downloads.len() {
-        if s.downloads[n].how != .Waiting { continue }
-        s.downloads[n].how = .Running
-        let d = s.downloads[n].clone()
-        let id = d.id
-        s.tags.insert(id, .Fetched)
-        s.outbox.push(.Fetch { id, url: d.url.clone(), token: d.token.clone(), name: d.name.clone() })
-        return
+        if s.downloads[n].how == .Waiting && s.downloads[n].try_at is .Some(at) {
+            if at <= s.now { s.start_download(n) }
+            return
+        }
+    }
+    for n in 0..s.downloads.len() {
+        if s.downloads[n].how == .Waiting { s.start_download(n); return }
     }
 }
 
+/// Starts one that waits, from where it broke off when it was tried before.
+fn State.start_download(mut s: State, n: u64) {
+    let retry = s.downloads[n].try_at.is_some()
+    s.downloads[n].how = .Running
+    s.downloads[n].try_at = .None
+    if !retry { s.downloads[n].byte_at = s.now }
+    let d = s.downloads[n].clone()
+    let id = d.id
+    s.tags.insert(id, .Fetched)
+    s.outbox.push(.Fetch { id, url: d.url.clone(), token: d.token.clone(), name: d.name.clone() })
+}
+
+/// Starts the one that waited for the connection, once its wait is over.
+fn State.tick_downloads(mut s: State) -> bool {
+    for d in s.downloads {
+        if d.how == .Running { return false }
+        if d.how == .Waiting && d.try_at is .Some(at) && at <= s.now { s.next_download(); return true }
+    }
+    false
+}
+
+/// Whether a download broke off because of the line rather than because of the server's or the disk's word.
+fn line_problem(status: i32) -> bool {
+    match status {
+        -1001 | -1003 | -1004 | -1005 | -1006 | -1009 | -1200 | 502 | 503 | 504 => true
+        _ => false
+    }
+}
+
+/// How long to wait before the next try after `tries` failures in a row.
+fn wait_after(tries: u64) -> u64 {
+    let n = if tries == 0 { 0 } else { tries - 1 }
+    std.num.min<u64>(WAIT_FIRST << std.num.min<u64>(n, 4), WAIT_MOST)
+}
+
 /// A download ended. `said` is the size of the file and where it lies, unless there is a reason `why` there is none.
-fn State.on_fetched(mut s: State, id: u64, why: str, said: str) {
+fn State.on_fetched(mut s: State, id: u64, status: i32, why: str, said: str) {
     for n in 0..s.downloads.len() {
         if s.downloads[n].id != id { continue }
-        s.downloads[n].how = if why.is_empty() { .Done } else { .Failed }
-        s.downloads[n].why = why.clone()
-        if (try said.split_once("\n")) is .Ok(x) {
-            let size = (try std.num.parse_f64(x.before)).ok() ?? 0.0
-            s.downloads[n].all = size
-            s.downloads[n].done = size
-            s.downloads[n].path = x.after.clone()
-        }
         let d = s.downloads[n].clone()
-        if !why.is_empty() { s.toast("“${d.item.name}” couldn't be downloaded. $why") }
-        else if d.open { s.open_file(d.path) }
-        else { s.fetched.push(d.item.name.clone()) }
+        if !why.is_empty() && line_problem(status) {
+            let tries = d.tries + 1
+            // A proxy that fails this one file while the server answers for the rest, or a line whose live
+            // connection never came up, mustn't hold the list for good.
+            let dry = d.dry + (if s.wire.up || !s.wire.ever_up { 1 } else { 0 })
+            s.downloads[n].tries = tries
+            s.downloads[n].dry = dry
+            s.downloads[n].why = why.clone()
+            // The server answers for the rest, but this file took no new byte: it won't come at all.
+            if dry >= DRY_MOST {
+                s.downloads[n].how = .Failed
+                s.downloads[n].try_at = .None
+                s.toast("“${d.item.name}” couldn't be downloaded. $why")
+            } else {
+                if tries == 1 && !s.wire.up { s.toast("“${d.item.name}” is waiting for the connection.") }
+                s.downloads[n].how = .Waiting
+                s.downloads[n].try_at = .Some(s.now + wait_after(tries))
+            }
+        } else {
+            s.downloads[n].how = if why.is_empty() { .Done } else { .Failed }
+            s.downloads[n].why = why.clone()
+            s.downloads[n].try_at = .None
+            s.downloads[n].tries = 0
+            s.downloads[n].dry = 0
+            if (try said.split_once("\n")) is .Ok(x) {
+                let size = (try std.num.parse_f64(x.before)).ok() ?? 0.0
+                s.downloads[n].all = size
+                s.downloads[n].done = size
+                s.downloads[n].path = x.after.clone()
+            }
+            let d = s.downloads[n].clone()
+            if !why.is_empty() { s.toast("“${d.item.name}” couldn't be downloaded. $why") }
+            else if d.open { s.open_file(d.path) }
+            else { s.fetched.push(d.item.name.clone()) }
+        }
     }
     s.tell_fetched()
     s.next_download()
@@ -156,20 +260,27 @@ fn State.drop_download(mut s: State, id: u64) {
     s.next_download()
 }
 
-/// Tries one again that failed. It goes on where it broke off.
+/// Tries one again that failed, or starts at once one that waits for the connection. It goes on where it broke off.
 fn State.again_download(mut s: State, id: u64) {
     let (base, token) = (s.base(), s.token())
     for n in 0..s.downloads.len() {
         let d = s.downloads[n].clone()
-        if d.id != id || d.how != .Failed { continue }
+        let waited = d.how == .Waiting && d.try_at.is_some()
+        if d.id != id || !(d.how == .Failed || waited) { continue }
         d.how = .Waiting
         d.why = ""
+        // One that was waiting keeps its place in front, without the rest of the wait.
+        if waited { d.try_at = .Some(s.now) } else { d.try_at = .None }
+        d.tries = 0
+        d.dry = 0
+        d.byte_at = s.now
         // Whoever signed in anew has another token, and with that it can only start over.
         if d.url.starts_with("$base/") && d.token != token {
             s.outbox.push(.Forget(id))
             d.id = s.new_id()
             d.token = token.clone()
             d.done = 0.0
+            d.most = 0.0
         }
         s.downloads[n] = move d
     }
@@ -182,24 +293,42 @@ fn State.may_download(s: State, i: Item) -> bool { i.can_download == .Some(true)
 /// What the list says about one: how far it is, how large it was, or what went wrong.
 pub fn Download.detail(d: Download) -> str {
     match d.how {
-        .Waiting => "Waiting"
+        .Waiting => if d.try_at.is_some() { "Waiting for the connection" } else { "Waiting" }
         .Running => if d.all > 0.0 { "${size_text(d.done.to_i64())} of ${size_text(d.all.to_i64())}" } else if d.done > 0.0 { size_text(d.done.to_i64()) } else { "Starting" }
         .Done => if d.all > 0.0 { size_text(d.all.to_i64()) } else { "Done" }
         .Failed => d.why.clone()
     }
 }
 
-/// Whether one is under way.
+/// Whether one is under way, or waits for the line, and got a byte in the last ten minutes: then the Mac stays awake.
 fn State.is_fetching(s: State) -> bool {
-    for d in s.downloads { if d.how == .Running { return true } }
+    for d in s.downloads { if (d.how == .Running || d.try_at.is_some()) && s.now < d.byte_at + AWAKE_MOST { return true } }
     false
+}
+
+/// When the loop has news from downloads: progress while one runs, or the next try of one that waits for the line.
+fn State.downloads_next_tick(s: State) -> Option<u64> {
+    let at: Option<u64> = .None
+    for d in s.downloads {
+        if d.how == .Running { let soon = s.now + SECOND / 2; at = .Some(std.num.min<u64>(at ?? soon, soon)) }
+        if d.how == .Waiting && d.try_at is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
+    }
+    at
 }
 
 /// Takes over how far one has come. True when that changes what shows.
 fn State.on_far(mut s: State, id: u64, done: f64, all: f64) -> bool {
+    let at = s.now
     for d in mut s.downloads {
         if d.id != id { continue }
         let (was, now) = (d.percent(), part_of(done, all))
+        if done > d.done { d.byte_at = at }
+        // A new byte gives the tries back.
+        if done > d.most {
+            d.most = done
+            d.tries = 0
+            d.dry = 0
+        }
         d.done = done
         d.all = all
         return was != now

@@ -21,6 +21,7 @@
 @end
 
 static NSURLSession *api, *pictures;
+static NSCache<NSURL *, NSData *> *kept;                          // sheets of previews, as they came
 static NSMutableArray<JfReply *> *replies;                        // finished, oldest first
 static NSMutableDictionary<NSNumber *, NSURLSessionTask *> *live; // by request id
 static JfReply *current;                                          // between `next` and `take`
@@ -138,6 +139,9 @@ static void setup(void) {
         pictures = [NSURLSession sessionWithConfiguration:c];
         replies = [NSMutableArray array];
         live = [NSMutableDictionary dictionary];
+        kept = [NSCache new];
+        // A film of three hours has about 20 MB of them.
+        kept.totalCostLimit = 32 << 20;
         files = [JfDownload new];
         files.to = [NSMutableDictionary dictionary];
         files.far = [NSMutableDictionary dictionary];
@@ -248,6 +252,15 @@ static NSData *decoded(NSData *data, bool whole, uint32_t *w, uint32_t *h) {
     return out;
 }
 
+// An answer that can't be shown mustn't stay where nothing asks about it again.
+static void forget(uint64_t ident) {
+    NSURLSessionTask *t;
+    @synchronized(replies) { t = live[@(ident)]; }
+    if (t.originalRequest.cachePolicy != NSURLRequestReturnCacheDataElseLoad) return;
+    [pictures.configuration.URLCache removeCachedResponseForRequest:t.originalRequest];
+    [pictures.configuration.URLCache removeCachedResponseForRequest:t.currentRequest]; // after a redirect
+}
+
 static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
     if (!r) { finish(ident, (int32_t)NSURLErrorBadURL, nil, 0, 0); return; }
     // The cache keeps a request's headers beside its picture, in clear.
@@ -258,8 +271,8 @@ static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
             return;
         }
         int32_t status = (int32_t)((NSHTTPURLResponse *)resp).statusCode;
-        if (err) finish_error(ident, err);
-        else if (status < 200 || status >= 300) finish(ident, status, nil, 0, 0);
+        if (err) { forget(ident); finish_error(ident, err); } // nothing was kept, or a redirect that leads nowhere
+        else if (status < 200 || status >= 300) { forget(ident); finish(ident, status, nil, 0, 0); }
         else @autoreleasepool { done(data); }
     }]);
 }
@@ -267,9 +280,16 @@ static void fetch(uint64_t ident, NSURLRequest *r, void (^done)(NSData *)) {
 void jf_picture_start(uint64_t ident, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, uint32_t w, uint32_t h, int32_t whole) {
     @autoreleasepool {
         setup();
-        fetch(ident, request(url, url_len, headers, headers_len, @[ @"https", @"http" ]), ^(NSData *data) {
+        NSMutableURLRequest *r = request(url, url_len, headers, headers_len, @[ @"https", @"http" ]);
+        // A tagged picture never changes. A stable Jellyfin calls it stale once its file is a year old.
+        // Only what is unpacked here is checked, so only that is kept for good.
+        if (w && h && [r.URL.query containsString:@"tag="]) r.cachePolicy = NSURLRequestReturnCacheDataElseLoad;
+        fetch(ident, r, ^(NSData *data) {
             uint32_t ow = w, oh = h;
+            // Cancelled after its data had come: nobody waits for it, so it isn't unpacked.
+            @synchronized(replies) { if (!live[@(ident)]) return; }
             NSData *px = w && h ? decoded(data, whole, &ow, &oh) : data;
+            if (!px) forget(ident);
             finish(ident, px ? 200 : JF_BAD_PICTURE, px, ow, oh);
         });
     }
@@ -287,7 +307,8 @@ void jf_icon_start(uint64_t ident, uint32_t side) {
 }
 
 // Sheets of timeline previews: many small pictures in one big one, of which the pointer wants one at a time.
-// Kept unpacked, 23 MB each, so only the last two are.
+// Unpacked they take 23 MB each, so only the last two stay that way. The others are kept as they came, in
+// memory only, and unpacked again instead of fetched again.
 @interface JfSheet : NSObject
 @property uint64_t ident;
 @property NSData *px;
@@ -297,44 +318,64 @@ void jf_icon_start(uint64_t ident, uint32_t side) {
 @end
 
 static NSMutableArray<JfSheet *> *sheets;
+static uint64_t drops; // one that was on its way through a drop isn't kept
+
+static void unpack(uint64_t ident, NSData *data, NSURL *url, uint64_t asked) {
+    CGImageRef img = open_image(data);
+    JfSheet *s = [JfSheet new];
+    s.ident = ident;
+    if (img) {
+        s.w = CGImageGetWidth(img);
+        s.h = CGImageGetHeight(img);
+        s.px = drawn(img, s.w, s.h, CGRectMake(0, 0, s.w, s.h));
+        CGImageRelease(img);
+    }
+    if (s.px) {
+        @synchronized(replies) {
+            if (asked == drops) {
+                [kept setObject:data forKey:url cost:data.length];
+                if (!sheets) sheets = [NSMutableArray array];
+                [sheets addObject:s];
+                if (sheets.count > 2) [sheets removeObjectAtIndex:0];
+            }
+        }
+    }
+    finish(ident, s.px ? 200 : JF_BAD_PICTURE, nil, 0, 0);
+}
 
 void jf_sheet_start(uint64_t ident, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len) {
     @autoreleasepool {
         setup();
-        fetch(ident, request(url, url_len, headers, headers_len, @[ @"https", @"http" ]), ^(NSData *data) {
-            CGImageRef img = open_image(data);
-            JfSheet *s = [JfSheet new];
-            s.ident = ident;
-            if (img) {
-                s.w = CGImageGetWidth(img);
-                s.h = CGImageGetHeight(img);
-                s.px = drawn(img, s.w, s.h, CGRectMake(0, 0, s.w, s.h));
-                CGImageRelease(img);
-            }
-            if (s.px) {
-                @synchronized(replies) {
-                    if (!sheets) sheets = [NSMutableArray array];
-                    [sheets addObject:s];
-                    if (sheets.count > 2) [sheets removeObjectAtIndex:0];
-                }
-            }
-            finish(ident, s.px ? 200 : JF_BAD_PICTURE, nil, 0, 0);
-        });
+        NSURLRequest *r = request(url, url_len, headers, headers_len, @[ @"https", @"http" ]);
+        NSURL *u = r.URL;
+        uint64_t asked = drops;
+        NSData *had = u ? [kept objectForKey:u] : nil;
+        // On the session's queue, as for one that was fetched: they stay in the order they are told in.
+        if (had) [api.delegateQueue addOperationWithBlock:^{ @autoreleasepool { unpack(ident, had, u, asked); } }];
+        // Kept as a copy in one piece: what the session gives, once it was read, takes twice its size.
+        else fetch(ident, r, ^(NSData *data) { unpack(ident, [NSData dataWithBytes:data.bytes length:data.length], u, asked); });
     }
 }
 
 int32_t jf_sheet_crop(uint64_t ident, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst, size_t cap) {
-    JfSheet *s;
-    @synchronized(replies) { for (JfSheet *one in sheets) if (one.ident == ident) s = one; }
-    if (!s || (size_t)x + w > s.w || (size_t)y + h > s.h || (size_t)w * h * 4 > cap) return 0;
-    const uint8_t *from = s.px.bytes;
-    for (uint32_t row = 0; row < h; row++) memcpy(dst + (size_t)row * w * 4, from + ((y + row) * s.w + x) * 4, (size_t)w * 4);
-    return 1;
+    // The caller has no pool of its own: without this one, each sheet that was cut from stayed for good.
+    @autoreleasepool {
+        JfSheet *s;
+        @synchronized(replies) { for (JfSheet *one in sheets) if (one.ident == ident) s = one; }
+        if (!s || (size_t)x + w > s.w || (size_t)y + h > s.h || (size_t)w * h * 4 > cap) return 0;
+        const uint8_t *from = s.px.bytes;
+        for (uint32_t row = 0; row < h; row++) memcpy(dst + (size_t)row * w * 4, from + ((y + row) * s.w + x) * 4, (size_t)w * 4);
+        return 1;
+    }
 }
 
 void jf_sheets_drop(void) {
     setup();
-    @synchronized(replies) { [sheets removeAllObjects]; }
+    @synchronized(replies) {
+        drops++;
+        [sheets removeAllObjects];
+        [kept removeAllObjects];
+    }
 }
 
 // --- Downloads
@@ -431,6 +472,16 @@ void jf_line_send(const uint8_t *message, size_t len) {
     }
 }
 
+void jf_line_ping(void) {
+    NSURLSessionWebSocketTask *t;
+    @synchronized(replies) { t = line; }
+    [t sendPingWithPongReceiveHandler:^(NSError *err) {
+        @synchronized(replies) {
+            if (!err && t == line) finish(JF_LINE, JF_LINE_PONG, nil, 0, 0);
+        }
+    }];
+}
+
 void jf_line_close(void) {
     setup();
     NSURLSessionWebSocketTask *t;
@@ -448,7 +499,7 @@ void jf_line_close(void) {
 void jf_http_cancel(uint64_t ident) {
     setup();
     NSURLSessionTask *t;
-    @synchronized(replies) { t = live[@(ident)]; }
+    @synchronized(replies) { t = live[@(ident)]; [live removeObjectForKey:@(ident)]; }
     [t cancel];
 }
 

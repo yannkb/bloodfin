@@ -1,0 +1,605 @@
+/// A film opened before anyone asks, from its page. The helpers are in `app_tests.blood`.
+namespace bloodfin
+
+fn detail_json(id: str, ticks: i64) -> str { movie_json(id, ",\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false},\"MediaSources\":[{\"Id\":\"$id\"},{\"Id\":\"v2\"}]") }
+
+/// The page of movie `m`, with all about it there.
+fn on_page(ticks: i64) -> State {
+    let s = signed_in()
+    s.prefs.ready_film = true
+    let item = movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false}")
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([item], 1))
+    act(mut s, .Open("m"))
+    s.now += LONG_TRIP
+    assert answer(mut s, "/Items/m?", 200, detail_json("m", ticks))
+    s.outbox.clear()
+    s
+}
+
+fn passes(mut s: State, time: u64) {
+    let _ = s.tick()
+    s.now += time
+    let _ = s.tick()
+}
+
+/// The page has been looked at, the server has answered, and mpv has been told to open the film.
+fn made_ready(ticks: i64) -> State {
+    let s = on_page(ticks)
+    passes(mut s, LOOKED)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(ticks))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    s
+}
+
+/// mpv has opened it and shows its first picture, paused.
+fn opened_it(mut s: State) {
+    s.on_news(.Flag { name: "pause", value: true })
+    s.on_news(.Loaded)
+    s.on_news(.Number { name: "duration", value: 6000.0 })
+    s.on_news(.Restarted)
+}
+
+fn loads(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .Load(_) { n += 1 } }
+    n
+}
+
+fn unveils(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .Unveil(_) { n += 1 } }
+    n
+}
+
+fn tells_of_playing(s: State) -> bool {
+    for j in s.outbox { if j is .NowPlaying || (j is .Http { url, .. } && url.contains("/Sessions/Playing")) { return true } }
+    false
+}
+
+test "a film is got ready once its page has been looked at, and nobody is told" {
+    let s = on_page(6000000000)
+    passes(mut s, LOOKED - 1)
+    assert waiting(s, "/PlaybackInfo") == 0 && s.next_tick() == .Some(s.now + 1)
+    s.now += 1
+    s.tick()
+    assert waiting(s, "/PlaybackInfo") == 1 && waiting(s, "/UserItems/m/UserData") == 1
+    assert loads(s) == 0
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert was_told(s, "load http://srv/Videos/m/stream?static=true&mediaSourceId=v1&playSessionId=ps&tag=etag&ApiKey=tok start=600.000 aid=1 sid=1")
+    let quietly = false
+    for j in s.outbox { if j is .Load(l) { quietly = l.paused && l.unseen } }
+    assert quietly
+    opened_it(mut s)
+    s.on_clock(600.0, 602.0)
+    assert !tells_of_playing(s) && !s.player.is_open() && !s.player.fills() && s.queue.items.is_empty()
+    assert s.face() == Face {} && s.player.position == 0.0
+}
+
+test "play takes over what was got ready, once it has heard where the film was left" {
+    let s = made_ready(6000000000)
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: true })
+    // Another device may have gone on since, so that is asked anew and nothing else is.
+    assert s.player.fills() && waiting(s, "/UserItems/m/UserData") == 1 && waiting(s, "/PlaybackInfo") == 0
+    assert unveils(s) == 0 && loads(s) == 0 && !s.player.started
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert unveils(s) == 1 && loads(s) == 0 && !was_told(s, "close")
+    assert s.player.started && !s.player.paused && s.player.duration == 6000.0
+    assert sent(s, "/Sessions/Playing").contains("\"PositionTicks\":6000000000") && sent(s, "/Sessions/Playing").contains("\"IsPaused\":false")
+    // The subtitle beside the file and the rest come as after any load.
+    assert s.player.way.session == "ps" && s.player.kept_as == "m"
+}
+
+test "a film without an answer about its place goes on after the usual wait" {
+    let s = made_ready(6000000000)
+    opened_it(mut s)
+    act(mut s, .Play { id: "m", resume: true })
+    passes(mut s, PLACE_WAIT - 1)
+    assert unveils(s) == 0
+    s.now += 1
+    s.tick()
+    assert unveils(s) == 1 && s.player.started
+}
+
+test "a press before it is ready takes over what is under way" {
+    // The requests are out.
+    let s = on_page(0)
+    passes(mut s, LOOKED)
+    act(mut s, .Play { id: "m", resume: true })
+    assert waiting(s, "/PlaybackInfo") == 1
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    while answer(mut s, "/UserItems/m/UserData", 200, left_json(0)) {}
+    assert loads(s) == 1 && unveils(s) == 0
+    // mpv is opening the file.
+    let t = made_ready(0)
+    t.on_news(.Flag { name: "pause", value: true })
+    t.outbox.clear()
+    act(mut t, .Play { id: "m", resume: true })
+    assert answer(mut t, "/UserItems/m/UserData", 200, left_json(0))
+    assert unveils(t) == 1 && loads(t) == 0 && !t.player.started && !t.player.paused
+    opened_it_late(mut t)
+    assert t.player.started && sent(t, "/Sessions/Playing").contains("\"PositionTicks\":0")
+}
+
+fn opened_it_late(mut s: State) {
+    s.on_news(.Loaded)
+    s.on_news(.Restarted)
+}
+
+test "a place that has moved, or a start from the start, opens the film anew as today" {
+    let s = made_ready(6000000000)
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(9000000000))
+    // Closed, and asked anew from where it is to start now.
+    assert unveils(s) == 0 && was_told(s, "close") && waiting(s, "/PlaybackInfo") == 1 && loads(s) == 0
+    assert sent(s, "/PlaybackInfo").contains("\"StartTimeTicks\":9000000000")
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert loads(s) == 1 && std.text.join(told(s), "\n").contains("start=900.000") && !s.player.started
+
+    let t = made_ready(6000000000)
+    opened_it(mut t)
+    t.outbox.clear()
+    act(mut t, .Play { id: "m", resume: false })
+    assert was_told(t, "close") && unveils(t) == 0 && waiting(t, "/PlaybackInfo") == 1
+    assert sent(t, "/PlaybackInfo").contains("\"StartTimeTicks\":0") && answer(mut t, "/PlaybackInfo", 200, FILE)
+    assert loads(t) == 1 && std.text.join(told(t), "\n").contains("start=0.000")
+}
+
+test "a pause pressed while the place is asked stays" {
+    let s = made_ready(0)
+    opened_it(mut s)
+    act(mut s, .Play { id: "m", resume: true })
+    press(mut s, .Pause)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    let paused = false
+    for j in s.outbox { if j is .Unveil(l) { paused = l.paused } }
+    assert paused && s.player.paused
+}
+
+/// Whether the next look closes it.
+fn closes(mut s: State) -> bool {
+    let _ = s.tick()
+    was_told(s, "close") && s.ready.is_none()
+}
+
+test "what was got ready is let go of" {
+    let s = made_ready(0)
+    s.outbox.clear()
+    act(mut s, .Back)
+    assert closes(mut s)
+
+    let s = made_ready(0)
+    s.outbox.clear()
+    s.holds_back = true
+    assert closes(mut s)
+
+    let s = made_ready(0)
+    s.outbox.clear()
+    s.remote = Remote { id: "tv", name: "TV" }
+    assert closes(mut s)
+
+    let s = made_ready(0)
+    s.outbox.clear()
+    s.party.id = "g"
+    assert closes(mut s)
+
+    let s = made_ready(0)
+    s.outbox.clear()
+    act(mut s, .SignOut)
+    assert was_told(s, "close") && s.ready.is_none()
+
+    let s = made_ready(0)
+    s.outbox.clear()
+    act(mut s, .Quit)
+    assert closes(mut s)
+
+    // Another title: closed before that one is opened.
+    let s = made_ready(0)
+    s.outbox.clear()
+    s.begin_anew(Item { id: "x", name: "Other", kind: "Movie" }, Choices {}, .None)
+    assert was_told(s, "close") && s.ready.is_none() && waiting(s, "/Items/x/PlaybackInfo") == 1
+
+    // A song, the same way.
+    let s = made_ready(0)
+    s.outbox.clear()
+    s.begin_anew(Item { id: "a", name: "Song", kind: "Audio" }, Choices {}, .None)
+    assert was_told(s, "close") && s.ready.is_none()
+}
+
+test "after a while without a press it is let go of, and not tried again on this page" {
+    let s = made_ready(0)
+    s.outbox.clear()
+    s.now += READY_KEPT - 1
+    s.tick()
+    assert !was_told(s, "close")
+    s.now += 1
+    s.tick()
+    assert was_told(s, "close")
+    s.outbox.clear()
+    passes(mut s, READY_KEPT)
+    assert waiting(s, "/PlaybackInfo") == 0 && loads(s) == 0 && told(s).is_empty()
+    act(mut s, .Play { id: "m", resume: true })
+    assert waiting(s, "/PlaybackInfo") == 1
+}
+
+/// How often it asks how to play once the page has been looked at.
+fn requests(mut s: State) -> u64 {
+    passes(mut s, LOOKED)
+    waiting(s, "/PlaybackInfo")
+}
+
+test "nothing is got ready when it shouldn't be" {
+    let s = on_page(0)
+    s.holds_back = true
+    assert requests(mut s) == 0
+    let s = on_page(0)
+    s.prefs.audio_exclusive = true
+    assert requests(mut s) == 0
+    let s = on_page(0)
+    s.prefs.passthrough = true
+    assert requests(mut s) == 0
+    let s = on_page(0)
+    s.party.id = "g"
+    assert requests(mut s) == 0
+    // Something plays: a song under the page.
+    let s = on_page(0)
+    s.begin_anew(Item { id: "a", name: "Song", kind: "Audio" }, Choices {}, .None)
+    assert waiting(s, "/Items/a/PlaybackInfo") == 1 && requests(mut s) == 1
+    // The server has yet to hear where something was left.
+    let s = on_page(0)
+    s.reports.push(QueuedReport { item: "m", own: [], kind: .Stop, request: Request { path: "" } })
+    assert requests(mut s) == 0
+    // Not a film or an episode.
+    let s = signed_in()
+    s.prefs.ready_film = true
+    s.pages.push(Page { kind: .Detail, key: s.new_id(), full: true, trip: LONG_TRIP, item: Item { id: "b", name: "Show", kind: "Series" } })
+    assert requests(mut s) == 0
+}
+
+test "what would be converted is not opened" {
+    let s = on_page(0)
+    passes(mut s, LOOKED)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    assert answer(mut s, "/PlaybackInfo", 200, "{\"MediaSources\":[{\"Id\":\"v1\",\"SupportsDirectPlay\":false,\"TranscodingUrl\":\"/videos/m/master.m3u8\",\"MediaStreams\":[]}],\"PlaySessionId\":\"ps\"}")
+    assert loads(s) == 0
+    act(mut s, .Play { id: "m", resume: true })
+    assert waiting(s, "/PlaybackInfo") == 1
+}
+
+test "the version and the tracks chosen on the page count" {
+    let s = made_ready(0)
+    s.outbox.clear()
+    act(mut s, .PickAudio(4))
+    s.tick()
+    assert was_told(s, "close")
+    passes(mut s, LOOKED)
+    assert sent(s, "/PlaybackInfo").contains("\"AudioStreamIndex\":4")
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    while answer(mut s, "/UserItems/m/UserData", 200, left_json(0)) {}
+    assert std.text.join(told(s), "\n").contains("aid=2")
+    // Chosen and pressed before the next look at the page.
+    let t = made_ready(0)
+    t.outbox.clear()
+    act(mut t, .PickSubtitle(-1))
+    act(mut t, .Play { id: "m", resume: true })
+    assert was_told(t, "close") && sent(t, "/PlaybackInfo").contains("\"SubtitleStreamIndex\":-1")
+}
+
+test "what goes wrong while getting ready says nothing" {
+    let s = on_page(0)
+    passes(mut s, LOOKED)
+    assert answer(mut s, "/PlaybackInfo", 500, "")
+    assert s.toasts.is_empty() && !s.player.is_open()
+    passes(mut s, READY_KEPT)
+    assert waiting(s, "/PlaybackInfo") == 0
+    act(mut s, .Play { id: "m", resume: true })
+    assert waiting(s, "/PlaybackInfo") == 1
+
+    let t = made_ready(0)
+    t.outbox.clear()
+    t.on_news(.Ended { reason: .Failed, message: "no", at: NOWHERE })
+    assert was_told(t, "close") && t.toasts.is_empty() && !t.player.is_open()
+    act(mut t, .Play { id: "m", resume: true })
+    assert waiting(t, "/PlaybackInfo") == 1
+}
+
+test "a film that can't be opened after the press says why" {
+    let s = made_ready(0)
+    act(mut s, .Play { id: "m", resume: true })
+    s.on_news(.Ended { reason: .Failed, message: "no", at: NOWHERE })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    assert s.player.error.contains("no")
+}
+
+test "nothing reaches the unseen film while the place is asked" {
+    let s = made_ready(0)
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: true })
+    press(mut s, .Toggle)
+    press(mut s, .Toggle)
+    press(mut s, .Frame(true))
+    assert !was_told(s, "pause=no") && !was_told(s, "frame-step") && !s.player.paused
+}
+
+test "a setting changed since the film was opened means the usual way" {
+    let s = made_ready(0)
+    opened_it(mut s)
+    // Another device turns it down while nothing plays, which mpv isn't told of.
+    s.prefs.volume = 20.0
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: true })
+    assert was_told(s, "close") && waiting(s, "/PlaybackInfo") == 1 && s.prefs.volume == 20.0
+}
+
+test "near the server nothing is got ready" {
+    let s = signed_in()
+    s.prefs.ready_film = true
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
+    act(mut s, .Open("m"))
+    s.now += LONG_TRIP - 1
+    assert answer(mut s, "/Items/m?", 200, detail_json("m", 0))
+    assert requests(mut s) == 0
+    // Play asks what it always asked.
+    act(mut s, .Play { id: "m", resume: true })
+    assert waiting(s, "/PlaybackInfo") == 1
+}
+
+test "a film that was ready and then hears nothing is opened anew" {
+    let s = made_ready(0)
+    opened_it(mut s)
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    hear_reports(mut s)
+    s.outbox.clear()
+    s.on_news(.Flag { name: "paused-for-cache", value: true })
+    s.on_clock(1.0, 2.0)
+    let _ = s.tick()
+    s.now += STUCK - 1
+    let _ = s.tick()
+    // Something arrived: the line is slow, and not dead.
+    s.on_clock(1.0, 3.0)
+    let _ = s.tick()
+    s.now += STUCK - 1
+    let _ = s.tick()
+    assert waiting(s, "/PlaybackInfo") == 0
+    s.now += 1
+    let _ = s.tick()
+    assert waiting(s, "/PlaybackInfo") == 1 && was_told(s, "stop")
+}
+
+test "a film opened as ever is left to mpv when it waits" {
+    let s = playing(0)
+    s.outbox.clear()
+    s.on_news(.Flag { name: "paused-for-cache", value: true })
+    let _ = s.tick()
+    s.now += 2 * STUCK
+    let _ = s.tick()
+    assert waiting(s, "/PlaybackInfo") == 0
+}
+
+/// mpv has opened it, paused, but its first picture has not come yet.
+fn opening_it(mut s: State) {
+    s.on_news(.Flag { name: "pause", value: true })
+    s.on_news(.Loaded)
+    s.on_news(.Number { name: "duration", value: 6000.0 })
+}
+
+/// The page of movie `m` with theme songs on, its song asked for and still unanswered.
+fn on_page_with_theme() -> State {
+    let s = signed_in()
+    s.prefs.ready_film = true
+    s.prefs.theme_songs = true
+    let item = movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([item], 1))
+    act(mut s, .Open("m"))
+    s.now += LONG_TRIP
+    assert answer(mut s, "/Items/m?", 200, detail_json("m", 6000000000))
+    assert waiting(s, "/ThemeSongs") == 1
+    s
+}
+
+fn song_json() -> str { "{\"OwnerId\":\"m\",\"Items\":[{\"Id\":\"song\",\"Type\":\"Audio\"}],\"TotalRecordCount\":1}" }
+
+test "a theme song on its way or playing keeps the film from being got ready" {
+    let s = on_page_with_theme()
+    passes(mut s, LOOKED)
+    assert waiting(s, "/PlaybackInfo") == 0 && s.ready.is_none()
+    // The song comes, and plays behind the page.
+    assert answer(mut s, "/ThemeSongs", 200, song_json())
+    passes(mut s, LOOKED * 2)
+    assert s.theme.id == "song" && waiting(s, "/PlaybackInfo") == 0 && s.ready.is_none()
+}
+
+test "a film got ready lets go when a theme song starts on its page" {
+    let s = signed_in()
+    s.prefs.ready_film = true
+    s.prefs.theme_songs = true
+    let item = movie_json("m", ",\"UserData\":{\"PlaybackPositionTicks\":6000000000,\"Played\":false}")
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([item], 1))
+    act(mut s, .Open("m"))
+    s.now += LONG_TRIP
+    assert answer(mut s, "/Items/m?", 200, detail_json("m", 6000000000))
+    // The page has no song of its own, so the film is opened.
+    assert answer(mut s, "/ThemeSongs", 200, "{\"OwnerId\":\"m\",\"Items\":[],\"TotalRecordCount\":0}")
+    s.outbox.clear()
+    passes(mut s, LOOKED)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    opened_it(mut s)
+    assert loads(s) == 1
+    s.outbox.clear()
+    // Its song comes late.
+    let key = s.page().key
+    s.on_theme(key, std.bytes.of_str(song_json()))
+    let _ = s.tick()
+    assert s.theme.id == "song" && s.ready.is_none() && was_told(s, "close")
+}
+
+test "off at first, a title page asks and opens nothing more than today" {
+    let s = signed_in()
+    assert !s.prefs.ready_film && !READY_FIRST
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([movie_json("m", "")], 1))
+    act(mut s, .Open("m"))
+    s.now += LONG_TRIP
+    assert answer(mut s, "/Items/m?", 200, detail_json("m", 6000000000))
+    passes(mut s, LOOKED + SECOND)
+    let _ = s.tick()
+    assert s.ready.is_none()
+    let told_mpv = false
+    for j in s.outbox { if j is .Load(_) || j is .Unveil(_) || j is .Set { .. } || j is .Command(_) || j is .ClosePlayer { told_mpv = true } }
+    assert !told_mpv
+    assert waiting(s, "/PlaybackInfo") == 0 && waiting(s, "/UserItems/m/UserData") == 0
+}
+
+test "the switch for films got ready is in the settings" {
+    let s = open_page("playing", "", [])
+    let press: Option<Msg> = .None
+    for r in s.rows_of(s.page().panel) { if r is .Edit(e) && e.label == "Open a film while its page shows" && e.input is .Switch { flip, .. } { press = .Some(flip.clone()) } }
+    let .Some(msg) = move press else { assert false; return }
+    assert s.prefs.ready_film == READY_FIRST
+    act(mut s, move msg)
+    assert s.prefs.ready_film == !READY_FIRST
+    act(mut s, .Edit { path: "app.ready_film", how: .Json, text: "false" })
+    assert !s.prefs.ready_film
+}
+
+test "a film that was ready and never gets its first picture is opened anew, once" {
+    let s = made_ready(0)
+    opening_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    assert s.player.early is .None && !s.player.started && s.player.opened
+    let _ = s.tick()
+    s.now += OPENING - 1
+    let _ = s.tick()
+    assert waiting(s, "/PlaybackInfo") == 0
+    // Nothing came: the connection is dead.
+    s.now += 1
+    let _ = s.tick()
+    assert waiting(s, "/PlaybackInfo") == 1 && was_told(s, "stop")
+    // Once, not again and again.
+    s.now += OPENING * 3
+    let _ = s.tick()
+    assert waiting(s, "/PlaybackInfo") == 1
+}
+
+test "a film that was ready and takes long to open is left alone" {
+    let s = made_ready(0)
+    opening_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(0))
+    let _ = s.tick()
+    // The file comes after ten seconds: slow, but alive.
+    s.now += 10 * SECOND
+    s.on_news(.Loaded)
+    let _ = s.tick()
+    assert waiting(s, "/PlaybackInfo") == 0
+    s.now += 2 * SECOND
+    s.on_news(.Restarted)
+    let _ = s.tick()
+    assert s.player.started && waiting(s, "/PlaybackInfo") == 0 && !was_told(s, "stop")
+}
+
+test "from the start is not where it was left by half a second" {
+    let s = made_ready(5000000)
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: false })
+    // Closed, and asked anew as today, from the start and not from where it was opened.
+    assert was_told(s, "close") && unveils(s) == 0 && waiting(s, "/PlaybackInfo") == 1
+    assert sent(s, "/PlaybackInfo").contains("\"StartTimeTicks\":0,")
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert loads(s) == 1 && std.text.join(told(s), "\n").contains("start=0.000")
+}
+
+test "a place the server can't give means the usual way" {
+    let s = made_ready(0)
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "m", resume: true })
+    assert answer(mut s, "/UserItems/m/UserData", 500, "")
+    assert unveils(s) == 0 && was_told(s, "stop") && s.player.early is .None && waiting(s, "/PlaybackInfo") == 1
+}
+
+test "a press before the place answer comes asks for it once" {
+    let s = on_page(0)
+    passes(mut s, LOOKED)
+    act(mut s, .Play { id: "m", resume: true })
+    let places: u64 = 0
+    for j in s.outbox { if j is .Http { url, .. } && url.contains("/UserItems/m/UserData") { places += 1 } }
+    assert places == 1 && waiting(s, "/PlaybackInfo") == 1
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+    assert loads(s) == 1 && unveils(s) == 0 && std.text.join(told(s), "\n").contains("start=600.000")
+}
+
+test "a start from the start, or from a chapter, pressed before the place answer comes stays there" {
+    for (at, first) in [(0.0f64, true), (0.0, false), (1200.0, true), (1200.0, false)] {
+        let s = on_page(6000000000)
+        passes(mut s, LOOKED)
+        if first { assert answer(mut s, "/PlaybackInfo", 200, FILE) }
+        act(mut s, if at == 0.0 { .Play { id: "m", resume: false } } else { .PlayAt { id: "m", at } })
+        if !first { assert answer(mut s, "/PlaybackInfo", 200, FILE) }
+        let _ = answer(mut s, "/UserItems/m/UserData", 200, left_json(6000000000))
+        assert s.player.position == at && loads(s) == 1 && !std.text.join(told(s), "\n").contains("start=600.000")
+    }
+}
+
+fn episode_detail(ticks: i64) -> str {
+    "{\"Id\":\"e1\",\"Name\":\"Part\",\"Type\":\"Episode\",\"SeriesId\":\"s\",\"SeriesName\":\"Show\",\"RunTimeTicks\":18000000000,\"UserData\":{\"PlaybackPositionTicks\":$ticks,\"Played\":false},\"MediaSources\":[{\"Id\":\"e1\"}]}"
+}
+
+test "an episode on its page is got ready and taken over like a film" {
+    let s = signed_in()
+    s.prefs.ready_film = true
+    assert answer(mut s, "/UserItems/Resume", 200, list_json([episode_json(1, 6000000000)], 1))
+    act(mut s, .Open("e1"))
+    s.now += LONG_TRIP
+    assert answer(mut s, "/Items/e1?", 200, episode_detail(6000000000))
+    s.outbox.clear()
+    passes(mut s, LOOKED)
+    assert waiting(s, "/PlaybackInfo") == 1 && waiting(s, "/UserItems/e1/UserData") == 1
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert answer(mut s, "/UserItems/e1/UserData", 200, left_json(6000000000))
+    assert loads(s) == 1 && std.text.join(told(s), "\n").contains("load http://srv/Videos/e1/stream") && std.text.join(told(s), "\n").contains("start=600.000")
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .Play { id: "e1", resume: true })
+    assert answer(mut s, "/UserItems/e1/UserData", 200, left_json(6000000000))
+    assert unveils(s) == 1 && loads(s) == 0 && s.player.started
+}
+
+test "a chapter pressed on the page with a film ready starts there, not at the old place" {
+    let s = made_ready(6000000000)
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .PlayAt { id: "m", at: 1200.0 })
+    assert was_told(s, "close") && unveils(s) == 0 && waiting(s, "/PlaybackInfo") == 1
+    assert sent(s, "/PlaybackInfo").contains("\"StartTimeTicks\":12000000000")
+    assert answer(mut s, "/PlaybackInfo", 200, FILE)
+    assert loads(s) == 1 && std.text.join(told(s), "\n").contains("start=1200.000")
+}
+
+test "another version picked on the page means the usual way" {
+    let s = made_ready(0)
+    opened_it(mut s)
+    s.outbox.clear()
+    act(mut s, .PickSource(1))
+    let _ = s.tick()
+    assert was_told(s, "close")
+    // What is got ready after that is the version chosen now.
+    s.outbox.clear()
+    passes(mut s, LOOKED)
+    assert waiting(s, "/PlaybackInfo") == 1 && sent(s, "/PlaybackInfo").contains("\"MediaSourceId\":\"v2\"")
+    assert answer(mut s, "/PlaybackInfo", 200, FILE.replace("\"Id\":\"v1\"", "\"Id\":\"v2\""))
+    // The place of that version.
+    assert answer(mut s, "/UserItems/v2/UserData", 200, left_json(0))
+    assert loads(s) == 1 && std.text.join(told(s), "\n").contains("mediaSourceId=v2") && unveils(s) == 0
+}

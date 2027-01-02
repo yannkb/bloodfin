@@ -1,0 +1,111 @@
+/// The photos on their way: how many at once and how long one nobody wants keeps its place.
+namespace bloodfin
+
+fn tags_of(id: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("Primary", id.clone())
+    m
+}
+
+fn item_id(path: str) -> str { if path.starts_with("/Items/") && path.len() > 39 { "${path[7..39]}" } else { "" } }
+
+const ID: str = "000000000000000000000000000000"
+
+fn tid(k: u64) -> str { if k < 10 { "${ID}0$k" } else { "${ID}$k" } }
+
+fn photos(first: u64, n: u64) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    for k in first..first + n {
+        let id = tid(k)
+        let .Some(p) = (Item { id: id.clone(), name: "Photo $k", kind: "Photo", image_tags: tags_of(id) }).photo(2560) else { assert false; continue }
+        out.push(p)
+    }
+    out
+}
+
+fn posters(first: u64, n: u64) -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    for k in first..first + n {
+        let id = tid(k)
+        let .Some(p) = (Item { id: id.clone(), name: "Film $k", kind: "Movie", image_tags: tags_of(id) }).poster() else { assert false; continue }
+        out.push(p)
+    }
+    out
+}
+
+fn on_way(o: Outside) -> Vec<str> {
+    let out: Vec<str> = []
+    o.waiting.for_each { _, p => out.push(item_id(p.path)) }
+    out
+}
+
+test "the photo that shows goes out first and only two photos are on their way" {
+    provide { ui.WindowHost, Native } {
+        let s = signed_in()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let o = Outside {}
+        // The viewer wants the one showing, then the next and the one before.
+        o.pictures(mut s, mut r, Wants { pictures: photos(0, 3) })
+        let on = on_way(o)
+        assert on.len() == 2 && on.contains(tid(0)) && on.contains(tid(1))
+    }
+}
+
+test "a photo nobody wants keeps its place for a second, a poster not at all" {
+    provide { ui.WindowHost, Native } {
+        let s = signed_in()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let o = Outside {}
+        o.pictures(mut s, mut r, Wants { pictures: photos(0, 2) })
+        s.now += SECOND / 2
+        // Moved on: the first is not wanted any more, the second still is.
+        o.pictures(mut s, mut r, Wants { pictures: photos(1, 1) })
+        assert on_way(o).len() == 2
+        s.now += SECOND / 2 + 1
+        o.pictures(mut s, mut r, Wants { pictures: photos(1, 1) })
+        let on = on_way(o)
+        assert on.len() == 1 && on[0] == tid(1)
+        // Posters go at once, as before.
+        let s2 = signed_in()
+        let o2 = Outside {}
+        o2.pictures(mut s2, mut r, Wants { pictures: posters(0, 4) })
+        o2.pictures(mut s2, mut r, Wants { pictures: posters(10, 4) })
+        let p = on_way(o2)
+        assert p.len() == 4 && p.contains(tid(10)) && !p.contains(tid(0))
+    }
+}
+
+test "a photo held back goes out once one of the two before it is let go" {
+    provide { ui.WindowHost, Native } {
+        let s = signed_in()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let o = Outside {}
+        o.pictures(mut s, mut r, Wants { pictures: photos(0, 2) })
+        assert o.picture_wake.is_none()
+        // Gone on by two: both places are still taken, and the loop wakes when they are free.
+        o.pictures(mut s, mut r, Wants { pictures: photos(2, 2) })
+        assert !on_way(o).contains(tid(2)) && o.picture_wake == .Some(s.now + PHOTO_GRACE)
+        s.now += PHOTO_GRACE
+        o.pictures(mut s, mut r, Wants { pictures: photos(2, 2) })
+        let on = on_way(o)
+        assert on.len() == 2 && on.contains(tid(2)) && on.contains(tid(3)) && o.picture_wake.is_none()
+    }
+}
+
+test "the photo looked at closely doesn't wait for its neighbours" {
+    provide { ui.WindowHost, Native } {
+        let s = signed_in()
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Retina2x)
+        defer r.close()
+        let o = Outside {}
+        let all = photos(1, 2)
+        o.pictures(mut s, mut r, Wants { pictures: all.clone() })
+        let .Some(close) = (Item { id: tid(0), name: "Photo 0", kind: "Photo", image_tags: tags_of(tid(0)) }).photo(PHOTO_CLOSE_SIDE) else { assert false; return }
+        all.push(close)
+        o.pictures(mut s, mut r, Wants { pictures: all })
+        assert on_way(o).len() == 3 && on_way(o).contains(tid(0))
+    }
+}

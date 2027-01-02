@@ -108,8 +108,8 @@ pub struct Party {
     moves: bool = false
     said: u64 = 0
     /// Its titles, as far as the server has told about them, and whether the one whose turn it is has to be opened.
-    known: Vec<Item> = []
-    unknown: Vec<str> = []
+    known: Map<str, Item> = Map.new()
+    unknown: Set<str> = Set.new()
     titles_at: Option<u64> = .None
     opens: bool = false
     /// The version and tracks this user chose for a title before asking for it.
@@ -223,6 +223,7 @@ fn State.on_party_act(mut s: State, a: PartyAct) {
         .Halt => s.halt_party()
         .Follow => {
             s.party.follows = true
+            s.drop_ahead()
             s.ask_party("SetIgnoreWait", "{\"IgnoreWait\":false}")
             s.party.opens = true
             s.open_party_title()
@@ -267,6 +268,8 @@ fn State.on_joined(mut s: State, c: Circle) {
     if s.remote.is_on() { s.play_here() }
     s.party = Party { id: c.group_id.clone(), name: c.group_name.clone(), members: c.participants.clone(), since: moment(c.last_updated_at), brings, probe_at: .Some(s.now) }
     s.set_speed(1.0)
+    // In a group nothing follows but what the group says.
+    s.drop_ahead()
     if !brings {
         s.end_playback()
         s.say("You are in “${c.group_name}”. What anyone in it plays, all of you see.")
@@ -296,13 +299,13 @@ fn State.play_for_all(mut s: State, items: Vec<Item>, n: u64, at: f64, how: Choi
     s.party.follows = true
     s.party.wished = items[n].id.clone()
     s.party.how = how.clone()
-    for i in items { if in_list(s.party.known, i.id).is_none() { s.party.known.push(i.clone()) } }
+    for i in items { if !s.party.known.contains(i.id) { s.party.known.insert(i.id.clone(), i.clone()) } }
     let ids = std.text.join([std.json.encode(i.id) for i in items], ",")
     s.ask_party("SetNewQueue", "{\"PlayingQueue\":[$ids],\"PlayingItemPosition\":$n,\"StartPositionTicks\":${(at * TICKS).to_i64()}}")
 }
 
 fn State.queue_for_all(mut s: State, items: Vec<Item>, next: bool) {
-    for i in items { if in_list(s.party.known, i.id).is_none() { s.party.known.push(i.clone()) } }
+    for i in items { if !s.party.known.contains(i.id) { s.party.known.insert(i.id.clone(), i.clone()) } }
     let ids = std.text.join([std.json.encode(i.id) for i in items], ",")
     s.ask_party("Queue", "{\"ItemIds\":[$ids],\"Mode\":\"${if next { "QueueNext" } else { "Queue" }}\"}")
 }
@@ -366,10 +369,10 @@ fn State.on_party_queue(mut s: State, q: PartyQueue) {
 /// Takes over the group's list once all of its titles are known, and opens the one whose turn it is.
 fn State.open_party_title(mut s: State) {
     let missing: Vec<str> = []
-    for e in s.party.entries { if missing.len() < SENT_MOST && in_list(s.party.known, e.item_id).is_none() && !s.party.unknown.contains(e.item_id) && !missing.contains(e.item_id) { missing.push(e.item_id.clone()) } }
+    for e in s.party.entries { if missing.len() < SENT_MOST && !s.party.known.contains(e.item_id) && !s.party.unknown.contains(e.item_id) && !missing.contains(e.item_id) { missing.push(e.item_id.clone()) } }
     if !missing.is_empty() { let uid = s.uid(); s.send(.PartyTitles(missing.clone()), Request.titles(uid, missing)); return }
     if !s.party.follows { return }
-    let list = [Item { playlist_item_id: .Some(e.playlist_item_id.clone()), ..in_list(s.party.known, e.item_id) ?? Item { id: e.item_id.clone(), name: "Unknown title", kind: "Video" } } for e in s.party.entries]
+    let list = [Item { playlist_item_id: .Some(e.playlist_item_id.clone()), ..s.party.known.lookup(e.item_id) ?? Item { id: e.item_id.clone(), name: "Unknown title", kind: "Video" } } for e in s.party.entries]
     if list.is_empty() || s.party.at >= list.len() { return }
     let first = list[s.party.at].clone()
     s.queue = Queue { items: move list, at: s.party.at, repeat: s.party.repeat }
@@ -397,7 +400,10 @@ fn State.on_no_titles(mut s: State, ids: Vec<str>, status: i32, why: str) {
 fn State.on_party_titles(mut s: State, ids: Vec<str>, body: [u8]) {
     s.party.unheard = 0
     let all = titles_in(body) ?? []
-    for id in ids { if in_list(all, id) is .Some(i) { s.party.known.push(i.clone()) } else { s.party.unknown.push(id.clone()) } }
+    for id in ids {
+        if in_list(all, id) is .Some(i) { if !s.party.known.contains(id) { s.party.known.insert(id.clone(), i.clone()) } }
+        else { let _ = s.party.unknown.insert(id.clone()) }
+    }
     s.open_party_title()
 }
 

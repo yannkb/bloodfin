@@ -29,9 +29,9 @@ pub enum MpvNews {
     Unset(str)
 }
 
-/// The properties the player follows, by the type they arrive as. The first and the third change all the
-/// time, so they only come through `Mpv.clock`.
-priv const NUMBERS: [str; 8] = ["time-pos", "duration", "demuxer-cache-time", "volume", "speed", "sub-delay", "video-params/aspect", "video-params/rotate"]
+/// The properties the player follows, by the type they arrive as. "cache-speed", "time-pos" and
+/// "demuxer-cache-time" change all the time, so they only come through `Mpv.clock`.
+priv const NUMBERS: [str; 9] = ["cache-speed", "time-pos", "duration", "demuxer-cache-time", "volume", "speed", "sub-delay", "video-params/aspect", "video-params/rotate"]
 priv const FLAGS: [str; 4] = ["pause", "paused-for-cache", "seeking", "mute"]
 priv const TEXTS: [str; 3] = ["track-list", "hwdec-current", "audio-device-list"]
 
@@ -86,11 +86,13 @@ pub fn Mpv.watch_stats(m: Mpv, on: bool) needs { Native } {
     if on { for name in STATS { Native.mpv_observe(m.handle, STATS_ID, std.bytes.of_str(name), FORMAT_STRING) } } else { Native.mpv_unobserve(m.handle, STATS_ID) }
 }
 
-/// The position, and up to where it can play without waiting, in seconds. NaN while unknown.
-pub fn Mpv.clock(m: Mpv) -> (f64, f64) needs { Native } {
+/// The position, up to where it can play without waiting, in seconds, and how fast the file comes in, in bytes a second.
+/// NaN while unknown.
+pub fn Mpv.clock(m: Mpv) -> (f64, f64, f64) needs { Native } {
     let cached: f64 = 0.0
-    let at = Native.mpv_clock(m.handle, mut cached)
-    (at, cached)
+    let flow: f64 = 0.0
+    let at = Native.mpv_clock(m.handle, mut cached, mut flow)
+    (at, cached, flow)
 }
 
 /// Ends the core, in the background: a stalled stream can hold it up for a while.

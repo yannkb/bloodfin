@@ -21,6 +21,7 @@ pub fn State.track_id(s: State) -> ui.Id {
 /// Draws the window. `want` gets every picture the frame has a place for.
 pub fn draw(s: State, mut v: ui.View<Msg>, mut want: Wants) {
     let playing = s.player.fills()
+    if playing || s.session.is_none() || s.photos.is_open() || s.pages.is_empty() || s.page().kind != .Panel { want.made = Made {} }
     let base = v.style(ui.Style { bg: if s.sees_through() { .None } else { .Some(ink(if playing || s.photos.is_open() { 0x000000 } else { BG })) } })
     v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v =>
         v.key(.Char { ch: 'f' }, ui.Mods { cmd: true, ctrl: true }, .Fullscreen)
@@ -104,12 +105,12 @@ fn sign_in(mut v: ui.View<Msg>, s: State, mut want: Wants) {
             match s.form.stage {
                 .Server => {
                     field(mut v, "server", "Server address", s.form.server, .Server, .Connect)
-                    submit(mut v, s, "Connect", .Connect)
+                    submit(mut v, s.is_connecting(), "Connect", .Connect)
                 }
                 .Account => {
                     field(mut v, "user", "User name", s.form.user, .User, .SignIn)
                     password_field(mut v, "password", "Password", s.form.password, .SignIn)
-                    submit(mut v, s, "Sign In", .SignIn)
+                    submit(mut v, s.form.busy, "Sign In", .SignIn)
                     v.row("other", ui.Box { gap: 4.0, align: .Center, justify: .SpaceBetween }) { mut v =>
                         button(mut v, "quick", .Quiet, "", "Use Quick Connect", .StartQuick)
                         button(mut v, "change", .Quiet, "", "Change Server", .ChangeServer)
@@ -184,8 +185,7 @@ fn app_mark(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, side: f32)
     v.decorative()
 }
 
-fn submit(mut v: ui.View<Msg>, s: State, label: str, move msg: Msg) {
-    let busy = s.form.busy
+fn submit(mut v: ui.View<Msg>, busy: bool, label: str, move msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(ink(ACCENT)), hover_bg: .Some(ink(ACCENT_HOVER)), radius: 8.0, opacity: if busy { 0.7 } else { 1.0 } })
     v.row("submit", ui.Box { style: st, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         v.on_click(move msg)
@@ -335,7 +335,7 @@ fn download_row(mut v: ui.View<Msg>, d: Download) {
             fill_line(mut v, "detail", d.detail(), 11.0, ui.FACE_REGULAR, if d.how == .Failed { BAD } else { MUTED })
         }
         if done { icon_button(mut v, "show", "magnifyingglass", "Show in Finder", IconLook { side: 26.0, size: 12.0, left: true }, .OpenFile { path: d.path.clone(), in_finder: true }) }
-        if d.how == .Failed { icon_button(mut v, "again", "arrow.clockwise", "Try again", IconLook { side: 26.0, size: 12.0, left: true }, .AgainDownload(d.id)) }
+        if d.how == .Failed || (d.how == .Waiting && d.try_at.is_some()) { icon_button(mut v, "again", "arrow.clockwise", "Try again", IconLook { side: 26.0, size: 12.0, left: true }, .AgainDownload(d.id)) }
         icon_button(mut v, "drop", "xmark", if done || d.how == .Failed { "Take off the list" } else { "Stop" }, IconLook { side: 26.0, size: 11.0, left: true }, .DropDownload(d.id))
     }
 }

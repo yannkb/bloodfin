@@ -36,6 +36,9 @@ fn Tag.question(t: Tag) -> str {
     }
 }
 
+/// The answer a request brings anew, as the page names it; a list has no question of its own, as paging uses the empty one.
+fn Tag.old_name(t: Tag) -> str { match t { .Grid { page } => "grid $page", _ => t.question() } }
+
 /// Whether the same was asked again after request `id`.
 fn State.is_asked_anew(s: State, id: u64, tag: Tag) -> bool {
     let what = tag.question()
@@ -79,6 +82,7 @@ pub fn State.on_moved(mut s: State, id: u64, from: str) {
 
 pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
     let .Some(tag) = s.tags.remove(id) else { return }
+    s.revision += 1
     if status == 401 && s.session.is_some() && !tag.is_elsewhere() {
         // The server also says this to an account that lacks a right. What it says about the user themselves tells.
         if tag is .Me {
@@ -92,6 +96,8 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
     }
     if status < 200 || status >= 300 {
         if tag is .Marked { path, .. } { s.next_mark(path) }
+        // Also when it was asked again since: a failure of that one would find it still showing.
+        s.drop_old(tag)
         // Whoever asked the same again gets an answer to that.
         if !s.is_asked_anew(id, tag) { s.on_failure(id, move tag, status, reason(status, body)) }
         return
@@ -146,13 +152,15 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             if s.page().kind != .Home { s.home.stale = true; return }
             s.ask_shelves(0, s.home_shelves(), true, true)
         }
-        .Shelf { page, key } => if !s.on_shelf(page, key, body) { s.on_failure(id, .Shelf { page, key }, UNREADABLE, problem(UNREADABLE)) }
+        .Shelf { page, key } => if s.on_shelf(page, key, body) {
+            if s.page_index(page) is .Some(ix) { s.pages[ix].old_remove("shelf $page $key") }
+        } else { s.on_failure(id, .Shelf { page, key }, UNREADABLE, problem(UNREADABLE)) }
         .Upcoming(page) => s.on_upcoming(page, body)
         .Advice(page) => s.on_advice(page, body)
         .Found(page) => if s.page_index(page) is .Some(ix) && decoded<Found>(body) is .Some(f) { s.pages[ix].found = f.clone() }
         .Spoken(page) => if s.page_index(page) is .Some(ix) && decoded<Spoken>(body) is .Some(f) { s.pages[ix].spoken = f.clone() }
         .Channels(page) => if !s.on_channels(id, page, body) { s.on_failure(id, .Channels(page), UNREADABLE, problem(UNREADABLE)) }
-        .Listings(page) => s.on_listings(id, page, body)
+        .Listings { page, part } => s.on_listings(id, page, part, body)
         .Timers(page) => if !s.on_timers(page, false, body) { s.on_failure(id, .Timers(page), UNREADABLE, problem(UNREADABLE)) }
         .Repeats(page) => if !s.on_timers(page, true, body) { s.on_failure(id, .Repeats(page), UNREADABLE, problem(UNREADABLE)) }
         .Defaults { series } => s.on_defaults(series, body)
@@ -160,6 +168,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let .Some(ix) = s.page_index(page) else { return }
             if s.pages[ix].asked != id { return }
             let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Grid { page }, UNREADABLE, problem(UNREADABLE)); return }
+            s.pages[ix].old_remove("grid $page")
             s.on_grid(ix, r)
         }
         .Faces(page) => if s.page_index(page) is .Some(ix) && decoded<Items>(body) is .Some(r) {
@@ -169,7 +178,9 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Item(page) => {
             let .Some(ix) = s.page_index(page) else { return }
             let .Some(item) = decoded<Item>(body) else { s.on_failure(id, .Item(page), UNREADABLE, problem(UNREADABLE)); return }
+            s.pages[ix].old_remove("item $page")
             s.pages[ix].loading = false
+            s.pages[ix].trip = s.now - s.pages[ix].asked_at
             s.pages[ix].people = [person_item(p) for p in item.people]
             s.pages[ix].take_item(item)
             s.show_version(ix)
@@ -220,6 +231,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
             let .Some(r) = decoded<Items>(body) else { s.on_failure(id, .Search { text, path }, UNREADABLE, problem(UNREADABLE)); return }
             s.on_search(text, path, r.items.clone())
         }
+        .Outrun(_) => {}
         .Marked { path, before, on } => { s.back_to_start(before, on); s.next_mark(path); s.after_mark() }
         .Me => if decoded<User>(body) is .Some(u) { s.me = u.clone() }
         .Wishes => if decoded<std.json.Value>(body) is .Some(v) {
@@ -272,7 +284,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Menu(item) => if s.title_menu is .Some(m) && m.item.id == item && decoded<Item>(body) is .Some(full) { s.title_menu = .Some(TitleMenu { full: true, item: Item { playlist_item_id: m.item.playlist_item_id.clone(), ..full.clone() }, ..m.clone() }) }
         .Lists { ids, playlist } => s.on_lists(ids, playlist, body)
         .Playlist { id, name } => s.on_playlist(id, name, body)
-        .Fetched => s.on_fetched(id, "", std.text.from_utf8_lossy(body))
+        .Fetched => s.on_fetched(id, status, "", std.text.from_utf8_lossy(body))
         .Deleted(item) => {
             s.drop_item(item)
             s.say("Deleted.")
@@ -282,6 +294,7 @@ pub fn State.on_reply(mut s: State, id: u64, status: i32, body: [u8]) {
         .Tuning { url, token, left } => s.on_tuned(url, token, left, body)
         .Ignored => {}
         .Awake => s.on_awake(id, status)
+        .Silent => s.on_silent(id, status)
     }
 }
 
@@ -293,6 +306,7 @@ fn reason(status: i32, body: [u8]) -> str {
 }
 
 fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why: str) {
+    s.drop_old(tag)
     match move tag {
         .Server(_) => {
             s.form.busy = false
@@ -357,19 +371,21 @@ fn State.on_failure(mut s: State, id: u64, move tag: Tag, status: i32, move why:
         .PartyTitles(ids) => s.on_no_titles(ids, status, why)
         .Clock(_) => if s.party.is_on() { s.party.probe_at = s.later() }
         .Peers => if s.remote.is_on() { s.remote.ask_at = .Some(s.now + 5 * SECOND) }
-        .Fetched => s.on_fetched(id, why, "")
+        .Fetched => s.on_fetched(id, status, why, "")
         // The rest may still arrive.
         .Farewell(left) | .Tuning { left, .. } => s.go_on_farewell(left)
         .Awake => s.on_awake(id, status)
+        .Silent => s.on_silent(id, status)
         // Something else was started since.
         .Gathered(how) => if !how.starts() || s.starts == id { s.toast(why) }
         .Onward(_) => if s.starts == id { s.toast(why) }
-        .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) | .Listings(_) => s.toast(why)
+        .Lists { .. } | .Playlist { .. } | .Defaults { .. } | .Deleted(_) | .Seasons(_) => s.toast(why)
+        .Listings { page, part } => s.fail_listings(id, page, part, why)
         .PeerQueue => s.on_no_peer_queue(id)
         // Opened again, the menu asks once more.
         .Found(page) | .Spoken(page) => if s.page_index(page) is .Some(ix) { s.pages[ix].asked_found = false }
         .Around { .. } | .Listed(_) | .Segments(_) | .Lyrics(_) | .Playing(_) => if status < 0 || status == 503 { s.player.missed = true }
         // Extras: the page works without them.
-        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Me | .Wishes | .People | .Greeting | .Ignored => {}
+        .Theme(_) | .Faces(_) | .Circles | .Advice(_) | .Menu(_) | .SeriesNext(_) | .Version { .. } | .Me | .Wishes | .People | .Greeting | .Outrun(_) | .Ignored => {}
     }
 }

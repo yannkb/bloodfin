@@ -4,19 +4,38 @@ namespace bloodfin
 /// What `Native.http_next` calls the connection, and its two kinds of news.
 pub const WIRE: u64 = std.u64.MAX
 const WIRE_CLOSED: i32 = 0
+const WIRE_PONG: i32 = 2
+/// What the answer to a ping may take, and how many may fail to come before the connection is given up.
+const PONG_WAIT: u64 = 10 * SECOND
+const PONGS_MISSED: u64 = 2
+/// How long it is left alone after being given up, twice as long each time it soon happens again.
+const DEAF_WAIT: u64 = 300 * SECOND
+const LONGEST_DEAF_WAIT: u64 = 3600 * SECOND
 /// Many titles change one after another while the server looks through a library.
 const SETTLE: u64 = 2 * SECOND
-const LONGEST_WAIT: u64 = 60 * SECOND
+/// Between two tries to reach a server that is gone or still starting. Everything waits for it, so it is short.
+const LONGEST_WAIT: u64 = 5 * SECOND
 
 pub struct Wire {
     /// The server has said something on it.
     up: bool = false
+    /// It was up at least once since signing in.
+    ever_up: bool = false
     /// When to open it (again).
     open_at: Option<u64> = .None
     tries: u64 = 0
     /// The server hangs up on whoever is silent for long.
     alive_every: u64 = 0
     alive_at: Option<u64> = .None
+    /// A connection that is gone takes what is sent without complaint, so it is pinged too. When the first ping
+    /// went, and whether it was answered in time: only then is the connection judged by the ones after.
+    pinged: Option<u64> = .None
+    pongs: bool = false
+    pong_by: Option<u64> = .None
+    missed: u64 = 0
+    /// When it may next be given up for that, and the wait after the last time.
+    deaf_after: u64 = 0
+    deaf_wait: u64 = 0
     /// When to fetch again what shows, and whether titles came or went.
     renew_at: Option<u64> = .None
     lists_too: bool = false
@@ -95,7 +114,10 @@ fn State.tick_wire(mut s: State) {
     if s.wire.alive_at is .Some(at) && at <= s.now {
         s.wire.alive_at = .Some(s.now + s.wire.alive_every)
         s.outbox.push(.SendWire("{\"MessageType\":\"KeepAlive\"}"))
+        // One that goes unanswered is enough for a server that never does.
+        if s.wire.pongs || s.wire.pinged.is_none() { s.ping() }
     }
+    if s.wire.pong_by is .Some(at) && at <= s.now { s.on_no_pong() }
     if s.wire.ask_at is .Some(at) && at <= s.now { s.ask_awake() }
     // Behind a film nobody looks. It is done once that ends.
     if s.wire.renew_at is .Some(at) && at <= s.now && !s.player.fills() {
@@ -107,10 +129,31 @@ fn State.tick_wire(mut s: State) {
     }
 }
 
+fn State.ping(mut s: State) {
+    s.wire.pinged = .Some(s.wire.pinged ?? s.now)
+    s.outbox.push(.PingWire)
+    if s.wire.pongs && s.wire.pong_by.is_none() { s.wire.pong_by = .Some(s.now + PONG_WAIT) }
+}
+
+/// Once more, and then nothing says that it broke off, so it is taken to have. Not over and over: each time
+/// fetches everything anew, and something on the way may only be losing pongs.
+fn State.on_no_pong(mut s: State) {
+    s.wire.pong_by = .None
+    s.wire.missed += 1
+    if s.wire.missed < PONGS_MISSED { s.ping(); return }
+    s.wire.missed = 0
+    if s.now < s.wire.deaf_after { return }
+    let again = s.now < s.wire.deaf_after + s.wire.deaf_wait
+    s.wire.deaf_wait = if again { std.num.min<u64>(s.wire.deaf_wait * 2, LONGEST_DEAF_WAIT) } else { DEAF_WAIT }
+    s.wire.deaf_after = s.now + s.wire.deaf_wait
+    let _ = s.on_wire(WIRE_CLOSED, [])
+}
+
 fn Wire.next_tick(l: Wire, film: bool) -> Option<u64> {
     let at = l.open_at
     if l.alive_at is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
     if l.ask_at is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
+    if l.pong_by is .Some(x) { at = .Some(std.num.min<u64>(at ?? x, x)) }
     if l.renew_at is .Some(x) && !film { at = .Some(std.num.min<u64>(at ?? x, x)) }
     at
 }
@@ -119,20 +162,35 @@ fn Wire.next_tick(l: Wire, film: bool) -> Option<u64> {
 pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
     // Before it is opened, this is still the line of the account used before.
     if s.session.is_none() || s.wire.open_at.is_some() { return false }
+    // Whatever comes shows that it is there.
+    s.wire.pong_by = .None
+    s.wire.missed = 0
+    if status == WIRE_PONG {
+        // Where answers always take longer, a late one says nothing.
+        if s.wire.pinged is .Some(at) && s.now <= at + PONG_WAIT { s.wire.pongs = true }
+        return false
+    }
     if status == WIRE_CLOSED {
+        s.wire.pinged = .None
+        s.wire.pongs = false
         s.wire.up = false
         s.wire.alive_at = .None
         s.wire.ask_at = .None
         s.wire.tries = std.num.min<u64>(s.wire.tries + 1, 6)
         s.wire.open_at = .Some(s.now + std.num.min<u64>(SECOND << s.wire.tries, LONGEST_WAIT))
+        // News may be lost while it is down, so nothing from before stays good.
+        s.changes += 1
         return false
     }
     let .Some(m) = decoded<Said>(body) else { return false }
     if !s.wire.up {
         s.wire.up = true
+        s.wire.ever_up = true
         s.wire.was_away = s.wire.tries > 0
         s.wire.tries = 0
         s.wire.asks = 0
+        // What was fetched while it was down may have missed something.
+        s.changes += 1
         s.ask_awake()
     }
     match m.message_type {
@@ -141,7 +199,8 @@ pub fn State.on_wire(mut s: State, status: i32, body: [u8]) -> bool {
             s.wire.alive_at = .Some(s.now)
         }
         "LibraryChanged" => s.renew_soon(true)
-        "UserDataChanged" => if decoded<SaidSeen>(body) is .Some(x) && x.data.user_id == s.uid() { s.on_seen(x.data.user_data_list) }
+        // A change also when the page in sight says so already: others may not.
+        "UserDataChanged" => if decoded<SaidSeen>(body) is .Some(x) && x.data.user_id == s.uid() { s.changes += 1; s.on_seen(x.data.user_data_list) }
         // It may be about what they can see.
         "UserUpdated" => { s.send(.Me, Request.me()); s.renew_soon(true) }
         "SyncPlayGroupUpdate" => s.on_party_news(body)
@@ -170,12 +229,13 @@ fn State.on_awake(mut s: State, id: u64, status: i32) {
     // A proxy in front of it has words of its own for that, or it doesn't get to answer in time.
     if status < 0 || status >= 500 {
         s.wire.was_away = true
-        s.wire.ask_at = .Some(s.now + std.num.min<u64>(s.wire.asks, 15) * 2 * SECOND)
+        s.wire.ask_at = .Some(s.now + std.num.min<u64>(s.wire.asks * 2 * SECOND, LONGEST_WAIT))
         return
     }
     // What changed meanwhile, and what the app may not have learnt when it began.
     if s.wire.was_away {
         s.renew_soon(true)
+        s.outbox.push(.RetryPictures)
         s.send(.Me, Request.me())
         s.send(.Wishes, Request.wishes(s.uid()))
     }
@@ -186,20 +246,34 @@ fn State.on_awake(mut s: State, id: u64, status: i32) {
 }
 
 fn State.renew_soon(mut s: State, lists: bool) {
+    s.changes += 1
     s.wire.renew_at = .Some(s.now + SETTLE)
     if lists { s.wire.lists_too = true }
 }
 
-/// The user saw or liked something, here or elsewhere.
+/// The user saw or liked something, here or elsewhere. A long series marked at once names hundreds of titles, so
+/// all that shows is gone over once, not once for each of them.
 fn State.on_seen(mut s: State, all: Vec<Seen>) {
+    let told: Map<str, UserData> = Map.new()
+    for x in all { told.insert(x.item_id.clone(), UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count }) }
+    // What this app plays it knows better itself.
+    let own: Option<str> = if s.player.is_open() { .Some(s.player.kept_as.clone()) } else { .None }
+    let met: Set<str> = Set.new()
     let news = false
+    s.every_copy { mut i =>
+        let id = i.id
+        if told.lookup(id) is .Some(now) {
+            let _ = met.insert(id.clone())
+            if i.user_data != now {
+                news = true
+                if own != .Some(id.clone()) { i.user_data = now }
+            }
+        }
+    }
+    // A title met nowhere may be on a shelf by now. `find` looks in a few more places, such as the cast of a title.
     for x in all {
-        let now = UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count }
-        if s.find(x.item_id) is .Some(i) && i.user_data == now { continue }
-        news = true
-        // What this app plays it knows better itself.
-        if s.player.is_open() && s.player.kept_as == x.item_id { continue }
-        s.each_copy(x.item_id) { mut d => d = now }
+        if news { break }
+        if !met.contains(x.item_id) { news = !(s.find(x.item_id) is .Some(i) && told.lookup(x.item_id) == .Some(i.user_data)) }
     }
     // Shelves such as Continue Watching have other titles now.
     if news { s.renew_soon(false) }

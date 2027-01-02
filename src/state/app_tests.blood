@@ -8,17 +8,20 @@ fn act(mut s: State, move m: Msg) {
 
 fn press(mut s: State, c: Control) { act(mut s, .Player(c)) }
 
+/// Whether the answer to request `id` still counts. A search that was overtaken may run on, but nobody waits for it.
+fn awaited(s: State, id: u64, url: str) -> bool { s.tags.get_view(id) is .Some(t) && (!url.contains("searchTerm=") || t is .Search { .. }) }
+
 /// How many requests with `part` in their URL still wait for an answer.
 fn waiting(s: State, part: str) -> u64 {
     let n: u64 = 0
-    for j in s.outbox { if j is .Http { id, url, .. } && s.tags.contains(id) && url.contains(part) { n += 1 } }
+    for j in s.outbox { if j is .Http { id, url, .. } && awaited(s, id, url) && url.contains(part) { n += 1 } }
     n
 }
 
 /// Answers the oldest waiting request with `part` in its URL. False when there is none.
 fn answer(mut s: State, part: str, status: i32, body: str) -> bool {
     let found: u64 = 0
-    for j in s.outbox { if j is .Http { id, url, .. } && found == 0 && s.tags.contains(id) && url.contains(part) { found = id } }
+    for j in s.outbox { if j is .Http { id, url, .. } && found == 0 && awaited(s, id, url) && url.contains(part) { found = id } }
     if found == 0 { return false }
     s.on_reply(found, status, std.bytes.of_str(body))
     true
@@ -27,7 +30,7 @@ fn answer(mut s: State, part: str, status: i32, body: str) -> bool {
 /// The same for the newest one: answers may arrive in another order than they were asked for.
 fn answer_newest(mut s: State, part: str, status: i32, body: str) -> bool {
     let found: u64 = 0
-    for j in s.outbox { if j is .Http { id, url, .. } && s.tags.contains(id) && url.contains(part) { found = id } }
+    for j in s.outbox { if j is .Http { id, url, .. } && awaited(s, id, url) && url.contains(part) { found = id } }
     if found == 0 { return false }
     s.on_reply(found, status, std.bytes.of_str(body))
     true
@@ -49,6 +52,7 @@ fn told(s: State) -> Vec<str> {
             .Set { name, value } => out.push("$name=$value")
             .Load(l) => out.push("${if l.follow { "follow" } else { "load" }} ${l.url} start=${decimal(l.start)} aid=${l.audio} sid=${l.subtitle}")
             .ClosePlayer => out.push("close")
+            .DropPlayer => out.push("drop")
             _ => {}
         }
     }
@@ -144,6 +148,44 @@ test "connecting tells a Jellyfin server from any other site" {
     act(mut s, .Connect)
     assert answer(mut s, "/System/Info/Public", 200, "{\"ServerName\":\"Nas\",\"Version\":\"12.4.0\",\"Id\":\"x\"}")
     assert s.form.stage == .Account && s.form.server_name == "Nas" && s.form.url == "http://nas:8096" && s.form.error.is_empty()
+}
+
+test "a corrected address takes the place of one still being tried" {
+    let s = State {}
+    act(mut s, .Typed { field: .Server, text: "silent:8096" })
+    act(mut s, .Connect)
+    let first: u64 = 0
+    for j in s.outbox { if j is .Http { id, .. } { first = id } }
+    act(mut s, .Typed { field: .Server, text: "nas:8096" })
+    act(mut s, .Connect)
+    assert waiting(s, "http://nas:8096/System/Info/Public") == 1 && waiting(s, "silent") == 0
+    let called_off = false
+    for j in s.outbox { if j is .Cancel(id) && id == first { called_off = true } }
+    assert called_off
+
+    // What the first one had to say may have been on its way already.
+    s.on_reply(first, -1001, std.bytes.of_str(""))
+    assert s.form.busy && s.form.error.is_empty()
+    s.on_moved(first, "http://elsewhere/System/Info/Public")
+    s.on_reply(first, 200, std.bytes.of_str("{\"ServerName\":\"Old\",\"Id\":\"old\"}"))
+    assert s.form.busy && s.form.stage == .Server && s.form.url == "http://nas:8096" && waiting(s, "/Users/Public") == 0
+
+    assert answer(mut s, "/System/Info/Public", 200, "{\"ServerName\":\"Nas\",\"Id\":\"x\"}")
+    assert s.form.stage == .Account && s.form.server_name == "Nas" && s.form.url == "http://nas:8096" && !s.form.busy
+}
+
+test "the address being tried isn't asked again, however it is typed" {
+    let s = State {}
+    act(mut s, .Typed { field: .Server, text: "nas:8096" })
+    act(mut s, .Connect)
+    for text in ["nas:80", "", "http://NAS:8096/"] {
+        act(mut s, .Typed { field: .Server, text: text.clone() })
+    }
+    act(mut s, .Connect)
+    act(mut s, .Typed { field: .Server, text: "" })
+    act(mut s, .Connect)
+    assert waiting(s, "/System/Info/Public") == 1 && s.form.busy
+    for j in s.outbox { assert !(j is .Cancel(_)) }
 }
 
 test "signing in keeps the session and loads the home page" {
@@ -244,6 +286,21 @@ test "no number of days ends the app" {
     for (days, since) in [(0u64, ""), (365, "2025-12-24"), (std.u64.MAX, "1970-01-01")] {
         s.prefs.next_up_days = days
         assert s.next_up("").path.contains(if since.is_empty() { "/Shows/NextUp" } else { "nextUpDateCutoff=$since" })
+    }
+}
+
+test "what a start asks for already knows the time" {
+    provide { std.sys.Clock.Live } {
+        let s = State.at_start(Prefs {})
+        s.enter(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+        let since: u64 = 0
+        for j in s.outbox {
+            if j is .Http { url, .. } && url.contains("nextUpDateCutoff=") {
+                since += 1
+                assert !url.contains("nextUpDateCutoff=1970")
+            }
+        }
+        assert since == 1
     }
 }
 
@@ -852,7 +909,46 @@ test "a page of shelves is empty once the last of them is" {
     assert !s.page().loading && waiting(s, "/LiveTv/Recordings") == 0
 }
 
-test "an empty search box calls off what is being looked for" {
+/// Whether request number `n`, from 0, with `part` in its URL was called off.
+fn called_off(s: State, part: str, n: u64) -> bool {
+    let ids: Vec<u64> = []
+    for j in s.outbox { if j is .Http { id, url, .. } && url.contains(part) { ids.push(id) } }
+    for j in s.outbox { if j is .Cancel(id) && id == ids[n] { return true } }
+    false
+}
+
+/// An answer to the first request with `part` in its URL, whether or not anybody waits for it.
+fn arrives(mut s: State, part: str, status: i32, body: str) {
+    let found: u64 = 0
+    for j in s.outbox { if j is .Http { id, url, .. } && found == 0 && url.contains(part) { found = id } }
+    s.on_reply(found, status, std.bytes.of_str(body))
+}
+
+fn search_for(mut s: State, text: str) {
+    act(mut s, .Typed { field: .Search, text: text.clone() })
+    s.now += SECOND
+    let _ = s.tick()
+}
+
+test "typing on leaves the oldest search of each place to arrive, and never shows it" {
+    let s = signed_in()
+    for text in ["m", "ma", "mat", "matr"] { search_for(mut s, text) }
+    let asked = ["/Items?userId=u&searchTerm=", "/Artists?userId=u&searchTerm=", "/Persons?userId=u&searchTerm="]
+    // The first one keeps its connection, the two between are called off.
+    for place in asked {
+        assert !called_off(s, place, 0) && called_off(s, place, 1) && called_off(s, place, 2) && !called_off(s, place, 3)
+    }
+    for place in asked { arrives(mut s, place, 200, list_json([movie_json("old", "")], 1)) }
+    assert !s.has_shelves(s.search.shelves) && !s.has_shelves(s.search.fresh) && s.search.answered.is_empty() && s.tags.len() > 0
+    assert answer(mut s, "/Items?userId=u&searchTerm=matr&", 200, list_json([movie_json("1", "")], 1)) && s.search.answered == "matr"
+    // Nor does the failing of an old one say anything.
+    search_for(mut s, "matri")
+    search_for(mut s, "matrix")
+    arrives(mut s, "/Items?userId=u&searchTerm=matri&", 500, "")
+    assert s.page().error.is_empty() && s.toasts.is_empty()
+}
+
+test "an empty search box shows nothing of what was being looked for" {
     let s = signed_in()
     act(mut s, .Typed { field: .Search, text: "ma" })
     s.now += SECOND
@@ -862,6 +958,8 @@ test "an empty search box calls off what is being looked for" {
     s.now += SECOND
     s.tick()
     assert waiting(s, "searchTerm") == 0 && s.search.answered.is_empty()
+    arrives(mut s, "/Items?userId=u&searchTerm=ma&", 200, list_json([movie_json("1", "")], 1))
+    assert s.search.answered.is_empty() && !s.has_shelves(s.search.shelves)
 }
 
 test "artists found before the titles stay when the same is searched anew" {

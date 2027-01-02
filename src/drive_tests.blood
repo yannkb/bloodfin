@@ -177,7 +177,8 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
         if turns < 3 || now - since < 30000000 { continue }
         if at >= steps.len() {
             left = now
-            post(mut r, ui.engine.EV_QUIT, 0, 0, 0)
+            // As Cmd+Q does. The step `quit` takes the window's close button.
+            post(mut r, ui.engine.EV_QUIT, ui.QUIT_APP, 0, 0)
             continue
         }
         let line: str = steps[at].trim()
@@ -231,7 +232,7 @@ fn follow(steps: Vec<str>, move s: State, move o: Outside) -> str needs { ui.Win
             "enter" => for c in ((try std.sys.Fs.read_text(words[1])).ok() ?? "").trim().chars() { post(mut r, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
             // The file the next file dialog gives.
             // What the window for long texts would send.
-            "edits" => { let text = rest[words[1].len() + 1..rest.len()].clone(); s.edit(words[1].clone(), .Text, text) }
+            "edits" => { let text = rest[words[1].len() + 1..rest.len()].clone(); s.edit(words[1].clone(), .Text, text); s.revision += 1 }
             "opened" => std.sys.Stdio.eprintln("opened: ${std.text.join(ui.desktop.MemoryDesktopCtrl.opened_urls(), " ")}")
             "choose" => ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([rest.clone()]))
             "key" => press_key(mut r, words[1])

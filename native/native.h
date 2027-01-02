@@ -12,17 +12,18 @@ void jf_mpv_close(uint64_t player); // ends in the background
 void jf_mpv_finish(void); // waits for the players still ending, two seconds at most
 void jf_mpv_command(uint64_t player, const uint8_t *args, size_t len); // arguments, each ending in NUL
 void jf_mpv_set(uint64_t player, const uint8_t *name, size_t name_len, const uint8_t *value, size_t value_len);
+int32_t jf_mpv_length_news(double was, double now); // whether a length is worth telling after `was`, NAN for none
 void jf_mpv_observe(uint64_t player, uint64_t id, const uint8_t *name, size_t len, int32_t format); // an mpv_format
 void jf_mpv_unobserve(uint64_t player, uint64_t id); // everything observed with that id
-double jf_mpv_clock(uint64_t player, double *cached); // the position and the end of the cache in seconds, NAN while unknown
+double jf_mpv_clock(uint64_t player, double *cached, double *flow); // the position and the end of the cache in seconds, and the bytes a second that come in, NAN while unknown
 void jf_mpv_resize(uint64_t player, uint32_t w, uint32_t h); // in pixels
 void jf_mpv_layer(uint64_t player, uint64_t layer); // frames go there from now on, see `jf_video_open`; 0 for none
 void jf_mpv_seen(int32_t on); // whether anyone can see the window; frames nobody sees aren't drawn
 uint64_t jf_mpv_frame(uint64_t player); // grows with each finished frame, 0 before the first
 int32_t jf_mpv_show(uint64_t player, uint64_t window, uint32_t slot); // binds the newest frame; 1 when bound
 // The next event the app follows: a JF_EV_* kind, or 0 once the queue is empty. `name` gets the property's
-// name padded with zeros; a text is fetched with `jf_mpv_text`. "time-pos" and "demuxer-cache-time" never
-// come up here, only in `jf_mpv_clock`.
+// name padded with zeros; a text is fetched with `jf_mpv_text`. "time-pos" and "demuxer-cache-time" never come
+// up here, only in `jf_mpv_clock`. So does the number "cache-speed", which also comes up once a film goes on again.
 int32_t jf_mpv_next(uint64_t player, uint8_t *name, size_t name_cap, double *number, uint64_t *text_len);
 void jf_mpv_text(uint8_t *dst, size_t cap);
 
@@ -42,7 +43,8 @@ void jf_http_start(uint64_t id, const uint8_t *method, size_t method_len, const 
 // A picture, cached on disk and answered as RGBA: its middle in the shape of `w` by `h` and no larger, or all
 // of it with `whole`. With `w` 0 the file as it is.
 void jf_picture_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len, uint32_t w, uint32_t h, int32_t whole);
-// A sheet of small pictures, kept unpacked for `jf_sheet_crop`, which copies a part as RGBA; 0 when it is gone.
+// A sheet of small pictures, unpacked for `jf_sheet_crop`, which copies a part as RGBA; 0 when it is gone.
+// The last two stay unpacked. Up to 32 MB aren't fetched again until `jf_sheets_drop`.
 void jf_sheet_start(uint64_t id, const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len);
 int32_t jf_sheet_crop(uint64_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst, size_t cap);
 void jf_sheets_drop(void);
@@ -71,14 +73,19 @@ void jf_http_take(uint8_t *dst, size_t cap); // copies that request's body and f
 void jf_line_open(const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len);
 void jf_line_send(const uint8_t *message, size_t len);
 void jf_line_close(void);
+// Its answer is a JF_LINE_PONG.
+void jf_line_ping(void);
 
 #define JF_LINE UINT64_MAX
 #define JF_LINE_CLOSED 0
 #define JF_LINE_MESSAGE 1
+#define JF_LINE_PONG 2
 
 // --- macOS (mac.m)
 void jf_app_setup(void);
 int32_t jf_modifiers(void); // the keys held now: 1 for Command, 2 for Shift
+// 1 while nothing should be got ready unasked: the window can't be seen, the line is expensive or constrained, or memory is short
+int32_t jf_holds_back(uint64_t window);
 int32_t jf_right_click(void); // 1 once for each right click in a window, or click with Ctrl held
 uint64_t jf_video_open(uint64_t window); // a layer for `jf_mpv_layer` behind the window's UI, 0 without a window
 void jf_video_close(void);

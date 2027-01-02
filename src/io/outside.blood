@@ -12,7 +12,7 @@ const FULL: i32 = 1
 /// The film is there to see in the small window, not on its way there or back.
 const OUT: i32 = 2
 
-/// Pictures kept as textures. The window has room for 256, and each poster takes 0.8 MB. While a film plays
+/// Pictures kept as textures. The window has room for 1,024, and each poster takes 0.8 MB. While a film plays
 /// the pages' own are of no use, and come back from the disk.
 const PICTURE_ROOM: u64 = 150
 const PICTURE_ROOM_PLAYING: u64 = 24
@@ -21,6 +21,11 @@ const PICTURE_BYTES: u64 = 160000000
 /// Copying a poster to the graphics card takes a fraction of a millisecond; many at once would drop a frame.
 const UPLOADS_PER_TURN: u64 = 16
 const PICTURE_RETRY: u64 = 30 * SECOND
+/// How many photos of the viewer may be on their way at once: the server takes far longer for one of them than for a
+/// poster, and goes on making it after the request was dropped.
+const PHOTOS_AT_ONCE: u64 = 2
+/// How long a photo nobody wants any more keeps its place, so that the server finishes what it has begun.
+const PHOTO_GRACE: u64 = SECOND
 const NOT_KEPT: str = "The change to who is signed in couldn't be saved."
 /// The longest the window's loop sleeps when nothing is due.
 const LONGEST_SLEEP: u64 = 60 * SECOND
@@ -29,6 +34,13 @@ const DISK_SHARE: f64 = 4.0
 /// With less than this left on the disk, in bytes, nothing is read ahead onto it. Looked at every so often.
 const LEAST_ROOM: f64 = 3000000000.0
 const ROOM_EVERY: u64 = 20 * SECOND
+/// So many seconds of the next title are read ahead while it waits in mpv: enough for it to start, and no more.
+const WAIT_SECS: f64 = 30.0
+/// mpv's own `cache-secs`: as far as the memory it may take reaches.
+const ALL_SECS: f64 = 3600000.0
+/// What is read ahead of a file nobody has asked for. All that `unveil` sets again is in here, so that mpv puts it
+/// back after the file, and none of it stays on for the next one.
+const LITTLE_AHEAD: str = "cache-on-disk=no,cache-secs=2,demuxer-max-bytes=2MiB,demuxer-max-back-bytes=1MiB"
 
 pub struct Outside {
     /// Where settings are kept, or "" to keep nothing.
@@ -46,6 +58,12 @@ pub struct Outside {
     /// The film is read ahead onto the disk, and when to look at the room left there.
     far: bool = false
     room_at: u64 = 0
+    /// mpv's `cache-secs` for what plays now and for the next file, which a follow load would mix with `far`.
+    secs: f64 = ALL_SECS
+    next_secs: f64 = ALL_SECS
+    next_id: str = ""
+    /// The next title waits in mpv with only `WAIT_SECS` read ahead.
+    held: bool = false
     /// The newest frame shown, when frames aren't shown in a layer.
     frame: u64 = 0
     layer: u64 = 0
@@ -92,6 +110,10 @@ pub struct Outside {
     /// When each picture may be asked for (again): never while it is on its way.
     asked: Map<str, u64> = Map.new()
     waiting: Map<u64, Picture> = Map.new()
+    /// When each picture on its way was handed over.
+    since: Map<u64, u64> = Map.new()
+    /// When a photo nobody wants any more loses its place.
+    picture_wake: Option<u64> = .None
     /// The turn each picture that is there was last drawn in.
     used: Map<str, u64> = Map.new()
     turns: u64 = 0
@@ -116,6 +138,24 @@ pub struct Outside {
     playing: bool = false
     stats: bool = false
     on_top: bool = false
+    /// The list moved far enough to draw other rows of it.
+    moved: bool = false
+}
+
+/// The state the app starts with. It has the time at once: `enter` builds the first requests before the first turn.
+pub fn State.at_start(move prefs: Prefs) -> State needs { std.sys.Clock } {
+    // Without `now` a notice would be over before it shows.
+    let s = State { now: std.perf.now_ns(), prefs: move prefs }
+    s.read_clock()
+    s
+}
+
+/// The time of day, and what local time adds to it.
+fn State.read_clock(mut s: State) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    s.zone = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
+    s.minutes = ((wall.ns / 1000000000 + s.zone) / 60 % 1440).to_u64()
+    s.wall = wall.ns / 1000000000
 }
 
 /// One turn. `want` is what the last frame drawn left behind. False once the app should end.
@@ -157,6 +197,7 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         for j in std.mem.take(mut s.outbox) { o.carry_out(mut s, mut r, j) }
         changed = true
     }
+    o.hold_ahead(s)
     if o.unkept {
         o.unkept = false
         o.keep_prefs(mut s)
@@ -170,11 +211,10 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         o.face = face
         changed = true
     }
-    if changed { r.invalidate(ui.app.MAIN) }
+    if changed { s.revision += 1 }
+    if changed || std.mem.replace(mut o.moved, false) { r.invalidate(ui.app.MAIN) }
     // News from outside ends the sleep. A timer of the toolkit's would bring a message, and each message draws.
-    let until = s.next_tick() ?? s.now + LONGEST_SLEEP
-    if o.peeker.is_open() && o.peek_until > s.now { until = std.num.min<u64>(until, o.peek_until) }
-    r.set_idle_wait_ms(if o.slides { 12 } else if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 })
+    r.set_idle_wait_ms(o.sleep_ms(s, mut r))
 
     let .Some(by) = s.quit_by else { return true }
     if s.owes_reports() && s.now < by { return true }
@@ -183,21 +223,45 @@ pub fn Outside.turn(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     false
 }
 
+/// How long the window's loop may sleep after this turn, in milliseconds.
+fn Outside.sleep_ms(o: Outside, s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> u64 {
+    let until = s.next_tick() ?? s.now + LONGEST_SLEEP
+    if o.peeker.is_open() && o.peek_until > s.now { until = std.num.min<u64>(until, o.peek_until) }
+    if o.picture_wake is .Some(at) { until = std.num.min<u64>(until, at) }
+    let ms: u64 = if o.slides { 12 } else if until <= s.now { 0 } else { std.num.min<u64>(until - s.now, LONGEST_SLEEP) / 1000000 + 1 }
+    // A frame still to be drawn is drawn by the next `r.next`, which then sleeps. What it wants, such as pictures, is only
+    // read by the turn after that. A film that plays in the window has a turn soon in any case, and often a frame due:
+    // without the exception each would bring one more.
+    let film = s.player.fills() && s.player.started && !s.player.paused
+    if !film && frame_due(mut r) { std.num.min<u64>(ms, ui.app.ACTIVE_WAIT_MS) } else { ms }
+}
+
+/// Whether the window has changed since it was last drawn.
+fn frame_due(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let due = false
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lease) {
+        let slot = move lease
+        due = slot.session.has_work()
+        r.restore_slot(ix, move slot)
+    }
+    due
+}
+
 /// Reads what only the window knows: its size, the pointer, and where the long list is.
 fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost, Native, std.sys.Clock } {
     let changed = false
-    let wall = std.sys.Clock.wall()
-    let zone = (try std.sys.Clock.zone_offset(wall)).ok() ?? 0
-    s.minutes = ((wall.ns / 1000000000 + zone) / 60 % 1440).to_u64()
-    s.wall = wall.ns / 1000000000
-    if s.wall / 3600 != o.hour || zone != s.zone {
+    let zone = s.zone
+    s.read_clock()
+    if s.wall / 3600 != o.hour || s.zone != zone {
         o.hour = s.wall / 3600
-        let (at, then) = next_shift(s.wall, zone)
+        let (at, then) = next_shift(s.wall, s.zone)
         s.shift_at = at
         s.shift_zone = then
     }
-    s.zone = zone
     s.has_sheet = Native.has_sheet(r.window_handle(ui.app.MAIN)) != 0
+    s.holds_back = Native.holds_back(r.window_handle(ui.app.MAIN)) != 0
     let away = Native.is_away() != 0
     s.look_small(away, away && s.shrinks_by_itself() && Native.is_covered(r.window_handle(ui.app.MAIN)) != 0, o.small != 0)
     let screen = Native.window_fullscreen(r.window_handle(ui.app.MAIN))
@@ -216,7 +280,7 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
             changed = true
         }
         // A song has no picture to make room for.
-        if s.player.fills() && o.small == 0 { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
+        if s.player.fills() && s.player.opened && o.small == 0 { o.mpv.resize((info.w * info.scale).round().to_u32(), (info.h * info.scale).round().to_u32()) }
     }
 
     let .Some(ix) = r.find_slot(ui.app.MAIN) else { return changed }
@@ -265,7 +329,8 @@ fn Outside.look(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, 
                 let top = s.pages.len() - 1
                 if (rect.y - s.pages[top].list_y).abs() > s.h / 4.0 {
                     s.pages[top].list_y = rect.y
-                    changed = true
+                    // Which rows are in sight, not what they say.
+                    o.moved = true
                 }
             }
         }
@@ -327,6 +392,7 @@ fn Outside.replies(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Mai
         let bytes = std.bytes.Bytes.zeroed(len)
         Native.http_take(mut bytes)
         if id != WIRE { changed = true }
+        let _ = o.since.remove(id)
         if o.waiting.remove(id) is .Some(p) {
             uploads += 1
             o.asked.insert(p.path.clone(), s.now + PICTURE_RETRY)
@@ -368,27 +434,46 @@ fn Outside.keep_picture(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
     o.used.insert(p.path.clone(), o.turns)
 }
 
+/// One of the viewer's photos, which wait for each other. The one looked at closely doesn't: there is only ever one.
+fn Picture.takes_turns(p: Picture) -> bool { p.whole && p.w == PHOTO_SIDE }
+
+/// Whether a picture handed over at `since` still keeps its place at `now`.
+fn Picture.keeps_place(p: Picture, since: u64, now: u64, wanted: bool) -> bool { wanted || (p.takes_turns() && now < since + PHOTO_GRACE) }
+
 /// Asks for the pictures the last frame wanted and lacked, drops requests nobody waits for any more,
 /// and lets go of the textures unused for longest.
+/// A photo of the viewer goes out only while fewer than `PHOTOS_AT_ONCE` are on their way, the one that shows first, and
+/// one nobody wants any more is dropped after `PHOTO_GRACE`: the server goes on making a photo that was dropped.
 fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, want: Wants) needs { ui.WindowHost, Native } {
     let wanted: Set<str> = Set.new()
+    for p in want.pictures { let _ = wanted.insert(p.path.clone()) }
+    let stale: Vec<u64> = []
+    o.waiting.for_each { id, p => if !p.keeps_place(o.since.lookup(id) ?? 0, s.now, wanted.contains(p.path)) { stale.push(id) } }
+    for id in stale {
+        Native.http_cancel(id)
+        let _ = o.since.remove(id)
+        if o.waiting.remove(id) is .Some(p) { let _ = o.asked.remove(p.path) }
+    }
+    let photos: u64 = 0
+    o.waiting.for_each { _, p => if p.takes_turns() { photos += 1 } }
+    let seen: Set<str> = Set.new()
     for p in want.pictures {
-        if !wanted.insert(p.path.clone()) { continue }
+        if !seen.insert(p.path.clone()) { continue }
         if s.pictures.contains(p.path) { o.used.insert(p.path.clone(), o.turns); continue }
         if s.now < (o.asked.lookup(p.path) ?? 0) { continue }
+        if p.takes_turns() { if photos >= PHOTOS_AT_ONCE { continue }; photos += 1 }
         o.asked.insert(p.path.clone(), std.u64.MAX)
         let id = s.new_id()
         o.waiting.insert(id, p.clone())
+        o.since.insert(id, s.now)
         // Artwork to choose from isn't on the server yet.
         let url = if p.path.starts_with("/") { "${s.base()}${p.path}" } else { p.path.clone() }
         if p.path == APP_ICON { Native.icon_start(id, p.w) } else { Native.picture_start(id, std.bytes.of_str(url), [], p.w, p.h, if p.whole { 1 } else { 0 }) }
     }
-    let stale: Vec<u64> = []
-    o.waiting.for_each { id, p => if !wanted.contains(p.path) { stale.push(id) } }
-    for id in stale {
-        Native.http_cancel(id)
-        if o.waiting.remove(id) is .Some(p) { let _ = o.asked.remove(p.path) }
-    }
+    // A photo kept though nobody wants it is let go when its second is over, even if nothing else happens.
+    let wake: Option<u64> = .None
+    o.waiting.for_each { id, p => if !wanted.contains(p.path) { let at = (o.since.lookup(id) ?? 0) + PHOTO_GRACE; wake = .Some(std.num.min<u64>(wake ?? at, at)) } }
+    o.picture_wake = wake
     let room = if s.player.fills() { PICTURE_ROOM_PLAYING } else { PICTURE_ROOM }
     let bytes: u64 = 0
     s.pictures.for_each { _, t => bytes += t.bytes() }
@@ -407,6 +492,12 @@ fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
         let _ = o.used.remove(oldest)
         let _ = o.asked.remove(oldest)
     }
+}
+
+/// Forgets the wait after a failure. What is on its way stays so; what is here isn't asked for anyway.
+fn Outside.retry_pictures(mut o: Outside) {
+    let waited = [path.clone() for path in o.asked.keys_view() if o.asked.lookup(path) != .Some(std.u64.MAX)]
+    for path in waited { let _ = o.asked.remove(path) }
 }
 
 fn Texture.bytes(t: Texture) -> u64 { t.w.to_u64() * t.h.to_u64() * 4 }
@@ -438,10 +529,10 @@ fn Outside.player_news(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app
     while o.mpv.next() is .Some(e) {
         if e is .Number { name, value } { match name { "video-params/aspect" => o.shape = value, "video-params/rotate" => o.lies = value == 90.0 || value == 270.0, _ => {} } }
         s.on_news(e.clone())
-        changed = true
+        if s.player.is_open() { changed = true }
     }
-    let (at, cached) = o.mpv.clock()
-    s.on_clock(at, cached)
+    let (at, cached, flow) = o.mpv.clock()
+    s.on_clock(at, cached, flow)
     if o.layer != 0 { return changed }
     let newest = o.mpv.frame()
     if newest != o.frame && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) {
@@ -587,8 +678,9 @@ fn Outside.open_player(mut o: Outside, mut s: State) -> bool needs { Native } {
 fn Outside.make_screen(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
     if o.layer == 0 && s.prefs.own_layer {
         o.layer = Native.video_open(r.window_handle(ui.app.MAIN))
-        if o.layer != 0 { o.mpv.show_in(o.layer) }
     }
+    // A new mpv has to be told, too.
+    if o.layer != 0 { o.mpv.show_in(if o.small != 0 { o.small } else { o.layer }) }
     s.player.layered = o.layer != 0
     // What follows leaves the picture that shows alone.
     if o.layer == 0 && !(l.follow && o.frame != 0) && ui.ExternalSlot.new(VIDEO_SLOT) is .Some(slot) { r.with_window(ui.app.MAIN) { mut w => { let _ = reserve_video_slot(mut w, slot) } } }
@@ -621,24 +713,61 @@ fn Outside.small_window(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.ap
 /// Opens a stream now, or has it follow the current one.
 fn Outside.load(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
     if !o.open_player(mut s) {
-        s.fail_playback(s.player.key, "The video engine didn't start.")
+        if l.unseen { s.give_up_ready() } else { s.fail_playback(s.player.key, "The video engine didn't start.") }
         return
     }
-    if l.video { o.make_screen(mut s, mut r, l) }
-    // Twenty minutes ahead in one go, on the disk instead of in memory: a weak connection has time to recover,
-    // and the server's disk can rest. mpv only ever adds to the file, and drops it when the film ends.
-    let room = o.disk_room()
-    o.far = s.prefs.read_ahead && !s.player.near && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < room && room > LEAST_ROOM && !o.dir.is_empty()
-    let ahead = if o.far { "cache-on-disk=yes,cache-secs=1200,demuxer-max-bytes=100MiB,demuxer-max-back-bytes=30MiB" } else { "demuxer-max-bytes=150MiB,demuxer-max-back-bytes=50MiB" }
+    // Without a place for the picture none is drawn, and without one mpv keeps no frames of it for the screen.
+    if l.video && !l.unseen { o.make_screen(mut s, mut r, l) }
+    // Nobody has asked for it: only so much that it starts at once.
+    let ahead = if l.unseen { LITTLE_AHEAD.clone() } else { std.text.join(["${name}=${value}" for (name, value) in o.read_ahead(s, l)], ",") }
+    if l.follow {
+        o.next_secs = if o.far { 1200.0 } else { ALL_SECS }
+        o.next_id = if s.player.ahead is .Some(a) { a.item.id.clone() } else { "" }
+    } else {
+        o.secs = if o.far { 1200.0 } else { ALL_SECS }
+        o.next_id = ""
+    }
     // A list with the name of a film would send mpv to any address. What follows a real one mustn't be opened early:
     // mpv does that by the rules of what plays.
-    let lists = if l.list { "access-references=yes,demuxer-lavf-o=,prefetch-playlist=no" } else { std.text.join(one_file(), ",") }
+    let lists = if l.list { "access-references=yes,demuxer-lavf-o=,prefetch-playlist=no" } else if l.fast { "access-references=no,demuxer-lavf-o=[protocol_whitelist=none,fflags=+fastseek]" } else { std.text.join(one_file(), ",") }
+    // mpv opens the next title early by the options of the one that plays. Taking the switch out of that one, once it
+    // is open, keeps the next from inheriting it; the switch is never put in this way.
+    if l.unswitch { o.mpv.set("file-local-options/demuxer-lavf-o", "protocol_whitelist=none") }
     let options = "start=${if l.start > 0.0 { decimal(l.start) } else { "none" }},aid=${l.audio},sid=${l.subtitle},secondary-sid=no,vid=${if l.video { "auto" } else { "no" }},volume-gain=${decimal(l.gain)},$lists,$ahead"
     if !l.follow {
         o.mpv.set("sub-delay", decimal(s.player.subtitle_delay))
         o.mpv.set("pause", if l.paused { "yes" } else { "no" })
     }
     o.mpv.command(["loadfile", l.url.clone(), if l.follow { "append-play" } else { "replace" }, "-1", options])
+}
+
+/// Keeps the next video from being read to its end while it waits in mpv, and gives the read-ahead back when it plays.
+fn Outside.hold_ahead(mut o: Outside, s: State) needs { Native } {
+    if !o.next_id.is_empty() && s.player.item.id == o.next_id { o.secs = o.next_secs; o.next_id = "" }
+    let waits = s.holds_ahead()
+    if waits == o.held { return }
+    o.held = waits
+    if !o.mpv.is_open() { return }
+    if waits { o.mpv.set("cache-secs", decimal(WAIT_SECS)) }
+    else { o.mpv.set("cache-secs", decimal(o.secs)) }
+}
+
+/// What is read ahead of what plays. Twenty minutes in one go, on the disk instead of in memory: a weak connection has
+/// time to recover, and the server's disk can rest. mpv only ever adds to the file, and drops it when the film ends.
+fn Outside.read_ahead(mut o: Outside, s: State, l: Load) -> Vec<(str, str)> needs { Native } {
+    let room = o.disk_room()
+    o.far = s.prefs.read_ahead && !s.player.near && l.video && l.size > 0 && l.size.to_f64() * DISK_SHARE < room && room > LEAST_ROOM && !o.dir.is_empty()
+    if o.far { [("cache-on-disk", "yes"), ("cache-secs", "1200"), ("demuxer-max-bytes", "100MiB"), ("demuxer-max-back-bytes", "30MiB")] } else { [("demuxer-max-bytes", "150MiB"), ("demuxer-max-back-bytes", "50MiB")] }
+}
+
+/// What was opened before anyone asked shows now, reads ahead as usual and plays.
+fn Outside.unveil(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Main, Msg>, l: Load) needs { ui.WindowHost, Native } {
+    if l.video { o.make_screen(mut s, mut r, l) }
+    // Back from the little it was opened with.
+    o.mpv.set("cache-secs", "3600000")
+    for (name, value) in o.read_ahead(s, l) { o.mpv.set(name, value) }
+    o.secs = if o.far { 1200.0 } else { ALL_SECS }
+    o.mpv.set("pause", if l.paused { "yes" } else { "no" })
 }
 
 /// `ONE_FILE` as mpv's options.
@@ -691,6 +820,11 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .KeepAccounts => o.keep_accounts(mut s)
         .KeepPrefs => o.unkept = true
         .Load(l) => o.load(mut s, mut r, l)
+        .DropPlayer => {
+            o.mpv.close()
+            o.mpv = Mpv {}
+        }
+        .Unveil(l) => o.unveil(mut s, mut r, l)
         .Command(args) => o.mpv.command(args)
         .Set { name, value } => o.mpv.set(name, value)
         .NowPlaying => if s.player.is_open() {
@@ -708,6 +842,8 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
             o.mpv = Mpv {}
             o.end_peeks(mut r)
             o.far = false
+            o.held = false
+            o.next_id = ""
             o.frame = 0
             if o.layer != 0 { Native.video_close() }
             o.layer = 0
@@ -730,6 +866,10 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         }
         .PickFile(c) => o.pick_file(mut s, c)
         .Copy(text) => Native.copy_text(std.bytes.of_str(text))
+        .LookFor { token, all } => {
+            let there = o.look_for(all)
+            s.on_looked(all.clone(), there, token)
+        }
         .Fetch { id, url, token, name } => {
             let path = free_name(o.downloads, name)
             for d in mut s.downloads { if d.id == id { d.path = path.clone() } }
@@ -745,7 +885,9 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .Visit(url) => if !(try ui.desktop.open_url(url)).is_ok() { s.toast("This link can't be opened.") }
         .OpenWire { url, token } => Native.line_open(std.bytes.of_str(url), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, token)}"))
         .SendWire(text) => Native.line_send(std.bytes.of_str(text))
+        .PingWire => Native.line_ping()
         .CloseWire => Native.line_close()
+        .RetryPictures => o.retry_pictures()
     }
 }
 
@@ -760,6 +902,30 @@ fn free_name(dir: str, name: str) -> str needs { std.sys.Fs } {
         n += 1
     }
     path
+}
+
+/// Those of these titles whose file is in the Downloads folder already, by its name and its size.
+fn Outside.look_for(o: Outside, all: Vec<Item>) -> Vec<str> needs { std.sys.Fs } {
+    let there: Vec<str> = []
+    for i in all { if own_size(i) > 0 && o.there_already(file_name(i), own_size(i)) is .Some(_) { there.push(i.id.clone()) } }
+    there
+}
+
+/// The file among `name`, `name 2`… that is there whole, at that size.
+fn Outside.there_already(o: Outside, name: str, size: i64) -> Option<str> needs { std.sys.Fs } {
+    let end = name.len()
+    for n in 1..name.len() { if name.byte(n) == '.' { end = n } }
+    let path = "${o.downloads}/$name"
+    let n: u64 = 2
+    while n < 1000 {
+        match (try std.sys.Fs.stat(path)) {
+            .Ok(st) => if st.kind is .File && st.len == size.to_u64() { return .Some(path) }
+            .Err(_) => return .None
+        }
+        path = "${o.downloads}/${name[0..end]} $n${name[end..name.len()]}"
+        n += 1
+    }
+    .None
 }
 
 /// How far the running download has come.
