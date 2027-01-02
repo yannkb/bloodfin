@@ -210,25 +210,30 @@ int32_t jf_media_key(double *value) {
     return k.key;
 }
 
+// The interface's thread has no pool of its own: without these, a cover stayed for each title it played.
 void jf_now_playing(const uint8_t *title, size_t title_len, const uint8_t *artist, size_t artist_len, double duration, double position, double rate, int32_t video) {
-    MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
-    NSMutableDictionary *info = [center.nowPlayingInfo mutableCopy] ?: [NSMutableDictionary dictionary];
-    info[MPMediaItemPropertyTitle] = text(title, title_len);
-    info[MPMediaItemPropertyArtist] = text(artist, artist_len);
-    info[MPMediaItemPropertyPlaybackDuration] = @(duration);
-    info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(position);
-    info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
-    info[MPNowPlayingInfoPropertyMediaType] = @(video ? MPNowPlayingInfoMediaTypeVideo : MPNowPlayingInfoMediaTypeAudio);
-    center.nowPlayingInfo = info;
-    center.playbackState = rate > 0 ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+    @autoreleasepool {
+        MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
+        NSMutableDictionary *info = [center.nowPlayingInfo mutableCopy] ?: [NSMutableDictionary dictionary];
+        info[MPMediaItemPropertyTitle] = text(title, title_len);
+        info[MPMediaItemPropertyArtist] = text(artist, artist_len);
+        info[MPMediaItemPropertyPlaybackDuration] = @(duration);
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = @(position);
+        info[MPNowPlayingInfoPropertyPlaybackRate] = @(rate);
+        info[MPNowPlayingInfoPropertyMediaType] = @(video ? MPNowPlayingInfoMediaTypeVideo : MPNowPlayingInfoMediaTypeAudio);
+        center.nowPlayingInfo = info;
+        center.playbackState = rate > 0 ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+    }
 }
 
 void jf_now_playing_art(const uint8_t *image, size_t len) {
-    NSImage *img = len ? [[NSImage alloc] initWithData:[NSData dataWithBytes:image length:len]] : nil;
-    MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
-    NSMutableDictionary *info = [center.nowPlayingInfo mutableCopy] ?: [NSMutableDictionary dictionary];
-    info[MPMediaItemPropertyArtwork] = img ? [[MPMediaItemArtwork alloc] initWithBoundsSize:img.size requestHandler:^NSImage *(CGSize size) { return img; }] : nil;
-    center.nowPlayingInfo = info;
+    @autoreleasepool {
+        NSImage *img = len ? [[NSImage alloc] initWithData:[NSData dataWithBytes:image length:len]] : nil;
+        MPNowPlayingInfoCenter *center = MPNowPlayingInfoCenter.defaultCenter;
+        NSMutableDictionary *info = [center.nowPlayingInfo mutableCopy] ?: [NSMutableDictionary dictionary];
+        info[MPMediaItemPropertyArtwork] = img ? [[MPMediaItemArtwork alloc] initWithBoundsSize:img.size requestHandler:^NSImage *(CGSize size) { return img; }] : nil;
+        center.nowPlayingInfo = info;
+    }
 }
 
 void jf_now_playing_clear(void) {

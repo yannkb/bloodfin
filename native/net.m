@@ -340,12 +340,15 @@ void jf_sheet_start(uint64_t ident, const uint8_t *url, size_t url_len, const ui
 }
 
 int32_t jf_sheet_crop(uint64_t ident, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *dst, size_t cap) {
-    JfSheet *s;
-    @synchronized(replies) { for (JfSheet *one in sheets) if (one.ident == ident) s = one; }
-    if (!s || (size_t)x + w > s.w || (size_t)y + h > s.h || (size_t)w * h * 4 > cap) return 0;
-    const uint8_t *from = s.px.bytes;
-    for (uint32_t row = 0; row < h; row++) memcpy(dst + (size_t)row * w * 4, from + ((y + row) * s.w + x) * 4, (size_t)w * 4);
-    return 1;
+    // The caller has no pool of its own: without this one, each sheet that was cut from stayed for good.
+    @autoreleasepool {
+        JfSheet *s;
+        @synchronized(replies) { for (JfSheet *one in sheets) if (one.ident == ident) s = one; }
+        if (!s || (size_t)x + w > s.w || (size_t)y + h > s.h || (size_t)w * h * 4 > cap) return 0;
+        const uint8_t *from = s.px.bytes;
+        for (uint32_t row = 0; row < h; row++) memcpy(dst + (size_t)row * w * 4, from + ((y + row) * s.w + x) * 4, (size_t)w * 4);
+        return 1;
+    }
 }
 
 void jf_sheets_drop(void) {
