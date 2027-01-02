@@ -328,6 +328,24 @@ test "a search that fails leaves the page and what was typed on it" {
     assert identity(s.page().panel).contains(",\"Year\":1999,")
 }
 
+test "what a title may be shows in small pictures, and is told to the server as it came" {
+    let s = open_page("edit", "m", [("/Items/m?", TRACKS), ("/MetadataEditor", "{}")])
+    act(mut s, .Side("identify"))
+    assert answer(mut s, "/ExternalIdInfos", 200, "[]")
+    act(mut s, .Edit { path: "query", how: .Query, text: identity(s.page().panel) })
+    let (tmdb, other) = ("https://image.tmdb.org/t/p/original/a.jpg", "https://example.org/original/b.jpg")
+    assert answer(mut s, "/Items/RemoteSearch/Movie", 200, "[{\"Name\":\"A\",\"ImageUrl\":\"$tmdb\"},{\"Name\":\"B\",\"ImageUrl\":\"$other\"},{\"Name\":\"C\"}]")
+    let (seen, open): (Vec<str>, Vec<Msg>) = ([], [])
+    for r in s.rows_of(s.page().panel) { if r is .Gallery(all) { for t in all {
+        seen.push(if t.picture is .Some(x) { x.path.clone() } else { "" })
+        open.push(t.open[0].clone())
+    } } }
+    assert seen == ["https://image.tmdb.org/t/p/w342/a.jpg", other, ""]
+    act(mut s, open[0].clone())
+    act(mut s, .Answer)
+    assert sent(s, "/Items/RemoteSearch/Apply/m").contains(tmdb)
+}
+
 test "an accent in a date is only a wrong date" {
     let s = open_page("edit", "m", [("/Items/m?", "{\"Id\":\"m\",\"Type\":\"Movie\",\"Name\":\"Film\",\"PremiereDate\":\"2026-12-23T00:00:00.0000000Z\"}"), ("/MetadataEditor", "{}")])
     for typed in ["", "2026-12-2é", "2026-12-é3 and more"] {
