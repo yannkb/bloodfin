@@ -123,8 +123,20 @@ fn State.series_timer_rows(s: State, p: Panel) -> Vec<Row> {
 fn channels_rows(p: Panel) -> Vec<Row> {
     let out: Vec<Row> = [Row.Note("Choose for each channel where its programmes are in ${p.str("mapping.ProviderName")}.")]
     let all = p.each("mapping.TunerChannels")
+    let guide = p.each("mapping.ProviderChannels")
+    let names: Map<str, str> = Map.new()
+    for g in guide { names.insert(word(g, "Id"), word(g, "Name")) }
     // The server takes no channel out of the guide again, only another one in its place.
-    for i in 0..all.len() { out.push(p.pick("mapping.TunerChannels.$i.ProviderChannelId", word(all[i], "Name"), choices(p.each("mapping.ProviderChannels"), "Id", "Name", if word(all[i], "ProviderChannelId").is_empty() { "None" } else { "" }))) }
+    for i in 0..all.len() {
+        let path = "mapping.TunerChannels.$i.ProviderChannelId"
+        let now = word(all[i], "ProviderChannelId")
+        // Only the choices that are open hold the whole guide. A closed one shows the one it chose.
+        let of: Vec<(str, str)> = if p.open == path { choices(guide.clone(), "Id", "Name", if now.is_empty() { "None" } else { "" }) }
+            else if now.is_empty() { [("", "None")] }
+            else if names.lookup(now) is .Some(name) { [(now.clone(), name)] }
+            else { [] }
+        out.push(p.pick(path, word(all[i], "Name"), of))
+    }
     out
 }
 
