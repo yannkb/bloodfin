@@ -38,8 +38,10 @@ fn on(mut s: State, move m: Msg, mut c: ui.Cmds<Msg>) {
 
 /// `draw` with nothing wanted yet: only the last frame counts.
 fn draw_frame(s: State, mut v: ui.View<Msg>, mut want: Wants) {
-    want = Wants {}
-    draw(s, mut v, mut want)
+    let drawn = Wants {}
+    draw(s, mut v, mut drawn)
+    // The toolkit also draws to ask what an input hits. Such a draw leaves out what it doesn't ask, and isn't shown.
+    if !v.is_probe { want = drawn }
 }
 
 pub fn main() -> u8 {
