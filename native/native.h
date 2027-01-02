@@ -72,10 +72,13 @@ void jf_http_take(uint8_t *dst, size_t cap); // copies that request's body and f
 void jf_line_open(const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len);
 void jf_line_send(const uint8_t *message, size_t len);
 void jf_line_close(void);
+// Its answer is a JF_LINE_PONG.
+void jf_line_ping(void);
 
 #define JF_LINE UINT64_MAX
 #define JF_LINE_CLOSED 0
 #define JF_LINE_MESSAGE 1
+#define JF_LINE_PONG 2
 
 // --- macOS (mac.m)
 void jf_app_setup(void);

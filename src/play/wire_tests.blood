@@ -121,6 +121,111 @@ test "the server hears a sign of life twice in the time it allows" {
     assert n == 2
 }
 
+/// How often it was pinged.
+fn pings(s: State) -> u64 {
+    let n: u64 = 0
+    for j in s.outbox { if j is .PingWire { n += 1 } }
+    n
+}
+
+/// A connection whose server asks for a sign of life every 30 s, a ping sent on it.
+fn pinged() -> State {
+    let s = signed_in()
+    hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+    s.tick()
+    s
+}
+
+/// Lets so much time pass, waking for each thing that is due.
+fn wait_out(mut s: State, long: u64) {
+    let end = s.now + long
+    loop {
+        let .Some(at) = s.wire.next_tick(false) else { break }
+        if at > end { break }
+        s.now = at
+        let _ = s.tick()
+    }
+    s.now = end
+}
+
+test "a connection that stops answering pings is opened again after two" {
+    let s = pinged()
+    assert pings(s) == 1 && !s.on_wire(2, [])
+    s.now += 30 * SECOND
+    s.tick()
+    assert pings(s) == 2 && s.wire.next_tick(false) == .Some(s.now + 10 * SECOND)
+    // One that didn't come is asked for again, and anything said counts.
+    wait_out(mut s, 10 * SECOND)
+    assert pings(s) == 3 && s.wire.up
+    hears(mut s, "{\"MessageType\":\"KeepAlive\"}")
+    assert s.wire.pong_by.is_none() && s.wire.missed == 0
+    wait_out(mut s, 20 * SECOND)
+    wait_out(mut s, 19 * SECOND)
+    assert s.wire.up && opened(s) == 1
+    wait_out(mut s, 2 * SECOND)
+    assert !s.wire.up && s.wire.open_at.is_some()
+    wait_out(mut s, 3 * SECOND)
+    assert opened(s) == 2
+}
+
+test "a server that never answers a ping is pinged once and keeps its connection" {
+    let s = pinged()
+    wait_out(mut s, 3600 * SECOND)
+    assert s.wire.up && opened(s) == 1 && pings(s) == 1
+}
+
+test "pongs that get lost on the way open the connection again only so often" {
+    // Each new connection answers the first ping and no other.
+    let s = pinged()
+    let _ = s.on_wire(2, [])
+    let times: Vec<u64> = []
+    let start = s.now
+    for _ in 0..1440 {
+        wait_out(mut s, 5 * SECOND)
+        if !s.wire.up {
+            times.push((s.now - start) / SECOND)
+            wait_out(mut s, 3 * SECOND)
+            hears(mut s, "{\"MessageType\":\"ForceKeepAlive\",\"Data\":60}")
+            s.tick()
+            let _ = s.on_wire(2, [])
+        }
+    }
+    // Two hours and more: not one time in each minute, but further and further apart.
+    assert times.len() <= 6 && times[0] < 60
+    for i in 1..times.len() { assert times[i] - times[i - 1] >= 300 << std.num.min<u64>(i - 1, 3) }
+}
+
+test "an answer that comes after a deadline still counts, one that was never in time doesn't" {
+    let s = pinged()
+    let _ = s.on_wire(2, [])
+    s.now += 30 * SECOND
+    s.tick()
+    wait_out(mut s, 12 * SECOND)
+    assert s.wire.missed == 1
+    assert !s.on_wire(2, []) && s.wire.missed == 0 && s.wire.pong_by.is_none()
+    wait_out(mut s, 15 * SECOND)
+    assert s.wire.up && opened(s) == 1
+    // Where every answer takes 25 s, the connection is left to itself.
+    let slow = pinged()
+    wait_out(mut slow, 25 * SECOND)
+    let _ = slow.on_wire(2, [])
+    wait_out(mut slow, 3600 * SECOND)
+    assert slow.wire.up && opened(slow) == 1 && pings(slow) == 1
+}
+
+test "another account, or none, starts the counting of pongs anew" {
+    for how in [0i64, 1] {
+        let s = pinged()
+        s.keep_session(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+        s.know_also([boss()])
+        let _ = s.on_wire(2, [])
+        wait_out(mut s, 55 * SECOND)
+        assert !s.wire.up && s.wire.deaf_wait > 0
+        if how == 0 { act(mut s, .SwitchTo(0)) } else { s.sign_out() }
+        assert s.wire.deaf_wait == 0 && s.wire.deaf_after == 0 && s.wire.pinged.is_none() && !s.wire.pongs && s.wire.pong_by.is_none() && s.wire.missed == 0
+    }
+}
+
 test "what another user sends can't make this app call other addresses, or end it" {
     let s = signed_in()
     let from = s.outbox.len()

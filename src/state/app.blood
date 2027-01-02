@@ -372,6 +372,7 @@ pub enum Job {
     /// The live connection to the server; see `wire.blood`.
     OpenWire { url: str, token: str }
     SendWire(str)
+    PingWire
     CloseWire
     /// The server is back, so pictures that failed needn't wait to be asked for again.
     RetryPictures

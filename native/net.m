@@ -472,6 +472,16 @@ void jf_line_send(const uint8_t *message, size_t len) {
     }
 }
 
+void jf_line_ping(void) {
+    NSURLSessionWebSocketTask *t;
+    @synchronized(replies) { t = line; }
+    [t sendPingWithPongReceiveHandler:^(NSError *err) {
+        @synchronized(replies) {
+            if (!err && t == line) finish(JF_LINE, JF_LINE_PONG, nil, 0, 0);
+        }
+    }];
+}
+
 void jf_line_close(void) {
     setup();
     NSURLSessionWebSocketTask *t;

@@ -33,6 +33,7 @@ pub extern service Native {
     fn line_open(url: [u8], headers: [u8]) = "jf_line_open"
     fn line_send(message: [u8]) = "jf_line_send"
     fn line_close() = "jf_line_close"
+    fn line_ping() = "jf_line_ping"
 
     fn app_setup() = "jf_app_setup"
     fn right_click() -> i32 = "jf_right_click"
