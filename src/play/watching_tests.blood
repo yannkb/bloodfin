@@ -42,6 +42,14 @@ test "night sound holds down what is loud and makes nothing louder" {
     }
 }
 
+test "a player for pointed places that is slow to open stays longer when nobody points" {
+    let at = PEEK_REST
+    assert !peek_over(at - 1, at, .Some(0)) && peek_over(at, at, .Some(PEEK_SLOW - 1))
+    assert !peek_over(at + PEEK_STAYS - 1, at, .Some(PEEK_SLOW)) && peek_over(at + PEEK_STAYS, at, .Some(PEEK_SLOW))
+    // One that still opens may get there, but not for ever.
+    assert !peek_over(at + PEEK_OPENS - 1, at, .None) && peek_over(at + PEEK_OPENS, at, .None)
+}
+
 test "a length is news when it is the first, and when it changes by a second" {
     provide { Native } {
         let none: f64 = 0.0 / 0.0

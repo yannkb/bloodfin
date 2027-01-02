@@ -388,6 +388,18 @@ pub fn State.may_peek(s: State) -> bool {
         && p.cached >= std.num.min<f64>(p.position + PEEK_SPARE, p.total() - 1.0)
 }
 
+/// How long the player that shows pointed places stays open when nobody points, and how much longer where the next one would
+/// be slow too: one that still opens, and one whose first picture took so long.
+pub const PEEK_REST: u64 = 20 * SECOND
+const PEEK_OPENS: u64 = 60 * SECOND
+const PEEK_STAYS: u64 = 300 * SECOND
+const PEEK_SLOW: u64 = SECOND
+
+/// Whether it closes now that nobody points: `until` is when its rest ends, `took` is missing before its first picture.
+pub fn peek_over(now: u64, until: u64, took: Option<u64>) -> bool {
+    now >= until + if took is .Some(t) { if t < PEEK_SLOW { 0 } else { PEEK_STAYS } } else { PEEK_OPENS }
+}
+
 /// Until this title ends.
 pub fn Player.seconds_left(p: Player) -> u64 { std.num.max<f64>((p.duration - p.position) / std.num.max<f64>(p.speed, 0.1), 0.0).to_u64() }
 
