@@ -6,7 +6,8 @@ pub const WIRE: u64 = std.u64.MAX
 const WIRE_CLOSED: i32 = 0
 /// Many titles change one after another while the server looks through a library.
 const SETTLE: u64 = 2 * SECOND
-const LONGEST_WAIT: u64 = 60 * SECOND
+/// Between two tries to reach a server that is gone or still starting. Everything waits for it, so it is short.
+const LONGEST_WAIT: u64 = 5 * SECOND
 
 pub struct Wire {
     /// The server has said something on it.
@@ -170,12 +171,13 @@ fn State.on_awake(mut s: State, id: u64, status: i32) {
     // A proxy in front of it has words of its own for that, or it doesn't get to answer in time.
     if status < 0 || status >= 500 {
         s.wire.was_away = true
-        s.wire.ask_at = .Some(s.now + std.num.min<u64>(s.wire.asks, 15) * 2 * SECOND)
+        s.wire.ask_at = .Some(s.now + std.num.min<u64>(s.wire.asks * 2 * SECOND, LONGEST_WAIT))
         return
     }
     // What changed meanwhile, and what the app may not have learnt when it began.
     if s.wire.was_away {
         s.renew_soon(true)
+        s.outbox.push(.RetryPictures)
         s.send(.Me, Request.me())
         s.send(.Wishes, Request.wishes(s.uid()))
     }

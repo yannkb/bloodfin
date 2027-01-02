@@ -445,6 +445,12 @@ fn Outside.pictures(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.Ma
     }
 }
 
+/// Forgets the wait after a failure. What is on its way stays so; what is here isn't asked for anyway.
+fn Outside.retry_pictures(mut o: Outside) {
+    let waited = [path.clone() for path in o.asked.keys_view() if o.asked.lookup(path) != .Some(std.u64.MAX)]
+    for path in waited { let _ = o.asked.remove(path) }
+}
+
 fn Texture.bytes(t: Texture) -> u64 { t.w.to_u64() * t.h.to_u64() * 4 }
 
 // ---------------------------------------------------------------- player
@@ -782,6 +788,7 @@ fn Outside.carry_out(mut o: Outside, mut s: State, mut r: ui.app.Runner<ui.app.M
         .OpenWire { url, token } => Native.line_open(std.bytes.of_str(url), std.bytes.of_str("Authorization: ${authorization(s.device, s.prefs.device_id, token)}"))
         .SendWire(text) => Native.line_send(std.bytes.of_str(text))
         .CloseWire => Native.line_close()
+        .RetryPictures => o.retry_pictures()
     }
 }
 

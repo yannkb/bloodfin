@@ -373,6 +373,8 @@ pub enum Job {
     OpenWire { url: str, token: str }
     SendWire(str)
     CloseWire
+    /// The server is back, so pictures that failed needn't wait to be asked for again.
+    RetryPictures
 }
 
 pub enum Msg {
