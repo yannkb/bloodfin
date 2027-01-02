@@ -190,16 +190,29 @@ fn State.renew_soon(mut s: State, lists: bool) {
     if lists { s.wire.lists_too = true }
 }
 
-/// The user saw or liked something, here or elsewhere.
+/// The user saw or liked something, here or elsewhere. A long series marked at once names hundreds of titles, so
+/// all that shows is gone over once, not once for each of them.
 fn State.on_seen(mut s: State, all: Vec<Seen>) {
+    let told: Map<str, UserData> = Map.new()
+    for x in all { told.insert(x.item_id.clone(), UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count }) }
+    // What this app plays it knows better itself.
+    let own: Option<str> = if s.player.is_open() { .Some(s.player.kept_as.clone()) } else { .None }
+    let met: Set<str> = Set.new()
     let news = false
+    s.every_copy { mut i =>
+        let id = i.id
+        if told.lookup(id) is .Some(now) {
+            let _ = met.insert(id.clone())
+            if i.user_data != now {
+                news = true
+                if own != .Some(id.clone()) { i.user_data = now }
+            }
+        }
+    }
+    // A title met nowhere may be on a shelf by now. `find` looks in a few more places, such as the cast of a title.
     for x in all {
-        let now = UserData { playback_position_ticks: x.playback_position_ticks, played: x.played, is_favorite: x.is_favorite, unplayed_item_count: x.unplayed_item_count }
-        if s.find(x.item_id) is .Some(i) && i.user_data == now { continue }
-        news = true
-        // What this app plays it knows better itself.
-        if s.player.is_open() && s.player.kept_as == x.item_id { continue }
-        s.each_copy(x.item_id) { mut d => d = now }
+        if news { break }
+        if !met.contains(x.item_id) { news = !(s.find(x.item_id) is .Some(i) && told.lookup(x.item_id) == .Some(i.user_data)) }
     }
     // Shelves such as Continue Watching have other titles now.
     if news { s.renew_soon(false) }

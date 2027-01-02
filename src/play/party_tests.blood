@@ -374,3 +374,29 @@ test "trying again after a failure is about the title that failed" {
     press(mut t, .Retry)
     assert t.player.item.id == "m" && t.in_party()
 }
+
+/// Starts this list for the group, takes in its queue and adds it once more, within a count of steps that looking
+/// through the known titles for each of them breaks many times over.
+@budget(max_steps: 8000000)
+fn party_within(mut s: State, move films: Vec<Item>, move entries: Vec<PartyEntry>) {
+    s.play_for_all(films, 0, 0.0, Choices {})
+    s.party.entries = move entries
+    s.party.opens = false
+    s.open_party_title()
+    let again = s.queue.items.clone()
+    s.queue_for_all(again, false)
+}
+
+test "a long list of the group's is gone through once" {
+    let s = joined()
+    let films = [film("f$n") for n in 0u64..1000]
+    // The group's list has them the other way round, one of them twice, and one that the server never told about.
+    let entries = [PartyEntry { item_id: "f${999 - n}", playlist_item_id: "p$n" } for n in 0u64..1000]
+    entries.push(PartyEntry { item_id: "f7", playlist_item_id: "twice" })
+    entries.push(PartyEntry { item_id: "gone", playlist_item_id: "last" })
+    s.on_party_titles(["gone"], std.bytes.of_str(list_json([], 0)))
+    party_within(mut s, move films, move entries)
+    let q = s.queue.items
+    assert q.len() == 1002 && q[0].id == "f999" && q[999].id == "f0" && q[1000].id == "f7" && q[1001].name == "Unknown title"
+    assert [i.playlist_item_id.clone() for i in q.slice(1000, 1002)] == [.Some("twice"), .Some("last")]
+}
