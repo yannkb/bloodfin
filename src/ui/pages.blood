@@ -89,7 +89,8 @@ fn sign_in(mut v: ui.View<Msg>, s: State, mut want: Wants) {
         if s.form.stage == .Account && !s.form.people.is_empty() { people_to_pick(mut v, s, mut want) }
         v.col("form", ui.Box { w: .Fixed { pt: 340.0 }, gap: 14.0 }) { mut v =>
             v.col("head", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { bottom: 10.0 } }) { mut v =>
-                app_mark(mut v, "mark", 62.0)
+                // Its tile takes four fifths of that.
+                app_mark(mut v, s, mut want, "mark", 78.0)
                 let f = s.form
                 let (title, detail) = match f.stage {
                     .Server => ("Connect to Jellyfin", "Enter the address of your server, such as media.example.org or 192.168.1.10:8096.")
@@ -170,10 +171,16 @@ pub fn without_tags(s: str) -> str {
     out.trim()
 }
 
-/// The app's mark: a drop on a tile.
-fn app_mark(mut v: ui.View<Msg>, key: str, side: f32) {
-    let tile = v.style(ui.Style { gradient: .Some(ui.Gradient { from: ink(0xff3d52), to: ink(0xb00d22), vertical: true }), radius: side * 0.23, squircle: true })
-    v.col(key, ui.Box { style: tile, w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v => icon(mut v, "drop", "drop.fill", side * 0.5, 0xffffff) }
+/// The app's own icon, so that there is only one logo. Only a build without a bundle has none.
+fn app_mark(mut v: ui.View<Msg>, s: State, mut want: Wants, key: str, side: f32) {
+    let px = (side * 2.0).to_u32()
+    want.pictures.push(Picture { path: APP_ICON, w: px, h: px, whole: true })
+    v.col(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }) { mut v =>
+        if s.pictures.lookup(APP_ICON) is .Some(t) {
+            let fade = v.style(ui.Style { fade_enter: true })
+            v.image_styled("image", ui.Size { w: side, h: side }, t.id, fade)
+        }
+    }
     v.decorative()
 }
 
