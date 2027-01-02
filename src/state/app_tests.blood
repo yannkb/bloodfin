@@ -247,6 +247,21 @@ test "no number of days ends the app" {
     }
 }
 
+test "what a start asks for already knows the time" {
+    provide { std.sys.Clock.Live } {
+        let s = State.at_start(Prefs {})
+        s.enter(Session { server: "http://srv", server_name: "Srv", user_id: "u", user_name: "Ann", token: "tok" })
+        let since: u64 = 0
+        for j in s.outbox {
+            if j is .Http { url, .. } && url.contains("nextUpDateCutoff=") {
+                since += 1
+                assert !url.contains("nextUpDateCutoff=1970")
+            }
+        }
+        assert since == 1
+    }
+}
+
 test "a refused token leads back to signing in" {
     let s = playing(0)
     assert answer(mut s, "/Users/Me", 200, "{\"Id\":\"u\",\"Name\":\"Ann\"}")
